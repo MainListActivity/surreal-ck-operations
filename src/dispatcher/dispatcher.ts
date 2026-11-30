@@ -1,5 +1,7 @@
 import { inWorkHours, workHoursText } from '../work-hours.ts';
-import { providerRetryBlock } from './provider-failover.ts';
+import { providerRetryBlock, unavailableProviderMessage } from './provider-failover.ts';
+
+const isProviderOutage = (error: string): boolean => EXHAUSTED_PATTERN.test(error) || unavailableProviderMessage(error);
 import { orderWork, schedulingDecision, type SchedulingFact } from './scheduling.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { FACTORY_PROVIDER, FACTORY_WAIT_LIMIT, factoryFirst, factoryQueue, leaveFactoryQueue, preferredWaitText } from './provider-order.ts';
@@ -400,7 +402,9 @@ export function staffingPool(p: StaffingInput): StaffingEntry[] {
   const position = p.task ? p.factoryQueue?.get(factoryWorkKey(p.role,p.task,!!p.excludeSubmitter)) : undefined;
   const factoryOnly = !!preferred && !p.qualificationOnly &&
     (!p.task || !p.factoryQueue || (position !== undefined && position <= FACTORY_WAIT_LIMIT)) &&
-    factoryConfigured(p.defs,p.role,p.task,preferred) && staffingPool({...p,qualificationOnly:true}).some(entry=>sameSubscription(entry.provider,preferred) && entry.eligible);
+    factoryConfigured(p.defs,p.role,p.task,preferred) &&
+    subscriptionPeers(preferred).every(peer => availabilityOf(p.health.get(peer), p.now) === 'ok') &&
+    staffingPool({...p,qualificationOnly:true}).some(entry=>sameSubscription(entry.provider,preferred) && entry.eligible);
   if(factoryOnly) for(const entry of entries) {
     if(sameSubscription(entry.provider,preferred) || !entry.eligible) continue;
     entry.eligible=false;
@@ -1237,7 +1241,7 @@ export class Dispatcher {
       }
       if (status === 'error') {
         const error = await paseo.lastError(inst.paseoAgentId);
-        if (EXHAUSTED_PATTERN.test(error) && inst.provider) {
+        if (isProviderOutage(error) && inst.provider) {
           states.set(inst.id, 'exhausted');
           // Only a fresh failure (a turn that ran into the limit) restarts the cooldown; a session that is
           // still sitting in the old error state must not keep doubling it, or the provider is never probed.
@@ -1249,7 +1253,7 @@ export class Dispatcher {
           if (fresh && !managedModel(defs.find(d => d.id === inst.def)) && !report.exhausted.includes(inst.provider)) {
             // A quota row that knows when the window resets beats the exponential backoff: the
             // provider is unusable until then, and probing earlier only burns another session.
-            const resetsAt = quotaByProvider.get(inst.provider)?.resetsAt;
+            const resetsAt = EXHAUSTED_PATTERN.test(error) ? quotaByProvider.get(inst.provider)?.resetsAt : undefined;
             const resetsAtSec = resetsAt ? Math.floor(Date.parse(resetsAt) / 1000) : undefined;
             await wf.markExhausted(inst.provider, error, Number.isFinite(resetsAtSec) ? resetsAtSec : undefined);
             report.exhausted.push(inst.provider);
@@ -1673,7 +1677,7 @@ export class Dispatcher {
     const activeOwnerTasks = new Set<string>();
     // no owner wake ownership: owner-blocked work stays in the owner inbox
     const preferred = cfg.preferredProvider;
-    const factoryCanRoute = !!preferred && subscriptionPeers(preferred).every(peer => availabilityOf(health.get(peer),now) !== 'down' && !quotaBlocked.has(peer));
+    const factoryCanRoute = !!preferred && subscriptionPeers(preferred).every(peer => availabilityOf(health.get(peer),now) === 'ok' && !quotaBlocked.has(peer));
     const poolBase = { providerAllowed: this.deps.providerAllowed, factoryQueue:undefined as Map<string,number>|undefined, defs, states, holding, health, quotaBlocked, busyBy,
       providerMax: cfg.providerMax, preferredProvider: preferred, lanePreference: cfg.lanePreference, slots: slotMap, runtimeModels, opsRepo: this.deps.env.opsRepo,
       sidecar: !!this.deps.sidecar, now, domainReuse };
@@ -2264,7 +2268,7 @@ export class Dispatcher {
         // An activation refused before start is executor infrastructure, not the employee def either.
         if (isActivationRefused(error)) {
           // no definition-failure accounting: nothing reached the employee
-        } else if (EXHAUSTED_PATTERN.test(message)) {
+        } else if (isProviderOutage(message)) {
           await wf.markExhausted(def.provider, message);
           if (!report.exhausted.includes(def.provider)) report.exhausted.push(def.provider);
         } else {

@@ -1,15 +1,15 @@
 {
-  "version": "0.13.88",
-  "title": "修复公开反馈转发请求体读取异常并登记 SurrealDB 每日离站备份定时器",
+  "version": "0.13.89",
+  "title": "单供应商耗尽/认证失效自动熔断与跨供应商无阻塞分流",
   "changes": [
-    "修复 owner-end/src/feedback.ts boundedBody() 在 Bun 1.3.11 异步查策略后读取 createOwnerServer 转发流抛 TypeError 导致公开反馈接口 502 的问题，改为 arrayBuffer() 并保留大小与空正文校验及真实 HTTP 回归测试。",
-    "在 landscape/company-landscape.json 登记 VPS 每日 19:45 UTC SurrealDB 加密离站备份定时器（surrealdb-offsite-backup.timer），并同步 landscape-observe 测试基线。"
+    "native.ts 保留 CLI error/turn.failed 的脱敏诊断信息，并从 stderr 在内存中识别 401/429 分类枚举，不再被“缺少 result 终态”掩盖导致只退回不熔断。",
+    "provider-failover.ts、dispatcher.ts 与 turn-closeout.ts 统一将认证失效/未登录及 502/503 纳入供应商熔断与跨订阅分流；优先订阅处于冷却或待探测期间不阻塞其他健康订阅接单。",
+    "quota-store.ts 从快照提取已耗尽窗口的重置时间 resetsAt，避免周期性长冷却误算成短退避。"
   ],
   "impact": [
-    "https://company.maplayer.top/api/feedback/surreal_ck 恢复正常 202 接收与幂等/冲突校验，支撑官网试用申请闭环。",
-    "公司服务全景观测将 surrealdb-offsite-backup.timer 与配套 service 纳入基线，不再产生未登记单元漂移告警。",
+    "当优先订阅或任一模型供应商出现额度耗尽、认证失效或服务不可用时，系统在首个失败回合即冷却该供应商并自动切到其余有额度健康员工，不再卡死队列。",
     "沿用 schema 074，无数据库迁移。"
   ],
-  "migration": "无 schema 变化（沿用 schema 074）。发布作业自动更新老板端云后端与免费边缘 Worker。",
-  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.87；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
+  "migration": "无 schema 变化（沿用 schema 074）。发布作业自动更新老板端与执行端发行包。",
+  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.88；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
 }

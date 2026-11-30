@@ -784,7 +784,7 @@ export interface ProviderQuota {
   weeklyPct?: number;
   status?: string;
   fetchedAt?: string;
-  /** Upstream reset of the window that is closest to running out (ISO 8601), when the provider reports one. */
+  /** Upstream reset of a depleted window (ISO 8601), when reported cleanly. */
   resetsAt?: string;
 }
 
