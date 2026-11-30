@@ -175,3 +175,54 @@ test('复用回合编号时用事件收到时间保护续跑，租约检查也�
     expect(w.pool.holdsLease(w.inst.id,'fixture-task','fixture-delivery')).toBe(true);
   }finally{w.close();interruptions.stop();}
 });
+
+test('NativeRuntime 触发 factory-droid 认证失效或限流时立即 markExhausted 并按 providerFailure 退回队列', async () => {
+  const { NativeRuntime } = await import('../src/runner/native.ts');
+  for (const [label, line, expectedCause] of [
+    ['auth', JSON.stringify({ type: 'error', message: 'Error: Authentication failed. Please log in using /login' }), 'unavailable'],
+    ['quota', JSON.stringify({ type: 'error', message: '429 usage cap reached until 08:00' }), 'quota'],
+  ] as const) {
+    const root = mkdtempSync(join(tmpdir(), `native-failover-${label}-`));
+    const calls: string[] = [];
+    const inst = { id: 'qa-factory-droid-fix', role: 'qa' as const, provider: 'factory-droid', paseoAgentId: undefined as string | undefined, credential: 'synthetic' };
+    const workforce = {
+      insts: async () => [inst],
+      markExhausted: async (provider: string, reason: string) => { calls.push(`exhausted:${provider}:${reason.slice(0, 30)}`); },
+      refundQuotaWake: async () => { calls.push('refund'); },
+    };
+    const pool = new SidecarPool({
+      runDir: join(root, 'comm'), heartbeatMs: 100000,
+      core: {
+        claim: async () => ({ task: { id: 'fixture-task', state: 'doing', version: 2 }, deliveryId: `del-${label}`, fence: 1, history: [] }),
+        release: async (_c: string, _p: unknown, ev: { text: string }) => { calls.push(`release:${ev.text.includes('【基础设施：订阅额度耗尽】')}`); },
+      } as never, workforce: workforce as never,
+    });
+    const script = join(root, 'cli.cjs');
+    writeFileSync(script, `process.stdin.resume(); process.stdin.on('end', () => { console.log(JSON.stringify({ type: 'system', session_id: 's-${label}' })); console.log(${JSON.stringify(line)}); process.exitCode = 1; });`);
+    let ended!: () => void;
+    const done = new Promise<void>(resolve => { ended = resolve; });
+    const runtime = new NativeRuntime({
+      root: join(root, 'native'), host: 'test', command: () => [process.execPath, script],
+      environment: async () => ({}), stopGraceMs: 25,
+      onEnded: async (event) => {
+        await settleCompanyTurn({ sidecar: pool, workforce: workforce as never, messages: {} as never, sckBin: '/bin/sck' }, { agents: { ref: () => ({ send: async () => {} }) } }, event);
+        ended();
+      },
+    });
+    try {
+      pool.env(inst);
+      const agentId = await runtime.spawn({ title: 'SCK · qa', provider: 'factory-droid', model: 'claude-haiku-5-5', cwd: root, workspaceTitle: 't', labels: { employee_id: inst.id }, env: {}, prompt: 'go' });
+      inst.paseoAgentId = agentId;
+      pool.bindAgent(inst.id, agentId);
+      await pool.claim(inst, { id: 'fixture-task', state: 'doing' } as never);
+      await runtime.activate(agentId);
+      await done;
+      expect(calls.some(c => c.startsWith('exhausted:factory-droid:'))).toBe(true);
+      expect(calls).toContain('release:true');
+      expect(calls).toContain('refund');
+      expect(expectedCause).toBeTruthy();
+    } finally {
+      await runtime.close(); pool.close(); rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

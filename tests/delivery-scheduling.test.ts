@@ -33,10 +33,12 @@ test('Factory reservations preserve delivery ranking instead of undoing it with 
 import { unavailableProvider, providerRetryBlock } from '../src/dispatcher/provider-failover.ts';
 test('only explicit terminal provider rejection admits failover, timeout/unknown/cancel do not', () => {
   expect(unavailableProvider({kind:'failed',error:{message:'HTTP 503 service unavailable'}})).toBe(true);
+  expect(unavailableProvider({kind:'failed',error:{message:'Error: Authentication failed. Please log in using /login'}})).toBe(true);
+  expect(unavailableProvider({kind:'failed',error:{message:'原生 CLI stderr 报供应商认证或服务不可用 (401/503)'}})).toBe(true);
   for(const outcome of [
     {kind:'failed',error:{message:'transport timed out; outcome unknown'}},
-    {kind:'completed',error:{message:'503 mentioned in task'}},
-    {kind:'canceled',error:{message:'503'}},
+    {kind:'completed',error:{message:'Authentication failed 503 mentioned in task'}},
+    {kind:'canceled',error:{message:'503 Authentication failed'}},
     {kind:'unknown',error:{message:'503'}},
   ]) expect(unavailableProvider(outcome)).toBe(false);
 });

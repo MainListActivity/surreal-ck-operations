@@ -477,3 +477,30 @@ test('交班材料按 UTF-8 字节有界：2–4KB 且始终带上权限不继�
   expect(Buffer.byteLength(sparse, 'utf8')).toBeLessThanOrEqual(SESSION_HANDOFF_MAX_BYTES);
   expect(sparse).toContain('不得沿用上一会话');
 });
+
+test('优先订阅处于 exhausted/probe 冷却恢复期时，健康备用订阅不挂 factory_wait；并从快照提取 0% 窗口 resetsAt', async () => {
+  const { depletedResetIso } = await import('../src/dispatcher/quota-store.ts');
+  const nowSec = 10_000;
+  const factory = def('factory', { provider: 'factory-droid' });
+  const claude = def('claude', { provider: 'claude' });
+  const pool = staffingPool(base({
+    defs: [factory, claude],
+    preferredProvider: 'factory-droid',
+    health: new Map([['factory-droid', { provider: 'factory-droid', state: 'exhausted', until: nowSec - 1, failures: 1, lastError: 'auth failed' }]]),
+    now: nowSec,
+  }));
+  const fallback = pool.find(e => e.provider === 'claude');
+  expect(fallback?.eligible).toBe(true);
+  expect(fallback?.code).not.toBe('factory_wait');
+
+  const futureEarly = '2026-12-01T00:00:00.000Z';
+  const futureLate = '2026-12-05T00:00:00.000Z';
+  const iso = depletedResetIso({
+    windows: [
+      { id: 'five_hour', remainingPct: 100, resetsAt: '2026-11-30T00:00:00.000Z' },
+      { id: 'core_monthly', remainingPct: 0, resetsAt: futureLate },
+      { id: 'weekly', remainingPct: 0, resetsAt: futureEarly },
+    ],
+  }, Date.parse('2026-11-29T12:00:00.000Z'));
+  expect(iso).toBe(futureEarly);
+});

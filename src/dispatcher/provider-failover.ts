@@ -1,7 +1,13 @@
 /** Runtime-supplied terminal evidence only. Transport timeout/unknown is not a rejection. */
+export const UNAVAILABLE_PATTERN =
+  /\b(?:502|503)\b|\boverloaded_error\b|\bserver_overloaded\b|service unavailable|authentication failed|not logged in|please log in|invalid[_ ]?api[_ ]?key|\bunauthorized\b|\b401\b/i;
+
+export function unavailableProviderMessage(message: string): boolean {
+  return UNAVAILABLE_PATTERN.test(message);
+}
+
 export function unavailableProvider(outcome: { kind: string; error?: { code?: string; message: string } }): boolean {
-  return outcome.kind === 'failed' && /\b(?:502|503)\b|\boverloaded_error\b|\bserver_overloaded\b/i
-    .test(`${outcome.error?.code ?? ''} ${outcome.error?.message ?? ''}`);
+  return outcome.kind === 'failed' && unavailableProviderMessage(`${outcome.error?.code ?? ''} ${outcome.error?.message ?? ''}`);
 }
 export const PROVIDER_FAILURE_WINDOW_SECONDS = 30 * 60;
 export const PROVIDER_FAILURE_LIMIT = 3; // original attempt plus at most two alternate providers

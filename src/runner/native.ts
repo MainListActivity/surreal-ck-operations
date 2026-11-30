@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import type { AgentRuntime, SpawnInput, RuntimeWorkspace, TurnEnded } from './contracts.ts';
 
 import { nativeArgs, type NativeProvider } from './native-args.ts';
+import { QUOTA_ERROR } from '../dispatcher/quota-failure.ts';
+import { unavailableProviderMessage } from '../dispatcher/provider-failover.ts';
 export { nativeArgs, type NativeProvider };
 export interface NativeSession {
   id: string; host: string; provider: NativeProvider; nativeSessionId?: string;
@@ -34,6 +36,48 @@ export interface NativeOptions {
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
 const supported = (provider: string): provider is NativeProvider => ['factory-droid', 'claude', 'codex', 'codex-cloud', 'devin-cloud', 'jules', 'warp', 'grok-bot', 'muse-web', 'chatgpt-web', 'gemini-web'].includes(provider);
 
+const SECRET_REDACTION_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/Bearer\s+\S+/gi, 'Bearer [REDACTED]'],
+  [/\b(?:sk|fk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]'],
+  [/((?:api[_-]?key|token|secret|password)\s*[:=]\s*)\S+/gi, '$1[REDACTED]'],
+];
+
+/** Extract and redact a concise diagnostic string from an error event or envelope without retaining secrets. */
+export function sanitizeCliError(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as { message?: unknown; error?: unknown; result?: unknown; text?: unknown; code?: unknown };
+  const nestedError = obj.error && typeof obj.error === 'object' ? (obj.error as { message?: unknown; code?: unknown }) : undefined;
+  const rawMessage = typeof obj.message === 'string' ? obj.message
+    : typeof nestedError?.message === 'string' ? nestedError.message
+    : typeof obj.error === 'string' ? obj.error
+    : typeof obj.result === 'string' ? obj.result
+    : typeof obj.text === 'string' ? obj.text
+    : undefined;
+  if (!rawMessage) return undefined;
+  const code = typeof obj.code === 'string' || typeof obj.code === 'number' ? String(obj.code)
+    : typeof nestedError?.code === 'string' || typeof nestedError?.code === 'number' ? String(nestedError.code)
+    : undefined;
+  let cleaned = code && !rawMessage.includes(code) ? `[${code}] ${rawMessage}` : rawMessage;
+  for (const [pattern, replacement] of SECRET_REDACTION_PATTERNS) cleaned = cleaned.replace(pattern, replacement);
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 400) : undefined;
+}
+
+/** Classify stderr strictly into a safe outage kind; never return or persist raw stderr lines. */
+export function classifyStderrOutage(text: string): 'quota' | 'unavailable' | undefined {
+  if (QUOTA_ERROR.test(text)) return 'quota';
+  if (unavailableProviderMessage(text)) return 'unavailable';
+  return undefined;
+}
+
+const GENERIC_NATIVE_ERRORS = new Set([
+  '原生 CLI 没有返回有效 JSON 结果',
+  '原生 CLI 缺少 result 终态',
+  '原生 CLI 事件流返回错误',
+  'Codex 回合失败',
+  'Codex 事件流错误',
+]);
+
 export interface NativeResult { sessionId?: string; completed: boolean; error?: string; text: string; inputTokens?: number }
 /** 只识别正式终态；空输出、任意 stdout、只有 assistant 文本均不能算完成。 */
 export function parseNativeResult(provider: NativeProvider, output: string): NativeResult {
@@ -48,8 +92,11 @@ export function parseNativeResult(provider: NativeProvider, output: string): Nat
     if (Array.isArray(value)) {
       const start = value.find(e => e.type === 'system');
       result.sessionId = start?.session_id ?? start?.sessionId;
-      if (value.some(e => e?.type === 'error' || (['result', 'completion'].includes(e?.type) && (e.is_error === true || e.isError === true))))
-        result.error = '原生 CLI 事件流返回错误';
+      const isErrEvent = (e: any) =>
+        e?.type === 'error' || (['result', 'completion'].includes(e?.type) && (e.is_error === true || e.isError === true));
+      const reversed = [...value].reverse();
+      const errEvent = reversed.find(e => isErrEvent(e) && sanitizeCliError(e) !== undefined) ?? reversed.find(isErrEvent);
+      if (errEvent) result.error = sanitizeCliError(errEvent) ?? '原生 CLI 事件流返回错误';
       value = value.at(-1);
     }
     if (provider === 'factory-droid' && value?.type === 'completion') value = {
@@ -58,11 +105,11 @@ export function parseNativeResult(provider: NativeProvider, output: string): Nat
       subtype: value.isError === true || value.is_error === true ? 'error' : 'success',
       is_error: value.isError === true || value.is_error === true,
     };
-    if (!value || value.type !== 'result') return { ...result, error: '原生 CLI 缺少 result 终态' };
+    if (!value || value.type !== 'result') return { ...result, error: result.error ?? '原生 CLI 缺少 result 终态' };
     if (typeof value.session_id === 'string' && value.session_id) result.sessionId = value.session_id;
     result.text = typeof value.result === 'string' ? value.result : '';
     result.completed = !result.error && value.is_error === false && value.subtype === 'success';
-    if (!result.completed) result.error = typeof value.error === 'string' ? value.error : result.text || '原生 CLI 返回失败终态';
+    if (!result.completed) result.error = sanitizeCliError(value) ?? (result.text || result.error || '原生 CLI 返回失败终态');
     if (Number.isFinite(value.usage?.input_tokens)) result.inputTokens = value.usage.input_tokens;
     return result;
   }
@@ -75,8 +122,8 @@ export function parseNativeResult(provider: NativeProvider, output: string): Nat
       result.completed = true;
       if (Number.isFinite(event.usage?.input_tokens)) result.inputTokens = event.usage.input_tokens;
     }
-    if (event.type === 'turn.failed') result.error = event.error?.message || 'Codex 回合失败';
-    if (event.type === 'error') result.error = event.message || 'Codex 事件流错误';
+    if (event.type === 'turn.failed') result.error = sanitizeCliError(event) ?? 'Codex 回合失败';
+    if (event.type === 'error') result.error = sanitizeCliError(event) ?? 'Codex 事件流错误';
   }
   if (result.error) result.completed = false;
   return result;
@@ -219,11 +266,19 @@ export class NativeRuntime implements AgentRuntime {
           if (e.type === 'thread.started') facts.set('session', {type:e.type, thread_id:e.thread_id});
           if (e.type === 'item.completed' && e.item?.type === 'agent_message') facts.set('text', e);
           if (e.type === 'turn.completed') facts.set('terminal', {type:e.type,usage:e.usage});
-          if (e.type === 'turn.failed' || e.type === 'error') facts.set('error', {type:'error', message:'原生 CLI 事件流返回错误'});
+          if (e.type === 'turn.failed' || e.type === 'error') {
+            const message = sanitizeCliError(e);
+            facts.set('error', { type: 'error', message: message ?? '原生 CLI 事件流返回错误' });
+          }
         } else {
           if (e.type === 'system') facts.set('session', {type:e.type, session_id:e.session_id ?? e.sessionId});
-          if (e.type === 'error') facts.set('error', {type:'error'});
-          facts.set('terminal', ['completion','result'].includes(e.type) ? e : {type:e.type});
+          if (e.type === 'error') {
+            const message = sanitizeCliError(e);
+            facts.set('error', message ? { type: 'error', message } : { type: 'error' });
+            facts.delete('terminal');
+          } else {
+            facts.set('terminal', ['completion','result'].includes(e.type) ? e : {type:e.type});
+          }
         }
       } catch { processError = '原生 CLI 事件流包含无效 JSON'; }
     };
@@ -238,8 +293,17 @@ export class NativeRuntime implements AgentRuntime {
     };
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', capture);
-    // stderr 可包含供应商凭证和命令正文，只排空，不写证据或持久日志。
-    child.stderr.resume();
+    // stderr 可包含供应商凭证和命令正文：只在内存中分类成常量枚举，绝不落盘或入日志。
+    let stderrOutage: 'quota' | 'unavailable' | undefined;
+    let stderrTail = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      if (stderrOutage === 'quota') return;
+      const window = (stderrTail + chunk).slice(-4096);
+      stderrTail = window.slice(-512);
+      const kind = classifyStderrOutage(window);
+      if (kind === 'quota' || (!stderrOutage && kind)) stderrOutage = kind;
+    });
     child.stdin.on('error', () => {});
     let resolveDone!: () => void;
     const done = new Promise<void>(resolve => { resolveDone = resolve; });
@@ -260,7 +324,15 @@ export class NativeRuntime implements AgentRuntime {
         activity.finish(canceled ? 'canceled' : success ? 'completed' : 'failed', result.text, Date.now());
         s.status = success || canceled && !!s.nativeSessionId ? 'idle' : 'error';
         s.pid = undefined;
-        s.error = success || canceled ? undefined : processError ?? result.error ?? `原生回合未完整结束（exit=${code}, signal=${signal ?? 'none'}）`;
+        const stderrMessage = stderrOutage === 'quota'
+          ? '原生 CLI stderr 报订阅额度耗尽/限流 (quota/429)'
+          : stderrOutage === 'unavailable'
+            ? '原生 CLI stderr 报供应商认证或服务不可用 (401/503)'
+            : undefined;
+        const resolvedError = stderrMessage && (!result.error || GENERIC_NATIVE_ERRORS.has(result.error))
+          ? stderrMessage
+          : result.error;
+        s.error = success || canceled ? undefined : processError ?? resolvedError ?? `原生回合未完整结束（exit=${code}, signal=${signal ?? 'none'}）`;
         this.logs.set(s.id, result.text.slice(-32_768));
         this.processes.delete(s.id);
         this.settling.set(s.id, turnId!);

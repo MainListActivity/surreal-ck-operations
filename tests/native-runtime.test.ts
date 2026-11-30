@@ -385,3 +385,49 @@ test('旧 sessions.json 迁移：只为启动前错误文本补 notStarted', asy
     for (const id of ['e', 'f', 'g', 'h']) { expect(runtime.describe(id)?.notStarted).toBeUndefined(); expect(runtime.activationRefused(id)).toBe(false); }
   } finally { await runtime?.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test('parseNativeResult 与 NativeRuntime 保留认证/限流错误诊断并脱敏凭证，且识别 stderr 401/429 分类', async () => {
+  const droidAuth = [
+    { type: 'system', subtype: 'init', session_id: 'd-auth-1' },
+    { type: 'error', source: 'cli', message: 'Error: Authentication failed. Please log in using /login or set FACTORY_API_KEY=fk-secret123456789' },
+  ].map(v => JSON.stringify(v)).join('\n');
+  const parsedAuth = parseNativeResult('factory-droid', droidAuth);
+  expect(parsedAuth.completed).toBe(false);
+  expect(parsedAuth.sessionId).toBe('d-auth-1');
+  expect(parsedAuth.error).toContain('Authentication failed');
+  expect(parsedAuth.error).not.toBe('原生 CLI 缺少 result 终态');
+  expect(parsedAuth.error).not.toContain('fk-secret123456789');
+
+  const droidQuota = [
+    { type: 'system', subtype: 'init', session_id: 'd-quota-1' },
+    { type: 'error', code: 429, message: 'Bearer topsecret-tok usage cap reached' },
+  ].map(v => JSON.stringify(v)).join('\n');
+  const parsedQuota = parseNativeResult('factory-droid', droidQuota);
+  expect(parsedQuota.completed).toBe(false);
+  expect(parsedQuota.error).toContain('[429]');
+  expect(parsedQuota.error).toContain('usage cap reached');
+  expect(parsedQuota.error).not.toContain('topsecret-tok');
+
+  const codexFail = [
+    { type: 'thread.started', thread_id: 'cx-1' },
+    { type: 'turn.failed', error: { message: 'token=raw-secret-val 402 payment required' } },
+  ].map(v => JSON.stringify(v)).join('\n');
+  const parsedCodex = parseNativeResult('codex', codexFail);
+  expect(parsedCodex.completed).toBe(false);
+  expect(parsedCodex.error).toContain('402 payment required');
+  expect(parsedCodex.error).not.toContain('raw-secret-val');
+
+  // Empty stdout + 401 / 429 on stderr: emits safe enum classification, never leaks raw stderr or secret
+  const f = fixture(`process.stdin.resume(); process.stdin.on('end', () => { process.stderr.write('Authorization: Bearer super-secret-xyz Error: Authentication failed 401\\n'); process.exitCode = 1; });`);
+  try {
+    const id = await f.runtime.spawn(input());
+    await f.runtime.activate(id);
+    await until(() => f.events.length === 1);
+    expect(f.events[0]?.outcome.kind).toBe('failed');
+    const err = await f.runtime.lastError(id);
+    expect(err).toContain('401/503');
+    expect(err).not.toContain('super-secret-xyz');
+    const state = readFileSync(join(f.root, 'sessions.json'), 'utf8');
+    expect(state).not.toContain('super-secret-xyz');
+  } finally { await f.close(); }
+});

@@ -51,7 +51,10 @@ async function settleTurn(ctx: TurnContext, runtime: Pick<AgentRuntime, "send">,
   event: TurnEnded, interruptions?: TurnInterruptions): Promise<void> {
   const quota = quotaFailure(event.outcome, event.timeline);
   const unavailable = unavailableProvider(event.outcome);
-  const failure = quota ?? (unavailable ? { reason: '供应商明确返回服务不可用（终止回合）', resetsAt: undefined } : undefined);
+  const unavailableReason = unavailable && event.outcome.kind === 'failed' && event.outcome.error?.message
+    ? event.outcome.error.message.slice(0, 300)
+    : '供应商明确返回服务不可用（终止回合）';
+  const failure = quota ?? (unavailable ? { reason: unavailableReason, resetsAt: undefined } : undefined);
   const inst = failure ? (await ctx.workforce.insts()).find(i => i.paseoAgentId === event.agent.id) : undefined;
   if (failure && inst?.provider) {
     // Persist the circuit breaker before returning the task to the queue. If this
