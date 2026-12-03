@@ -1,15 +1,13 @@
 {
-  "version": "0.13.91",
-  "title": "独立写通道、关闭 query_stream 并消除老板端后台重刷风暴",
+  "version": "0.13.92",
+  "title": "老板端弱网保活：不再把慢回应误判为断线",
   "changes": [
-    "老板端前端 source.ts 与网关 db.ts 统一以 streaming: false 初始化 SurrealDB 连接，交互写命令走独立 WSS 写通道，彻底消除大读在途时 def.ensure 30 秒队头阻塞超时。",
-    "store.ts 将 runner_heartbeat 与 company_meta（runner_telemetry / runner_board）联合变更全部纳入 1 KB 级原地心跳补丁，根治每 30 秒触发一次 1.42 MB 全量重算的后台风暴。",
-    "runtime-dashboard.ts 拆分历史已完成任务仅取轻量标量字段（排除 void 与大正文）并以 activeOnly 读取看板，board.ts 的 returnedFocus 仅查询实际排队员工的 outbox 任务。"
+    "老板端前端 SurrealDB 连接的 pong 超时由 SDK 默认 10 秒放宽到 60 秒（ping 间隔仍 30 秒）。弱网下 pong 排在 LIVE 推送与大读之后超过 10 秒时，不再主动断开连接、重连后全量重读并重新注册 22 张表的 LIVE 订阅。"
   ],
   "impact": [
-    "弱网 50 KB/s 下员工定义编辑保存从 30 秒超时降至秒级稳定成功，首屏与后台静置流量大幅降低，不再打满 WebSocket 带宽。",
-    "沿用 schema 074，无数据库迁移。"
+    "2026-12-03 生产观测到老板端浏览器每约 102 秒断线重连一次，每次约 1.4MB 下行并重新注册全部 LIVE；修复后弱网下连接保持稳定，减轻共享生产 SurrealDB / TiKV 的 LIVE 注册压力。",
+    "仅老板端前端连接参数变化；沿用 schema 074，无数据库迁移。"
   ],
   "migration": "无 schema 变化（沿用 schema 074）。发布作业自动更新老板端前端、云端后端与执行端发行包。",
-  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.90；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
+  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.91；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
 }
