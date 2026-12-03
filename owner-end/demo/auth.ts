@@ -6,6 +6,10 @@ export async function completeLogin(){return {ok:true} as const;}
 export async function accessToken(){return sessionStorage.getItem(key)==='yes'?'local-demo-only':undefined;}
 export function clearSession(){sessionStorage.removeItem(key);}
 export const signOutLocal=clearSession;
+export function parseMeFromToken(token:string){
+  if(token==='local-demo-only')return {ok:true as const,me:{sub:'设计预览',roles:['Owner'],exp:Math.floor(Date.now()/1000)+86400}};
+  return {ok:false as const,code:'unauthorized' as const};
+}
 export type Fetcher=(input:string,init?:RequestInit)=>Promise<Response>;
 
 export const LOGIN_LABEL="进入本地设计预览";

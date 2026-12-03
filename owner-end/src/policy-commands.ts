@@ -154,8 +154,8 @@ async function unprotectCommand(db: Surreal, input: Row) {
   return { command, removed: true };
 }
 
-/** 员工与权限命令。只能处理 POLICY_COMMANDS 中的命令。locks 只用于 guard.list 展示。 */
-export async function policyCommand(db: Surreal, command: string, input: Row, actor: string, locks: LockTargets): Promise<unknown> {
+/** 员工与权限命令。只能处理 POLICY_COMMANDS 中的命令。仅 guard.list 需要服务端 locks 配置。 */
+export async function policyCommand(db: Surreal, command: string, input: Row, actor: string, locks?: LockTargets): Promise<unknown> {
   switch (command) {
     case 'agent.list': return roleList(db);
     case 'agent.policy.list': {
@@ -163,7 +163,10 @@ export async function policyCommand(db: Surreal, command: string, input: Row, ac
       return { policies: rows ?? [] };
     }
     case 'agent.policy.set': return setPolicy(db, input, actor);
-    case 'guard.list': return guardList(db, locks);
+    case 'guard.list': {
+      if (!locks) throw new CompanyError('unavailable', '该命令需要服务端执行');
+      return guardList(db, locks);
+    }
     case 'guard.protect': return protectCommand(db, input, actor);
     case 'guard.set': return protectCommand(db, input, actor);
     case 'guard.unprotect': return unprotectCommand(db, input);

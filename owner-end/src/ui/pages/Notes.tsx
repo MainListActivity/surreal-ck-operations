@@ -1,5 +1,5 @@
 import { useLiveRefresh } from '../realtime.ts';
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { outcomeText, runCommand } from '../api.ts';
 import { Empty, NoticeLine, PageHeader, Panel, Pre, timeText, useAction } from '../common.tsx';
 import { noteLanes } from '../model.ts';
@@ -28,9 +28,8 @@ const NOTE_STATE_ZH: Record<string, string> = { proposed: '待确认', active: '
 const NOTE_MAX_CHARS = 2000;
 
 export function NotesPage() {
-  const [lanes, setLanes] = useState<string[]>([]);
   const [lane, setLane] = useState('');
-  const [notes, setNotes] = useState<NoteRow[]>();
+  const [allNotes, setAllNotes] = useState<NoteRow[]>();
   const [loadError, setLoadError] = useState<string>();
   const [consolidations, setConsolidations] = useState<ConsolidationRow[]>();
   const [consolidationError, setConsolidationError] = useState<string>();
@@ -45,20 +44,23 @@ export function NotesPage() {
   const [consolidateArmed, setConsolidateArmed] = useState(false);
   const { busy, notice, run } = useAction();
 
-  const refresh = useCallback(async (filter: string) => {
-    const allOut = await runCommand<{ notes?: NoteRow[] }>('note.list');
+  const lanes = useMemo(() => noteLanes(allNotes ?? []), [allNotes]);
+  const notes = useMemo(
+    () => (allNotes === undefined ? undefined : lane ? allNotes.filter(n => n.lane === lane) : allNotes),
+    [allNotes, lane],
+  );
+
+  const refresh = useCallback(async () => {
+    const [allOut, consOut] = await Promise.all([
+      runCommand<{ notes?: NoteRow[] }>('note.list'),
+      runCommand<{ consolidations?: ConsolidationRow[] }>('note.consolidations', { limit: 20 }),
+    ]);
     if (allOut.kind === 'ok') {
-      const all = allOut.result.notes ?? [];
-      setLanes(noteLanes(all));
-    }
-    const shownOut = filter ? await runCommand<{ notes?: NoteRow[] }>('note.list', { lane: filter }) : allOut;
-    if (shownOut.kind === 'ok') {
-      setNotes(shownOut.result.notes ?? []);
+      setAllNotes(allOut.result.notes ?? []);
       setLoadError(undefined);
     } else {
-      setLoadError(outcomeText(shownOut, ''));
+      setLoadError(outcomeText(allOut, ''));
     }
-    const consOut = await runCommand<{ consolidations?: ConsolidationRow[] }>('note.consolidations', { limit: 20 });
     if (consOut.kind === 'ok') {
       setConsolidations(consOut.result.consolidations ?? []);
       setConsolidationError(undefined);
@@ -68,15 +70,15 @@ export function NotesPage() {
   }, []);
 
   useEffect(() => {
-    void refresh(lane);
-  }, [lane, refresh]);
+    void refresh();
+  }, [refresh]);
 
   useEffect(() => {
     if (!addLane && lane) setAddLane(lane);
   }, [lane]);
 
-  useLiveRefresh(['lane_note','note_consolidation'], () => refresh(lane), !editing && !busy);
-  const after = () => refresh(lane);
+  useLiveRefresh(['lane_note', 'note_consolidation'], refresh, !editing && !busy);
+  const after = refresh;
   const laneOptions = lane && !lanes.includes(lane) ? [...lanes, lane] : lanes;
 
   const submitAdd = () => {

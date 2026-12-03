@@ -7,11 +7,10 @@ export const BACKEND_OWNER_COMMANDS: ReadonlySet<string> = new Set([
   // 身份（ma_hono 管理接口）
   'idp.status', 'idp.tenant.create', 'idp.client.ensure', 'idp.client.create', 'idp.client.reset', 'idp.client.reset_secret',
   'idp.client.claims.set', 'idp.user.list_agents', 'idp.request', 'agent.identity.ensure', 'agent.create',
-  // 员工策略与按目标锁（读 cfg.locks）
-  'agent.list', 'agent.policy.list', 'agent.policy.set', 'guard.list', 'guard.protect', 'guard.unprotect', 'guard.set',
+  // 按目标锁（读 cfg.locks，仅 guard.list 需要；其余策略与守卫命令直连库执行）
+  'guard.list',
   // 译文（magpie）
   'translate.preview', 'translate.message',
-  'message.draft',
   // Cloudflare
   'cf.api',
   // 保存或放行前要补译的消息命令

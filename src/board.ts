@@ -1,4 +1,4 @@
-import { langMatches, ownerLangOf } from './owner-lang.ts';
+import { LANG_CODE, langMatches, OWNER_LANG_DEFAULT } from './owner-lang.ts';
 /**
  * 老板看板的数据层：每个员工现在在干什么、接下来干什么、要发给他的消息原文。
  *
@@ -71,10 +71,7 @@ export async function writeBoardView(db: Surreal, view: BoardView, runner?: stri
     { key: `board_view:${runner}`, runner, at: view.at, json: JSON.stringify(view) });
 }
 
-/** 合并节点快照，保留原版单行格式的读取兼容；一个节点不能覆盖另一节点的员工。 */
-export async function readBoardView(db: Surreal): Promise<BoardView | undefined> {
-  const [rows] = await db.query<[Array<{ json?: string }>]>(
-    'SELECT json, at FROM company_meta WHERE id = company_meta:board_view OR kind = "runner_board" ORDER BY at DESC;');
+function parseBoardViewRows(rows: Array<{ json?: string }> | undefined): BoardView | undefined {
   const views: BoardView[] = [];
   for (const row of rows ?? []) {
     try { const view = JSON.parse(row.json ?? '') as BoardView;
@@ -93,6 +90,13 @@ export async function readBoardView(db: Surreal): Promise<BoardView | undefined>
     }
   }
   return { ...views[0]!, employees, queue: [...queue.values()] };
+}
+
+/** 合并节点快照，保留原版单行格式的读取兼容；一个节点不能覆盖另一节点的员工。 */
+export async function readBoardView(db: Surreal): Promise<BoardView | undefined> {
+  const [rows] = await db.query<[Array<{ json?: string }>]>(
+    'SELECT json, at FROM company_meta WHERE id = company_meta:board_view OR kind = "runner_board" ORDER BY at DESC;');
+  return parseBoardViewRows(rows);
 }
 
 /** The local runner beats every thirty seconds; three missed beats read as offline. */
@@ -338,6 +342,12 @@ const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const rowsOf = (db: Surreal, sql: string, vars?: Record<string, unknown>): Promise<Row[]> =>
   db.query<[Row[]]>(sql, vars).then(result => result[0] ?? []);
 
+const findingsFromHistory = (history: Row[]): string | undefined =>
+  latestFindings([...history].reverse().map(row => ({
+    auditId: keyOf(row.id), action: String(row.action), actor: keyOf(row.actor),
+    at: String(row.cat), evidence: typeof row.evidence === 'string' ? row.evidence : undefined,
+  })))?.file;
+
 /**
  * The findings file a rework message names: the newest return's, numbered over the window a claim's handover reads. Undefined when
  * the task has no return on record.
@@ -346,8 +356,7 @@ export async function findingsFileOf(db: Surreal, task: RecordId): Promise<strin
   // The window is read newest first and handed over oldest first, as the claim's handover history is.
   const history = await rowsOf(db, `SELECT id, action, actor, evidence, at, <string>at AS cat FROM audit
     WHERE task = $task AND !string::starts_with(action, 'ops_') ORDER BY at DESC, id DESC LIMIT ${HANDOVER_ROWS};`, { task });
-  return latestFindings(history.reverse().map(row => ({ auditId: keyOf(row.id), action: String(row.action), actor: keyOf(row.actor),
-    at: String(row.cat), evidence: typeof row.evidence === 'string' ? row.evidence : undefined })))?.file;
+  return findingsFromHistory(history);
 }
 
 /**
@@ -370,26 +379,29 @@ export function renderContextFor(view: BoardView, employeeId: string,
 export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promise<OwnerBoard> {
   const now = opts.now ?? Date.now();
   const nowSec = Math.floor(now / 1000);
-  const [view, beats, employeeRows, openRows, recentRows, policyRows, unsent, ownerLang] = await Promise.all([
-    readBoardView(db),
-    rowsOf(db, 'SELECT runner, host, version, at FROM runner_heartbeat ORDER BY at DESC LIMIT 1;'),
-    rowsOf(db, `SELECT id, role, def, provider, model, idle_since, lane FROM employee
-      WHERE revoked != true AND retired != true AND (def != NONE OR paseo_agent_id != NONE) ORDER BY id;`),
-    rowsOf(db, `SELECT id, title, state, reviewer_role, current_employee, lease_expires_at, project, worktree, acceptance_criteria
-      FROM task WHERE state IN ['ready', 'doing', 'review'] OR current_employee != NONE;`),
-    rowsOf(db, `SELECT task, actor, action, at FROM audit WHERE !string::starts_with(action, 'ops_')
-      ORDER BY at DESC LIMIT ${BOARD_RECENT_ROWS};`),
-    rowsOf(db, 'SELECT agent, lang FROM agent_policy;'),
-    // Every unsent message, not only the open tasks': the messages list shows all of them.
-    rowsOf(db, "SELECT * FROM outbound_message WHERE state != 'sent' ORDER BY created_at DESC;"),
-    ownerLangOf(db),
-  ]);
-  const tasks = new Map(openRows.map(row => [keyOf(row.id), row] as const));
+  const [viewRows, beats, employeeRows, openRows, recentRows, policyRows, unsentRows, ownerLangRows] = await db.query<
+    [Array<{ json?: string }>, Row[], Row[], Row[], Row[], Row[], Row[], unknown[]]
+  >([
+    'SELECT json, at FROM company_meta WHERE id = company_meta:board_view OR kind = "runner_board" ORDER BY at DESC;',
+    'SELECT runner, host, version, at FROM runner_heartbeat ORDER BY at DESC LIMIT 1;',
+    `SELECT id, role, def, provider, model, idle_since, lane FROM employee
+      WHERE revoked != true AND retired != true AND (def != NONE OR paseo_agent_id != NONE) ORDER BY id;`,
+    `SELECT id, title, state, reviewer_role, current_employee, lease_expires_at, project, worktree, acceptance_criteria
+      FROM task WHERE state IN ['ready', 'doing', 'review'] OR current_employee != NONE;`,
+    `SELECT task, actor, action, at FROM audit WHERE !string::starts_with(action, 'ops_')
+      ORDER BY at DESC LIMIT ${BOARD_RECENT_ROWS};`,
+    'SELECT agent, lang FROM agent_policy;',
+    `SELECT id, task, step, state, hold, hold_reason, body, body_verbatim, lang, lang_chosen, translated_text, translated_from_hash, created_at
+      FROM outbound_message WHERE state != 'sent' ORDER BY created_at DESC;`,
+    'SELECT VALUE owner_lang FROM company_meta:config;',
+  ].join('\n'));
+  const view = parseBoardViewRows(viewRows);
+  const unsent = unsentRows ?? [];
+  const rawLang = ownerLangRows?.[0];
+  const ownerLang = typeof rawLang === 'string' && LANG_CODE.test(rawLang) ? rawLang : OWNER_LANG_DEFAULT;
+  const tasks = new Map((openRows ?? []).map(row => [keyOf(row.id), row] as const));
   const previewIds = [...new Map(unsent.map(row => [keyOf(row.task), row.task])).values()];
-  const previewRows = previewIds.length ? await rowsOf(db,
-    'SELECT id, title, context, requirement, resources, acceptance_text FROM task WHERE id IN $ids;', {ids: previewIds}) : [];
-  const contexts = new Map(previewRows.map(row => [keyOf(row.id), workContext({task: row as never}, 'preview', now)]));
-  const holders = openRows.filter(row => row.current_employee && OPEN_STATES.includes(String(row.state)));
+  const holders = (openRows ?? []).filter(row => row.current_employee && OPEN_STATES.includes(String(row.state)));
 
   // The queue as it stands now: only items whose task still waits for the same phase and has no holder.
   const queue = (view?.queue ?? []).filter(item => {
@@ -407,18 +419,49 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
     if (row) focus.set(item.taskId, row);
   }
   const focusIds = [...focus.values()].map(row => row.id);
-  const rowsIn = (sql: string, ids: unknown[]): Promise<Row[]> => ids.length ? rowsOf(db, sql, { ids }) : Promise.resolve([]);
-  const [returns, claims, progress] = await Promise.all([
-    rowsIn("SELECT task FROM audit WHERE task IN $ids AND action IN ['return', 'owner_reject'];", focusIds),
-    Promise.all(holders.map(row => rowsOf(db, "SELECT at FROM audit WHERE task = $task AND action = 'claim' ORDER BY at DESC LIMIT 1;", { task: row.id }))),
-    Promise.all(holders.map(row => rowsOf(db, `SELECT action, evidence, at FROM audit
-      WHERE task = $task AND action != 'claim' AND !string::starts_with(action, 'ops_') ORDER BY at DESC LIMIT 1;`, { task: row.id }))),
-  ]);
+  const outside = new Map<string, unknown>();
+  for (const row of [...(recentRows ?? []), ...unsent]) if (row.task && !tasks.has(keyOf(row.task))) outside.set(keyOf(row.task), row.task);
+
+  const stmts: string[] = [];
+  const vars: Record<string, unknown> = {};
+  let previewIdx = -1, returnsIdx = -1, outsideIdx = -1;
+  if (previewIds.length) {
+    previewIdx = stmts.length;
+    stmts.push('SELECT id, title, context, requirement, resources, acceptance_text FROM task WHERE id IN $previewIds;');
+    vars.previewIds = previewIds;
+  }
+  if (focusIds.length) {
+    returnsIdx = stmts.length;
+    stmts.push("SELECT task FROM audit WHERE task IN $focusIds AND action IN ['return', 'owner_reject'];");
+    vars.focusIds = focusIds;
+  }
+  if (outside.size) {
+    outsideIdx = stmts.length;
+    stmts.push('SELECT id, title FROM task WHERE id IN $outsideIds;');
+    vars.outsideIds = [...outside.values()];
+  }
+  const claimIdxs: number[] = [];
+  const progressIdxs: number[] = [];
+  holders.forEach((row, index) => {
+    const varName = `holder${index}`;
+    vars[varName] = row.id;
+    claimIdxs.push(stmts.length);
+    stmts.push(`SELECT at FROM audit WHERE task = $${varName} AND action = 'claim' ORDER BY at DESC LIMIT 1;`);
+    progressIdxs.push(stmts.length);
+    stmts.push(`SELECT action, evidence, at FROM audit WHERE task = $${varName} AND action != 'claim' AND !string::starts_with(action, 'ops_') ORDER BY at DESC LIMIT 1;`);
+  });
+
+  const batch = stmts.length ? await db.query<Row[][]>(stmts.join('\n'), vars) : [];
+  const previewRows = previewIdx >= 0 ? (batch[previewIdx] ?? []) : [];
+  const returns = returnsIdx >= 0 ? (batch[returnsIdx] ?? []) : [];
+  const outsideRows = outsideIdx >= 0 ? (batch[outsideIdx] ?? []) : [];
+  const contexts = new Map(previewRows.map(row => [keyOf(row.id), workContext({ task: row as never }, 'preview', now)]));
   const leaseFacts = new Map<string, { claimAt?: number; progress?: BoardProgress }>();
   holders.forEach((row, index) => {
-    const last = progress[index]?.[0];
+    const claimRow = batch[claimIdxs[index]!]?.[0];
+    const last = batch[progressIdxs[index]!]?.[0];
     leaseFacts.set(keyOf(row.id), {
-      claimAt: dateMs(claims[index]?.[0]?.at),
+      claimAt: dateMs(claimRow?.at),
       ...(last ? { progress: { at: dateMs(last.at) ?? 0, action: String(last.action), label: labelOf(String(last.action)), summary: summaryOf(last.evidence) } } : {}),
     });
   });
@@ -435,20 +478,16 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
   // Each employee's language: agent_policy is keyed by role, so an employee takes its role's language. A role without one gets no
   // translation rows.
   const langByRole = new Map<string, string>();
-  for (const row of policyRows) {
+  for (const row of policyRows ?? []) {
     // A role that speaks the owner's language gets no translation (see OutboundMessageStore.langOf).
     if (typeof row.lang === 'string' && row.lang && !langMatches(row.lang, ownerLang)) langByRole.set(String(row.agent), row.lang);
   }
-  const roleOfEmployee = new Map(employeeRows.map(row => [keyOf(row.id), String(row.role ?? '')] as const));
+  const roleOfEmployee = new Map((employeeRows ?? []).map(row => [keyOf(row.id), String(row.role ?? '')] as const));
   const langOf = { get: (employeeId: string): string | undefined => langByRole.get(roleOfEmployee.get(employeeId) ?? '') };
   // Titles of the tasks the board names only through activity or messages, outside the open set.
-  const outside = new Map<string, unknown>();
-  for (const row of [...recentRows, ...unsent]) if (row.task && !tasks.has(keyOf(row.task))) outside.set(keyOf(row.task), row.task);
   const titles = new Map<string, string>();
-  if (outside.size) {
-    for (const row of await rowsOf(db, 'SELECT id, title FROM task WHERE id IN $ids;', { ids: [...outside.values()] })) {
-      titles.set(keyOf(row.id), String(row.title ?? ''));
-    }
+  for (const row of outsideRows) {
+    titles.set(keyOf(row.id), String(row.title ?? ''));
   }
   const titleOf = (taskId: string): string => String(tasks.get(taskId)?.title ?? titles.get(taskId) ?? '');
   // A message row. The employee is named only when the caller knows the holder: a queued task has none, so it gets no translation.
@@ -481,18 +520,30 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
   };
 
   // A rework message waits a bounded time for the analysis of the return it answers, judged as the dispatch judges it.
-  const analysing = new Set<string>();
-  const store = new OutboundMessageStore(db);
-  await Promise.all([...focus.keys()].filter(taskId => stepOf(taskId) === 'rework').map(async taskId => {
-    if (await store.awaitingAnalysis(taskId, 'rework').catch(() => false)) analysing.add(taskId);
-  }));
-
   // A rework message names the findings file of the newest return.
+  const analysing = new Set<string>();
   const findingsFile = new Map<string, string>();
-  await Promise.all([...focus.keys()].filter(taskId => returned.has(taskId)).map(async taskId => {
-    const file = await findingsFileOf(db, focus.get(taskId)!.id as RecordId);
-    if (file) findingsFile.set(taskId, file);
-  }));
+  const store = new OutboundMessageStore(db);
+  const reworkFocus = [...focus.keys()].filter(taskId => stepOf(taskId) === 'rework');
+  const returnedFocus = [...focus.keys()].filter(taskId => returned.has(taskId));
+  await Promise.all([
+    ...reworkFocus.map(async taskId => {
+      if (await store.awaitingAnalysis(taskId, 'rework').catch(() => false)) analysing.add(taskId);
+    }),
+    returnedFocus.length ? (async () => {
+      const fStmts: string[] = [];
+      const fVars: Record<string, unknown> = {};
+      returnedFocus.forEach((taskId, i) => {
+        fVars[`rt${i}`] = focus.get(taskId)!.id;
+        fStmts.push(`SELECT id, action, actor, evidence, at, <string>at AS cat FROM audit WHERE task = $rt${i} AND !string::starts_with(action, 'ops_') ORDER BY at DESC, id DESC LIMIT ${HANDOVER_ROWS};`);
+      });
+      const fBatch = await db.query<Row[][]>(fStmts.join('\n'), fVars);
+      returnedFocus.forEach((taskId, i) => {
+        const file = findingsFromHistory(fBatch[i] ?? []);
+        if (file) findingsFile.set(taskId, file);
+      });
+    })() : Promise.resolve(),
+  ]);
 
   // The text a dispatch of this task to this employee would send now: the same render and join the send path makes. Undefined when the
   // view lacks the employee's comm dir or the task has no draft for its next step, so the board shows nothing it cannot render exactly.
@@ -516,7 +567,7 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
       ...(translation ? { translation } : {}) };
   };
 
-  const employees: BoardEmployee[] = employeeRows.map(row => {
+  const employees: BoardEmployee[] = (employeeRows ?? []).map(row => {
     const id = keyOf(row.id);
     const lease = holders.find(task => keyOf(task.current_employee) === id);
     const leaseTask = lease ? keyOf(lease.id) : undefined;
@@ -583,14 +634,14 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
       return messageOf(row, holder ? keyOf(holder) : undefined);
     });
 
-  const recent: BoardActivity[] = recentRows.map(row => {
+  const recent: BoardActivity[] = (recentRows ?? []).map(row => {
     const taskId = row.task ? keyOf(row.task) : undefined;
     const taskTitle = taskId ? (tasks.has(taskId) ? String(tasks.get(taskId)?.title ?? '') : titles.get(taskId)) : undefined;
     return { at: dateMs(row.at) ?? 0, actor: keyOf(row.actor), action: String(row.action), label: labelOf(String(row.action)),
       ...(taskId ? { taskId } : {}), ...(taskTitle !== undefined ? { taskTitle } : {}) };
   });
 
-  const beat = beats[0];
+  const beat = (beats ?? [])[0];
   const beatAt = dateMs(beat?.at);
   const runner: BoardRunner = beat === undefined ? { state: 'unknown' } : {
     state: beatAt !== undefined && now - beatAt <= RUNNER_STALE_MS ? 'online' : 'offline',

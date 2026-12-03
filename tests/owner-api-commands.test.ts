@@ -334,3 +334,41 @@ test('def.list 返回全量编制：路由到原生执行端的定义也对老�
   const out = await ownerApi(ctx, { command: 'def.list' }, 'owner') as { defs: typeof all };
   expect(out.defs.map(d => d.id)).toEqual(['author-antigravity', 'eng-factory']);
 });
+
+test('def.ensure 点查已有定义并合并单次写入，返回可序列化确认对象', async () => {
+  const { Workforce } = await import('../src/workforce.ts');
+  const queries: Array<{ sql: string; params: Record<string, unknown> }> = [];
+  const fakeDb = {
+    query: async (sql: string, params: Record<string, unknown> = {}) => {
+      queries.push({ sql, params });
+      if (sql.startsWith('SELECT thinking,')) {
+        return [[{ thinking: 'high', max_instances: 4, priority: 50, weight: 20, enabled: false }]];
+      }
+      return [[]];
+    },
+  };
+  const wf = new Workforce({ db: fakeDb } as any);
+  const { ctx } = makeFakeCtx({ db: { db: fakeDb } as any, workforce: wf });
+  const result = await ownerApi(ctx, {
+    command: 'def.ensure',
+    id: 'engineering-factory-droid',
+    role: 'engineering',
+    provider: 'factory-droid',
+    model: 'claude-haiku-5-5',
+    quotaLimited: true,
+    workHours: null,
+  }, 'owner');
+  expect(result).toEqual({
+    ok: true,
+    id: 'engineering-factory-droid',
+    role: 'engineering',
+    provider: 'factory-droid',
+    model: 'claude-haiku-5-5',
+  });
+  expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+  expect(queries).toHaveLength(2);
+  expect(queries[1]!.sql).toContain('UPSERT $def MERGE');
+  expect(queries[1]!.sql).toContain('SET quota_limited = $q');
+  expect(queries[1]!.sql).toContain('SET work_hours = NONE');
+  expect(queries[1]!.params).toMatchObject({ thinking: 'high', max: 4, priority: 50, weight: 20, enabled: false });
+});

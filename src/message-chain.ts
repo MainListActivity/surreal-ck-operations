@@ -72,18 +72,42 @@ export async function readMessageChains(db: Surreal): Promise<MessageChain[]> {
   // 流水线里的需求：已规划、还在进行的。它的任务按 requirement_execution.tasks 的顺序一张接一张。
   const [requirements] = await db.query<[Row[]]>(
     "SELECT id, approved_revision, state, root_task FROM product_requirement WHERE planned = true AND state IN ['queued', 'implementing', 'release_pending', 'paused'];").catch(() => [[] as Row[]]);
+  const validReqs = (requirements ?? [])
+    .map(row => ({ requirement: keyOf(row.id), revision: Number(row.approved_revision), paused: row.state === 'paused' }))
+    .filter(r => Number.isInteger(r.revision));
   const pipelines: Array<{ requirement: string; revision: number; approval: Approval; plan: IterationPlan; tasks: string[]; paused: boolean }> = [];
-  for (const row of requirements ?? []) {
-    const requirement = keyOf(row.id), revision = Number(row.approved_revision);
-    if (!Number.isInteger(revision)) continue;
+  if (validReqs.length) {
     try {
-      const [[approval], [plan], [run]] = await db.query<[Array<{ snapshot: string }>, Array<{ body: string }>, Array<{ tasks?: string[] }>]>(
-        'SELECT snapshot FROM $approval; SELECT body FROM $plan; SELECT tasks FROM $run;', {
-          approval: new RecordId('requirement_approval', `${requirement}:${revision}`), plan: new RecordId('requirement_plan', `${requirement}:${revision}`),
-          run: new RecordId('requirement_execution', `${requirement}:${revision}`) });
-      if (!approval || !plan) continue;
-      pipelines.push({ requirement, revision, approval: JSON.parse(approval.snapshot) as Approval, plan: iterationPlan(JSON.parse(plan.body)),
-        tasks: run?.tasks ?? [], paused: row.state === 'paused' });
+      const approvalIds = validReqs.map(r => new RecordId('requirement_approval', `${r.requirement}:${r.revision}`));
+      const planIds = validReqs.map(r => new RecordId('requirement_plan', `${r.requirement}:${r.revision}`));
+      const runIds = validReqs.map(r => new RecordId('requirement_execution', `${r.requirement}:${r.revision}`));
+      const [approvals, plans, runs] = await db.query<[
+        Array<{ id: unknown; snapshot: string }>,
+        Array<{ id: unknown; body: string }>,
+        Array<{ id: unknown; tasks?: string[] }>,
+      ]>(
+        'SELECT id, snapshot FROM requirement_approval WHERE id IN $approvalIds; SELECT id, body FROM requirement_plan WHERE id IN $planIds; SELECT id, tasks FROM requirement_execution WHERE id IN $runIds;',
+        { approvalIds, planIds, runIds },
+      );
+      const approvalBy = new Map((approvals ?? []).map(row => [keyOf(row.id), row] as const));
+      const planBy = new Map((plans ?? []).map(row => [keyOf(row.id), row] as const));
+      const runBy = new Map((runs ?? []).map(row => [keyOf(row.id), row] as const));
+      for (const r of validReqs) {
+        const key = `${r.requirement}:${r.revision}`;
+        const approval = approvalBy.get(key);
+        const plan = planBy.get(key);
+        if (!approval || !plan) continue;
+        try {
+          pipelines.push({
+            requirement: r.requirement,
+            revision: r.revision,
+            approval: JSON.parse(approval.snapshot) as Approval,
+            plan: iterationPlan(JSON.parse(plan.body)),
+            tasks: runBy.get(key)?.tasks ?? [],
+            paused: r.paused,
+          });
+        } catch { /* 读不出规划的需求不预排，已建任务照常按任务链显示。 */ }
+      }
     } catch { /* 读不出规划的需求不预排，已建任务照常按任务链显示。 */ }
   }
   const pipelineOfRoot = new Map(pipelines.filter(p => p.tasks[0]).map(p => [rootOf(p.tasks[0]!), p] as const));

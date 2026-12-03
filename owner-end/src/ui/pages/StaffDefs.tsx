@@ -5,7 +5,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { launchPreview } from '../../../../src/runner/native-args.ts';
 import { parseWorkHours, workHoursText, type WorkHours } from '../../../../src/work-hours.ts';
-import { outcomeText, runCommand } from '../api.ts';
+import { outcomeText, runCommand, type Outcome } from '../api.ts';
 import { Dialog, Field, NoticeLine, useAction } from '../common.tsx';
 
 /** def.list 返回的一条（见 src/workforce.ts EmployeeDef）。 */
@@ -87,6 +87,16 @@ export function launchText(def: Pick<DefRow, 'provider' | 'model' | 'thinking'>)
   return preview.via === 'native' ? preview.argv.join(' ') : `经 Paseo 启动 ${def.provider}，模型 ${def.model}`;
 }
 
+/** 合并同屏两个偏好组件对 dispatch.preference 的并发读取。 */
+let inflightPreference: Promise<Outcome<{ preferredProvider?: string; lanePreference?: Record<string, string[]> }>> | undefined;
+function readDispatchPreference() {
+  if (!inflightPreference) {
+    inflightPreference = runCommand<{ preferredProvider?: string; lanePreference?: Record<string, string[]> }>('dispatch.preference')
+      .finally(() => { setTimeout(() => { inflightPreference = undefined; }, 0); });
+  }
+  return inflightPreference;
+}
+
 /**
  * 优先订阅：该 CLI 还有合格候选时，新任务先保留等它（其余供应商候选显示「优先订阅 … 等待中」）；
  * 「不设优先」则所有合格候选纯按权重竞争。写入 company_meta:config.preferred_provider。
@@ -96,7 +106,7 @@ export function ProviderPreference({ defs }: { defs: DefRow[] }) {
   const [problem, setProblem] = useState('');
   const { busy, notice, run } = useAction();
   useEffect(() => {
-    void runCommand<{ preferredProvider?: string }>('dispatch.preference').then(out => {
+    void readDispatchPreference().then(out => {
       if (out.kind === 'ok') setValue(out.result.preferredProvider ?? '');
       else setProblem(`优先订阅读取失败：${outcomeText(out, '')}`);
     });
@@ -136,7 +146,7 @@ export function LanePreferenceEditor() {
     return { kind: key.slice(0, at), name: key.slice(at + 1), providers: providers.join('、') };
   });
   useEffect(() => {
-    void runCommand<{ lanePreference?: Record<string, string[]> }>('dispatch.preference').then(out => {
+    void readDispatchPreference().then(out => {
       if (out.kind === 'ok') setRows(toRows(out.result.lanePreference));
       else setProblem(`通道偏好读取失败：${outcomeText(out, '')}`);
     });
@@ -266,7 +276,7 @@ function DefEditor({ role, def, allDefs, onClose, onSaved }: {
     <Dialog title={def ? `编辑员工定义 ${def.id}` : '新增员工定义'} onClose={onClose} wide footer={(
       <div class="button-row end">
         <button type="button" disabled={busy} onClick={onClose}>取消</button>
-        <button type="button" class="primary" disabled={busy} onClick={save}>保存</button>
+        <button type="button" class="primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>
       </div>
     )}>
       <div class="form">

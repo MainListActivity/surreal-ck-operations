@@ -186,7 +186,7 @@ async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: stri
   }
   if (isRunnerCommand(command)) return queueJob(deps, db, who, command, input);
   if (IDENTITY_COMMANDS.has(command)) return identityCommand(cfg(), db, command, input, deps.fetch);
-  if (POLICY_COMMANDS.has(command)) return policyCommand(db, command, input, who.actor, cfg().locks);
+  if (POLICY_COMMANDS.has(command)) return policyCommand(db, command, input, who.actor, command === 'guard.list' ? cfg().locks : undefined);
   if (TRANSLATE_COMMANDS.has(command)) {
     if (command === 'translate.preview') return translatePreview(cfg(), input, deps.fetch);
     return translateMessage(new OutboundMessageStore(db), cfg(), input, who.actor, deps.fetch);

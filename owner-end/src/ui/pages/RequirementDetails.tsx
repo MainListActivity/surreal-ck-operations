@@ -58,22 +58,28 @@ export function RequirementDetail({ id, products, onDirtyChange }: { id: string;
   }, []);
 
   const refresh = useCallback(async (full = false) => {
-    const out = await runCommand<{ requirement: Req }>('requirement.get', { id }).catch(() => undefined);
+    const [out, execOut] = await Promise.all([
+      runCommand<{ requirement: Req }>('requirement.get', { id }).catch(() => undefined),
+      runCommand<Details>('requirement.execution', { id }).catch(() => undefined),
+    ]);
     if (!alive.current) return undefined;
+    if (execOut?.kind === 'ok') { setDetails(execOut.result); setDetailsError(''); }
+    else setDetailsError(execOut ? outcomeText(execOut, '') : '执行进度读取失败');
     if (out?.kind !== 'ok') { if (!full) setLoadError(out ? outcomeText(out, '') : '需求读取失败'); return undefined; }
     const next = out.result.requirement;
     setR(next);
     setLoadError('');
     setRefreshedAt(Date.now());
-    await loadDetails();
     if (full) {
-      void loadPolicy(next.project);
-      void runCommand<{ feedback: FeedbackView[] }>('feedback.list', { project: next.project, requirement: next.id })
-        .then(f => alive.current && setFeedback(f.kind === 'ok' ? f.result.feedback : []))
-        .catch(() => alive.current && setFeedback([]));
+      void Promise.all([
+        loadPolicy(next.project),
+        runCommand<{ feedback: FeedbackView[] }>('feedback.list', { project: next.project, requirement: next.id })
+          .then(f => alive.current && setFeedback(f.kind === 'ok' ? f.result.feedback : []))
+          .catch(() => alive.current && setFeedback([])),
+      ]);
     }
     return next;
-  }, [id, loadDetails, loadPolicy]);
+  }, [id, loadPolicy]);
 
   useEffect(() => { void refresh(true).then(next => { if (!next && alive.current) setLoadError(prev => prev || '需求读取失败'); }); }, [refresh]);
 

@@ -1,6 +1,7 @@
 import { useLiveRefresh } from '../realtime.ts';
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { outcomeText, runCommand } from '../api.ts';
+import { useTasks } from '../store.ts';
 import {
   Badge, Dialog, EmptyState, ErrorState, Field, FilterTabs, Loading, NoticeLine, PageHeader, Pre, RoleSelect, Section, roleText, timeText, useAction,
 } from '../common.tsx';
@@ -53,25 +54,12 @@ export function TasksPage({ route }: { route: Route }) {
 }
 
 function TaskList({ route }: { route: Route }) {
-  const [tasks, setTasks] = useState<TaskRow[]>();
-  const [error, setError] = useState('');
+  const shared = useTasks();
+  const tasks = shared.data as TaskRow[] | undefined;
+  const error = shared.error;
   const [query, setQuery] = useState('');
   const [creating, setCreating] = useState(false);
-  const [tick, setTick] = useState(0);
   const group = GROUPS.some(g => g.id === route.params.s) ? route.params.s! : 'all';
-
-  useEffect(() => {
-    let active = true;
-    setError('');
-    void runCommand<{ tasks?: TaskRow[] }>('task.list').then(out => {
-      if (!active) return;
-      if (out.kind === 'ok') setTasks(out.result.tasks ?? []);
-      else setError(outcomeText(out, ''));
-    }).catch(() => active && setError('任务列表读取失败'));
-    return () => { active = false; };
-  }, [tick]);
-
-  useLiveRefresh(['task'], () => setTick(t => t + 1), !creating);
   const counts = useMemo(() => Object.fromEntries(GROUPS.map(g => [g.id, (tasks ?? []).filter(t => inGroup(t.state, g.id)).length])), [tasks]);
   const needle = query.trim().toLowerCase();
   const rows = (tasks ?? []).filter(t => inGroup(t.state, group) && (!needle || (t.title ?? '').toLowerCase().includes(needle) || taskIdOf(t).includes(needle)));
@@ -91,7 +79,7 @@ function TaskList({ route }: { route: Route }) {
           <input type="search" placeholder="搜索任务标题或编号" value={query} onInput={e => setQuery(e.currentTarget.value)} />
         </label>
       </div>
-      {error ? <ErrorState message={error} onRetry={() => setTick(t => t + 1)} /> : null}
+      {error ? <ErrorState message={error} onRetry={() => void shared.reload()} /> : null}
       {!tasks && !error ? <Loading label="正在读取任务…" rows={5} /> : null}
       {tasks && !rows.length ? (
         <EmptyState title={tasks.length ? '没有符合条件的任务' : '还没有执行任务'}>
@@ -122,7 +110,7 @@ function TaskList({ route }: { route: Route }) {
       {creating ? (
         <Dialog wide title="新建执行任务" onClose={() => setCreating(false)}>
           <p class="hint">直接派给员工执行。还没决定要不要做的事，请先放进<a href="#requirements">需求</a>，由你确认后再开工。</p>
-          <TaskForm onDone={() => { setCreating(false); setTick(t => t + 1); }} onCancel={() => setCreating(false)} />
+          <TaskForm onDone={() => { setCreating(false); void shared.reload(); }} onCancel={() => setCreating(false)} />
         </Dialog>
       ) : null}
     </div>

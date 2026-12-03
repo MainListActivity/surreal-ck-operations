@@ -41,6 +41,7 @@ export interface StorageLike {
 }
 
 export const SESSION_KEY = 'sck.owner.session';
+export const CONFIG_KEY = 'sck.owner.config';
 export const PKCE_KEY = 'sck.owner.pkce';
 export const CALLBACK_PATH = '/auth/callback';
 /** 距离过期不足这么久（毫秒）就续期。 */
@@ -171,6 +172,7 @@ function defaultStorage(): StorageLike | undefined {
 export function setAuthStorage(next: StorageLike | undefined): void {
   storage = next;
   memory = undefined;
+  configCache = undefined;
 }
 
 function isSession(value: unknown): value is Session {
@@ -252,14 +254,80 @@ function isConfig(value: unknown): value is AuthConfig {
   return ['issuer', 'clientId', 'authorizeUrl', 'tokenUrl', 'audience'].every(k => typeof v[k] === 'string' && v[k] !== '');
 }
 
-/** GET /api/config（无需登录），成功后缓存。 */
+export function clearConfigCache(): void {
+  configCache = undefined;
+  try {
+    storage?.removeItem(CONFIG_KEY);
+  } catch {
+    // 忽略
+  }
+}
+
+/** GET /api/config（无需登录），成功后缓存在内存与 sessionStorage（仅浏览器默认 fetch）。 */
 export async function loadConfig(fetcher: Fetcher = fetch): Promise<AuthConfig> {
   if (configCache) return configCache;
+  if (fetcher === fetch) {
+    try {
+      const raw = storage?.getItem(CONFIG_KEY);
+      if (raw) {
+        const cached: unknown = JSON.parse(raw);
+        if (isConfig(cached)) {
+          configCache = cached;
+          return cached;
+        }
+      }
+    } catch {
+      // 损坏的缓存回退为重新拉取
+    }
+  }
   const res = await fetcher('/api/config', { headers: { Accept: 'application/json' } });
   const json: unknown = await res.json().catch(() => undefined);
   if (!res.ok || !isConfig(json)) throw new Error('登录配置读取失败，请稍后重试');
   configCache = json;
+  if (fetcher === fetch) {
+    try {
+      storage?.setItem(CONFIG_KEY, JSON.stringify(json));
+    } catch {
+      // 忽略存储写入失败
+    }
+  }
   return json;
+}
+
+export type ParsedMe =
+  | { ok: true; me: { sub: string; roles: string[]; exp: number } }
+  | { ok: false; code: 'unauthorized' | 'forbidden' };
+
+/**
+ * 本地解码 JWT payload 提取老板身份与过期时间，消除首屏阻塞的 GET /api/me 请求；
+ * 令牌的 RS256 签名与签发者校验由公司库 `DEFINE ACCESS owner TYPE JWT` 权威执行。
+ */
+export function parseMeFromToken(token: string, now: number = Date.now()): ParsedMe {
+  const part = token.split('.')[1];
+  if (!part) return { ok: false, code: 'unauthorized' };
+  let payload: Record<string, unknown>;
+  try {
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+    const bytes = Uint8Array.from(atob(b64 + pad), (c) => c.charCodeAt(0));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, code: 'unauthorized' };
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return { ok: false, code: 'unauthorized' };
+  }
+  const { sub, ac, exp, rl } = payload;
+  if (typeof sub !== 'string' || !sub || typeof ac !== 'string' || typeof exp !== 'number' || !Number.isFinite(exp)) {
+    return { ok: false, code: 'unauthorized' };
+  }
+  if (exp * 1000 <= now) return { ok: false, code: 'unauthorized' };
+  const roles = Array.isArray(rl)
+    ? rl.filter((item): item is string => typeof item === 'string')
+    : typeof rl === 'string'
+      ? [rl]
+      : [];
+  if (ac !== 'owner' || !roles.includes('Owner')) return { ok: false, code: 'forbidden' };
+  return { ok: true, me: { sub, roles, exp } };
 }
 
 /** 生成 PKCE 临时项并返回授权地址；调用方负责跳转。 */
@@ -363,6 +431,7 @@ export async function accessToken(fetcher: Fetcher = fetch, now: number = Date.n
 /** 退出：纯前端，清空内存与 sessionStorage。 */
 export function signOutLocal(): void {
   clearSession();
+  clearConfigCache();
   try {
     storage?.removeItem(PKCE_KEY);
   } catch {

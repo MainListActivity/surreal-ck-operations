@@ -1,22 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { beginLogin, CALLBACK_PATH, completeLogin, LOGIN_LABEL, LOGIN_HINT } from './auth.ts';
 import { logout, onUnauthorized, readMe, type Me } from './api.ts';
-import { Dialog, NoticeLine, useAction } from './common.tsx';
+import { Dialog, Loading, NoticeLine, useAction } from './common.tsx';
 import { onDuty } from './meeting-rooms.ts';
 import { clockText, hrefOf, routeOf, SYSTEM_PAGES, withDraft, withoutDraft, type Drafts, type PageId } from './model.ts';
 import { Palette } from './Palette.tsx';
-import { BoardPage } from './pages/Board.tsx';
 import { ProjectsPage } from './pages/Projects.tsx';
 import { TodayPage } from './pages/Today.tsx';
 import { resetShared, useDispatch, useLiveDashboard, useRequirements, useTasks } from './store.ts';
 import { decisionQueue, projectTone } from './today.ts';
-import { NotesPage } from './pages/Notes.tsx';
-import { OpsPage } from './pages/Ops.tsx';
-import { OverviewPage } from './pages/Overview.tsx';
-import { RequirementsPage } from './pages/Requirements.tsx';
-import { StaffPage } from './pages/Staff.tsx';
-import { TasksPage } from './pages/Tasks.tsx';
 import { holdLive, useLiveState } from './realtime.ts';
+
+function lazyPage<P extends object>(load: () => Promise<preact.ComponentType<P>>) {
+  let Cached: preact.ComponentType<P> | undefined;
+  let pending: Promise<void> | undefined;
+  return function Lazy(props: P) {
+    const [, setReady] = useState(0);
+    useEffect(() => {
+      if (Cached) return;
+      let active = true;
+      pending ??= load().then((C) => { Cached = C; });
+      void pending.then(() => { if (active) setReady((n) => n + 1); });
+      return () => { active = false; };
+    }, []);
+    return Cached ? <Cached {...props} /> : <Loading label="正在加载页面…" rows={4} />;
+  };
+}
+
+const OverviewPage = lazyPage(() => import('./pages/Overview.tsx').then((m) => m.OverviewPage));
+const RequirementsPage = lazyPage(() => import('./pages/Requirements.tsx').then((m) => m.RequirementsPage));
+const TasksPage = lazyPage(() => import('./pages/Tasks.tsx').then((m) => m.TasksPage));
+const BoardPage = lazyPage(() => import('./pages/Board.tsx').then((m) => m.BoardPage));
+const NotesPage = lazyPage(() => import('./pages/Notes.tsx').then((m) => m.NotesPage));
+const StaffPage = lazyPage(() => import('./pages/Staff.tsx').then((m) => m.StaffPage));
+const OpsPage = lazyPage(() => import('./pages/Ops.tsx').then((m) => m.OpsPage));
 
 function LiveIndicator() {
   const state = useLiveState();

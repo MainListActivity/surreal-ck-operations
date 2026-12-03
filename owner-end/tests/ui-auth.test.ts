@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
-  PKCE_KEY, SESSION_KEY, accessToken, beginLogin, buildAuthorizeUrl, challengeOf, clearSession, codeExchangeBody, completeLogin,
-  currentSession, needsRefresh, newState, newVerifier, parseCallback, parseTokenResponse, refreshBody, refreshSession, savePkce,
+  PKCE_KEY, SESSION_KEY, accessToken, beginLogin, buildAuthorizeUrl, challengeOf, clearConfigCache, clearSession, codeExchangeBody, completeLogin,
+  currentSession, loadConfig, needsRefresh, newState, newVerifier, parseCallback, parseMeFromToken, parseTokenResponse, refreshBody, refreshSession, savePkce,
   setAuthStorage, stateMatches, storeSession, takePkce, type AuthConfig, type StorageLike,
 } from '../src/ui/auth.ts';
-import { onUnauthorized, outcomeOf } from '../src/ui/api.ts';
+import { onUnauthorized, outcomeOf, readMe } from '../src/ui/api.ts';
 
 class MemoryStorage implements StorageLike {
   private readonly items = new Map<string, string>();
@@ -250,5 +250,43 @@ describe('401 处理', () => {
   test('202 pending：网关把任务号放在 error.message 里', async () => {
     const out = await outcomeOf(new Response(JSON.stringify({ ok: false, error: { code: 'pending', message: 'job-42' } }), { status: 202 }));
     expect(out).toEqual({ kind: 'pending', jobId: 'job-42', message: '已排队，执行端处理中' });
+  });
+});
+
+function jwtWith(payload: Record<string, unknown>): string {
+  const encode = (v: unknown) => btoa(JSON.stringify(v)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode(payload)}.sig`;
+}
+
+describe('本地 JWT 解码与 0 HTTP readMe', () => {
+  test('parseMeFromToken 识别老板、拒绝非老板与过期令牌', () => {
+    const now = 1_700_000_000_000;
+    const exp = Math.floor(now / 1000) + 600;
+    expect(parseMeFromToken(jwtWith({ sub: 'owner-1', ac: 'owner', rl: ['Owner'], exp }), now))
+      .toEqual({ ok: true, me: { sub: 'owner-1', roles: ['Owner'], exp } });
+    expect(parseMeFromToken(jwtWith({ sub: 'agent-1', ac: 'agent', rl: [], exp }), now))
+      .toEqual({ ok: false, code: 'forbidden' });
+    expect(parseMeFromToken(jwtWith({ sub: 'owner-1', ac: 'owner', rl: ['Owner'], exp: Math.floor(now / 1000) - 1 }), now))
+      .toEqual({ ok: false, code: 'unauthorized' });
+    expect(parseMeFromToken('not-a-jwt', now)).toEqual({ ok: false, code: 'unauthorized' });
+  });
+
+  test('readMe 不发 HTTP 请求直接返回本地身份；无会话返回 undefined；非老板抛错', async () => {
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => { fetchCalls++; throw new Error('should not fetch'); }) as unknown as typeof fetch;
+    try {
+      expect(await readMe()).toBeUndefined();
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      storeSession({ accessToken: jwtWith({ sub: 'boss', ac: 'owner', rl: ['Owner'], exp }), expiresAt: exp * 1000 });
+      expect(await readMe()).toEqual({ me: { sub: 'boss', roles: ['Owner'], exp } });
+      storeSession({ accessToken: jwtWith({ sub: 'worker', ac: 'agent', rl: [], exp }), expiresAt: exp * 1000 });
+      await expect(readMe()).rejects.toThrow('当前账号不是老板');
+      expect(fetchCalls).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearConfigCache();
+      clearSession();
+    }
   });
 });

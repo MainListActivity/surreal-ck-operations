@@ -1,15 +1,15 @@
 {
-  "version": "0.13.89",
-  "title": "单供应商耗尽/认证失效自动熔断与跨供应商无阻塞分流",
+  "version": "0.13.90",
+  "title": "老板端直连 SurrealDB 极致性能优化与修复员工定义编辑报错",
   "changes": [
-    "native.ts 保留 CLI error/turn.failed 的脱敏诊断信息，并从 stderr 在内存中识别 401/429 分类枚举，不再被“缺少 result 终态”掩盖导致只退回不熔断。",
-    "provider-failover.ts、dispatcher.ts 与 turn-closeout.ts 统一将认证失效/未登录及 502/503 纳入供应商熔断与跨订阅分流；优先订阅处于冷却或待探测期间不阻塞其他健康订阅接单。",
-    "quota-store.ts 从快照提取已耗尽窗口的重置时间 resetsAt，避免周期性长冷却误算成短退避。"
+    "修复 def.ensure 返回 undefined 导致前端 JSON 反序列化报错与长时间无响应问题，upsertDef 与 taskDetail 合并为单次多语句批处理查询，员工编辑弹窗补齐保存加载态与并发去重。",
+    "老板端完全消除冗余 HTTP 轮询与启动阻塞：/api/me 改为本地 JWT 解析、/api/config 增加 sessionStorage 会话缓存，agent.list/policy/guard/message.draft 等纯 DB 命令直连 SurrealDB 执行。",
+    "重构 board、runtime-dashboard、message-chain 与 requirements 查询为多语句批处理并增加 5 分钟统计缓存；新增写优先通道、22 表并行 LIVE 订阅、heartbeat 就地补丁更新及路由级代码分割（主包 app.js 从 272KB 降至 ~36KB）。"
   ],
   "impact": [
-    "当优先订阅或任一模型供应商出现额度耗尽、认证失效或服务不可用时，系统在首个失败回合即冷却该供应商并自动切到其余有额度健康员工，不再卡死队列。",
+    "老板端首屏与页面切换大幅提速，弱网 50KB/s 环境下不再因后台 LIVE 刷新阻塞写操作，编辑员工定义可秒级保存生效。",
     "沿用 schema 074，无数据库迁移。"
   ],
-  "migration": "无 schema 变化（沿用 schema 074）。发布作业自动更新老板端与执行端发行包。",
-  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.88；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
+  "migration": "无 schema 变化（沿用 schema 074）。发布作业自动更新老板端前端、云端后端与执行端发行包。",
+  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.89；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
 }

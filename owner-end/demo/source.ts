@@ -1,6 +1,7 @@
 // 仅由 demo/server.ts 的构建别名加载，替换 src/ui/source.ts：本地设计模式不连接任何数据库，
 // 数据来自本机演示服务的 /api/dashboard、/api/board 与 /api/events（SSE）。
-import type { RuntimeDashboard } from '../../src/runtime-dashboard.ts';
+import type { Requirement } from '../../src/iteration/requirements.ts';
+import type { HostMetrics, RuntimeDashboard } from '../../src/runtime-dashboard.ts';
 import { parseLiveFrame, readLiveChunk } from '../src/ui/sse.ts';
 import type { OwnerBoard } from '../src/ui/types.ts';
 
@@ -37,10 +38,55 @@ export async function runOwnerCommand(): Promise<never> {
   throw new SourceError('unavailable', '设计模式不在页面内执行命令');
 }
 
+async function postCmd<T>(command: string, input: Record<string, unknown> = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch('/api/cmd', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command, input }),
+    });
+  } catch {
+    throw new SourceError('network');
+  }
+  const body = (await res.json().catch(() => undefined)) as { ok?: boolean; result?: T; error?: { message?: string } } | undefined;
+  if (res.ok && body?.ok === true) return body.result as T;
+  throw new SourceError('unavailable', body?.error?.message ?? '');
+}
+
 export const readDashboardData = (): Promise<RuntimeDashboard> => read<RuntimeDashboard>('/api/dashboard');
 export const readBoardData = (): Promise<OwnerBoard> => read<OwnerBoard>('/api/board');
 /** 演示模式没有任务链数据：消息链区块显示为空。 */
 export const readChainsData = async (): Promise<never[]> => [];
+
+export interface HeartbeatPatch {
+  at: number;
+  beats: Array<{ runner: string; host?: string; at?: number }>;
+  telemetry: Array<{ runner: string; node?: string; at?: number; metrics?: HostMetrics }>;
+}
+
+export const readHeartbeatsData = async (): Promise<HeartbeatPatch> => ({ at: Date.now(), beats: [], telemetry: [] });
+
+export async function readDispatchPausedData(): Promise<{ paused: boolean }> {
+  const out = await postCmd<{ paused?: boolean }>('status');
+  return { paused: out.paused === true };
+}
+
+export async function readTaskSummariesData(): Promise<Array<Record<string, unknown>>> {
+  const out = await postCmd<{ tasks?: Array<Record<string, unknown>> }>('task.list');
+  return out.tasks ?? [];
+}
+
+export async function readRequirementsWithStageData(project?: string, offset = 0): Promise<Array<Requirement & { stage?: string }>> {
+  const out = await postCmd<{ requirements: Requirement[] }>('requirement.list', { ...(project ? { project } : {}), offset });
+  const rows = out.requirements.map((r) => ({ ...r })) as Array<Requirement & { stage?: string }>;
+  const active = rows.filter((r) => r.state === 'release_pending' || r.state === 'implementing').slice(0, 20);
+  await Promise.all(active.map(async (r) => {
+    const ex = await postCmd<{ execution: { stage: string } | null }>('requirement.execution', { id: r.id }).catch(() => undefined);
+    if (ex?.execution?.stage) r.stage = ex.execution.stage;
+  }));
+  return rows;
+}
 
 export function openLive(handlers: LiveHandlers): () => void {
   const abort = new AbortController();

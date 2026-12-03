@@ -1,7 +1,8 @@
 import { useLiveRefresh } from '../realtime.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { ProductPolicy, Requirement } from '../../../../src/iteration/requirements.ts';
-import { runCommand, outcomeText } from '../api.ts';
+import { runCommand, outcomeText, readRequirementsWithStage } from '../api.ts';
+import { useRequirements } from '../store.ts';
 import { Badge, Dialog, EmptyState, ErrorState, Field, FilterTabs, Loading, NoticeLine, PageHeader, type Notice } from '../common.tsx';
 import { REQUIREMENT_GROUPS, groupCounts, inGroup, nextStep, priorityText, stateOf } from '../iteration.ts';
 import { hrefOf, splitLines, type Route } from '../model.ts';
@@ -56,10 +57,11 @@ function RequirementList({ route, products, productError, reloadProducts, onDirt
   const settingsOpen = route.params.settings === '1';
   const params = { p: project || undefined, view: view === 'feedback' ? 'feedback' : undefined, s: group === 'all' ? undefined : group };
 
-  const [items, setItems] = useState<Requirement[]>();
-  const [stages, setStages] = useState<Record<string, string>>({});
   const [offset, setOffset] = useState(0);
-  const [error, setError] = useState('');
+  const sharedReqs = useRequirements();
+  const useShared = !project && offset === 0;
+  const [pagedItems, setPagedItems] = useState<Array<Requirement & { stage?: string }>>();
+  const [pagedError, setPagedError] = useState('');
   const [query, setQuery] = useState('');
   const [tick, setTick] = useState(0);
   const [policy, setPolicy] = useState<ProductPolicy>();
@@ -72,24 +74,22 @@ function RequirementList({ route, products, productError, reloadProducts, onDirt
   useEffect(() => { setOffset(0); }, [project]);
 
   useEffect(() => {
+    if (useShared) {
+      listScope.current = '';
+      setPagedItems(undefined);
+      setPagedError('');
+      return;
+    }
     const current = ++generation.current;
-    setError('');
+    setPagedError('');
     const scope = `${project}:${offset}`;
-    if (listScope.current !== scope) { setItems(undefined); listScope.current = scope; }
-    void runCommand<{ requirements: Requirement[] }>('requirement.list', { ...(project ? { project } : {}), offset }).then(async out => {
+    if (listScope.current !== scope) { setPagedItems(undefined); listScope.current = scope; }
+    void readRequirementsWithStage(project || undefined, offset).then(out => {
       if (current !== generation.current) return;
-      if (out.kind !== 'ok') { setError(outcomeText(out, '')); return; }
-      setItems(out.result.requirements);
-      // 待发布的需求再读执行阶段，区分合并、上线核验及证据缺失。
-      const pending = out.result.requirements.filter(r => r.state === 'release_pending' || r.state === 'implementing').slice(0, 20);
-      const found: Record<string, string> = {};
-      await Promise.all(pending.map(async r => {
-        const ex = await runCommand<{ execution: { stage: string } | null }>('requirement.execution', { id: r.id }).catch(() => undefined);
-        if (ex?.kind === 'ok' && ex.result.execution?.stage) found[r.id] = ex.result.execution.stage;
-      }));
-      if (current === generation.current) setStages(found);
-    }).catch(() => current === generation.current && setError('需求列表读取失败'));
-  }, [project, offset, tick]);
+      if (out.kind === 'ok') setPagedItems(out.result);
+      else setPagedError(outcomeText(out, ''));
+    }).catch(() => current === generation.current && setPagedError('需求列表读取失败'));
+  }, [useShared, project, offset, tick]);
 
   useEffect(() => {
     let active = true;
@@ -102,16 +102,21 @@ function RequirementList({ route, products, productError, reloadProducts, onDirt
     return () => { active = false; };
   }, [project, tick]);
 
-  useLiveRefresh(['product_requirement','product_iteration','requirement_execution','task'], () => setTick(t => t + 1), !settingsOpen);
+  useLiveRefresh(['product_requirement', 'product_iteration', 'requirement_execution'], () => {
+    if (useShared) void sharedReqs.reload();
+    else setTick(t => t + 1);
+  }, !settingsOpen);
+  const items = useShared ? sharedReqs.data : pagedItems;
+  const error = useShared ? sharedReqs.error : pagedError;
   const productName = (id: string) => products?.find(p => p.id === id)?.name ?? id;
   const counts = useMemo(() => groupCounts(items ?? []), [items]);
   const needle = query.trim().toLowerCase();
   const rows = useMemo(() => (items ?? [])
     .filter(r => inGroup(r.state, group) && (!needle || r.title.toLowerCase().includes(needle) || r.problem.toLowerCase().includes(needle)))
-    .map(r => ({ r, next: nextStep(r, stages[r.id]) }))
+    .map(r => ({ r, next: nextStep(r, (r as Requirement & { stage?: string }).stage) }))
     .sort((a, b) => Number(b.next.owner) - Number(a.next.owner) || a.r.priority - b.r.priority || String(b.r.updated_at).localeCompare(String(a.r.updated_at))),
-  [items, group, needle, stages]);
-  const decide = (items ?? []).filter(r => nextStep(r, stages[r.id]).owner).length;
+  [items, group, needle]);
+  const decide = (items ?? []).filter(r => nextStep(r, (r as Requirement & { stage?: string }).stage).owner).length;
 
   const product = products?.find(p => p.id === project);
 
@@ -166,7 +171,7 @@ function RequirementList({ route, products, productError, reloadProducts, onDirt
             </label>
           </div>
           {items && decide ? <p class="list-summary"><strong>{decide}</strong> 条需要你处理，已排在最前。</p> : null}
-          {error ? <ErrorState message={error} onRetry={() => setTick(t => t + 1)} /> : null}
+          {error ? <ErrorState message={error} onRetry={() => (useShared ? void sharedReqs.reload() : setTick(t => t + 1))} /> : null}
           {!items && !error ? <Loading label="正在读取需求…" rows={5} /> : null}
           {items && !rows.length ? (
             items.length ? (

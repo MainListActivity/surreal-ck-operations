@@ -3,10 +3,14 @@ import type { RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
  * 页面与 Worker 的接口。每个请求带 `Authorization: Bearer <accessToken>`，令牌见 auth.ts（内存 + sessionStorage）。
  * 不读写 cookie，不使用 localStorage。
  */
-import { accessToken, clearSession, signOutLocal, type Fetcher } from './auth.ts';
+import { accessToken, clearSession, parseMeFromToken, signOutLocal, type Fetcher } from './auth.ts';
 import { errorText } from './model.ts';
 import type { OwnerBoard } from './types.ts';
-import { readBoardData, readChainsData, readDashboardData, runOwnerCommand, runsInPage, SourceError } from './source.ts';
+import {
+  readBoardData, readChainsData, readDashboardData, readDispatchPausedData, readHeartbeatsData,
+  readRequirementsWithStageData, readTaskSummariesData, runOwnerCommand, runsInPage, SourceError,
+  type HeartbeatPatch,
+} from './source.ts';
 
 export type Outcome<T> =
   | { kind: 'ok'; result: T }
@@ -111,7 +115,7 @@ export async function runCommand<T = unknown>(command: string, input: Record<str
     if (error instanceof SourceError) {
       if (error.code === 'unauthorized') return unauthorized();
       if (error.code === 'unavailable') return { kind: 'error', status: 503, code: 'unavailable', message: error.message };
-      return networkError();
+      return { kind: 'error', status: 0, code: 'network', message: error.message };
     }
     const { failureOf } = await import('../errors.ts');
     const { status, body } = failureOf(error);
@@ -128,22 +132,32 @@ async function fromSource<T>(read: () => Promise<T>): Promise<Outcome<T>> {
     if (error instanceof SourceError && error.code === 'unauthorized') return unauthorized();
     if (error instanceof SourceError && error.code === 'unavailable')
       return { kind: 'error', status: 503, code: 'unavailable', message: error.message };
-    return networkError();
+    return error instanceof SourceError && error.message
+      ? { kind: 'error', status: 0, code: 'network', message: error.message }
+      : networkError();
   }
 }
 
 export const readBoard = (): Promise<Outcome<OwnerBoard>> => fromSource(readBoardData);
 export const readChains = () => fromSource(readChainsData);
+export const readDispatchPaused = () => fromSource(readDispatchPausedData);
+export const readTaskSummaries = () => fromSource(readTaskSummariesData);
+export const readRequirementsWithStage = (project?: string, offset = 0) =>
+  fromSource(() => readRequirementsWithStageData(project, offset));
+export const readHeartbeats = (): Promise<Outcome<HeartbeatPatch>> => fromSource(readHeartbeatsData);
 
 /**
- * 当前登录的老板。令牌无效返回 undefined；非老板（403）抛出可显示的中文原因；其它失败同样抛出。
+ * 当前登录的老板：直接从本地会话令牌解码（0 HTTP 请求），权威验签由直连 SurrealDB 完成。
+ * 令牌无效或缺失返回 undefined；非老板抛出可显示的中文原因。
  */
 export async function readMe(): Promise<{ me: Me } | undefined> {
-  const out = await call<Me>('/api/me', 'GET');
-  if (out.kind === 'ok') return { me: out.result };
-  if (out.kind === 'error' && out.code === 'unauthorized') return undefined;
-  if (out.kind === 'error' && out.code === 'forbidden') throw new Error('当前账号不是老板，无法进入老板端');
-  throw new Error(out.kind === 'error' ? errorText(out) : '登录状态读取失败');
+  const token = await accessToken();
+  if (!token) return undefined;
+  const parsed = parseMeFromToken(token);
+  if (parsed.ok) return { me: parsed.me };
+  if (parsed.code === 'forbidden') throw new Error('当前账号不是老板，无法进入老板端');
+  clearSession();
+  return undefined;
 }
 
 /** 退出：纯前端，清空内存与 sessionStorage，不调用服务端。 */

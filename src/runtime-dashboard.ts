@@ -1,5 +1,5 @@
-import { ownerLangOf, replyTranslationsOf } from './owner-lang.ts';
-import type { Surreal } from 'surrealdb';
+import { LANG_CODE, OWNER_LANG_DEFAULT, replyTranslationsOf } from './owner-lang.ts';
+import { RecordId, type Surreal } from 'surrealdb';
 import { activityText, type AgentActivity } from './agent-activity.ts';
 import type { WorkContext } from './work-context.ts';
 import { estimateRemaining, phaseDurations, type RuntimeEstimate } from './runtime-timing.ts';
@@ -509,62 +509,95 @@ export function buildRuntimeDashboard(input: DashboardRows, now = Date.now()): R
   };
 }
 
-export async function readRuntimeDashboard(db: Surreal): Promise<RuntimeDashboard> {
-  const read = async (sql: string, vars?: Record<string, unknown>): Promise<Row[]> =>
-    (await db.query<[Row[]]>(sql, vars))[0] ?? [];
+const timingCache = new WeakMap<Surreal, { at: number; rows: Row[] }>();
+
+export async function readRuntimeDashboard(db: Surreal, opts?: { timingTtlMs?: number }): Promise<RuntimeDashboard> {
+  const ttl = opts?.timingTtlMs ?? 0;
+  const now = Date.now();
+  const cachedTiming = ttl > 0 ? timingCache.get(db) : undefined;
+  const useTimingCache = cachedTiming !== undefined && now - cachedTiming.at < ttl;
+  const batch1Sql = [
+    'SELECT id, runner_id, paseo_agent_id, runtime_at, runtime_state, runtime_model, session_task, last_task FROM employee WHERE revoked != true AND retired != true;',
+    'SELECT runner, host, version, at FROM runner_heartbeat;',
+    'SELECT runner, node, at, metrics FROM company_meta WHERE kind = "runner_telemetry";',
+    'SELECT id, title, state, kind, parent, proposed_in, executor_role, reviewer_role, current_employee, previous_employee, acceptance_head, acceptance_attempt, runtime_context, runtime_execution, delivery_id, project AS project_ref, project.name AS project_name FROM task;',
+    'SELECT id, task, sent_to, sent_at, step FROM outbound_message WHERE state = "sent" AND step IN ["execute", "review", "rework"] ORDER BY sent_at DESC LIMIT 240;',
+    'SELECT id, task, actor, action, at FROM audit WHERE action IN ["claim", "checkpoint", "submit", "return", "accept", "block", "owner_approve"] ORDER BY at DESC LIMIT 40;',
+    'SELECT requirement, revision, tasks FROM requirement_execution;',
+    'SELECT id, task, sha, attempt, environment, source, verified, verifier, at FROM acceptance_evidence WHERE verified = true AND verifier = "github-actions" ORDER BY at DESC LIMIT 100;',
+    // 总览只看近一天的当前动态：动作记录保留 7 天，不按天数限定的话每次实时刷新都会把一周的记录读回来。
+    `SELECT employee, agent, task, activity, observed_at FROM agent_activity WHERE expires_at > time::now() AND observed_at > ${now - 86_400_000} ORDER BY observed_at DESC LIMIT 400;`,
+    'SELECT id, name FROM project;',
+    'SELECT id, project, approved_revision, state FROM product_requirement WHERE approved_revision != NONE;',
+  ];
+  if (!useTimingCache) {
+    batch1Sql.push(`SELECT task, actor, action, phase, at, task.kind AS kind,
+      task.project AS project_ref,
+      IF phase = 'review' THEN task.reviewer_role ELSE task.executor_role END AS role
+      FROM audit WHERE at > time::now() - 30d AND action IN ['claim', 'submit', 'accept', 'return', 'block', 'released', 'expire', 'void']
+      ORDER BY at DESC LIMIT 2000;`);
+  }
   // 核心数据失败则整次失败，让页面保留旧快照并明确报错；不把失败伪装为零。
-  const [board, employees, beats, telemetry, tasks, sent, audits, executions, evidence, activities, timingEvents, projects, requirements, plans] =
-    await Promise.all([
-      readBoard(db),
-      read(
-        'SELECT id, runner_id, paseo_agent_id, runtime_at, runtime_state, runtime_model, session_task, last_task FROM employee WHERE revoked != true AND retired != true;',
-      ),
-      read('SELECT runner, host, version, at FROM runner_heartbeat;'),
-      read('SELECT runner, node, at, metrics FROM company_meta WHERE kind = "runner_telemetry";'),
-      read(
-        'SELECT id, title, state, kind, parent, proposed_in, executor_role, reviewer_role, current_employee, previous_employee, acceptance_head, acceptance_attempt, runtime_context, runtime_execution, delivery_id, project AS project_ref, project.name AS project_name FROM task;',
-      ),
-      read(
-        'SELECT id, task, sent_to, sent_at, step FROM outbound_message WHERE state = "sent" AND step IN ["execute", "review", "rework"] ORDER BY sent_at DESC LIMIT 240;',
-      ),
-      read(
-        'SELECT id, task, actor, action, at FROM audit WHERE action IN ["claim", "checkpoint", "submit", "return", "accept", "block", "owner_approve"] ORDER BY at DESC LIMIT 40;',
-      ),
-      read('SELECT requirement, revision, tasks FROM requirement_execution;'),
-      read(
-        'SELECT id, task, sha, attempt, environment, source, verified, verifier, at FROM acceptance_evidence WHERE verified = true AND verifier = "github-actions" ORDER BY at DESC LIMIT 100;',
-      ),
-      // 总览只看近一天的当前动态：动作记录保留 7 天，不按天数限定的话每次实时刷新都会把一周的记录读回来。
-      read(`SELECT employee, agent, task, activity, observed_at FROM agent_activity WHERE expires_at > time::now() AND observed_at > ${Date.now() - 86_400_000} ORDER BY observed_at DESC LIMIT 400;`),
-      read(`SELECT task, actor, action, phase, at, task.kind AS kind,
-        task.project AS project_ref,
-        IF phase = 'review' THEN task.reviewer_role ELSE task.executor_role END AS role
-        FROM audit WHERE at > time::now() - 30d AND action IN ['claim', 'submit', 'accept', 'return', 'block', 'released', 'expire', 'void']
-        ORDER BY at DESC LIMIT 2000;`),
-      read('SELECT id, name FROM project;'),
-      read('SELECT id, project, approved_revision, state FROM product_requirement WHERE approved_revision != NONE;'),
-      read('SELECT requirement, revision, body FROM requirement_plan;'),
-    ]);
+  const [board, batch1] = await Promise.all([
+    readBoard(db),
+    db.query<Row[][]>(batch1Sql.join('\n')),
+  ]);
+  const employees = batch1[0] ?? [];
+  const beats = batch1[1] ?? [];
+  const telemetry = batch1[2] ?? [];
+  const tasks = batch1[3] ?? [];
+  const sent = batch1[4] ?? [];
+  const audits = batch1[5] ?? [];
+  const executions = batch1[6] ?? [];
+  const evidence = batch1[7] ?? [];
+  const activities = batch1[8] ?? [];
+  const projects = batch1[9] ?? [];
+  const requirements = batch1[10] ?? [];
+  const timingEvents = useTimingCache ? cachedTiming.rows : (batch1[11] ?? []);
+  if (!useTimingCache && ttl > 0) timingCache.set(db, { at: now, rows: timingEvents });
+
+  const planIds = requirements
+    .filter(r => r.approved_revision !== undefined && r.approved_revision !== null)
+    .map(r => new RecordId('requirement_plan', `${key(r.id)}:${r.approved_revision}`));
   const ids = board.employees.filter((e) => e.now.state === 'leased').map((e) => e.id);
-  const [current, blockedAudits] = await Promise.all([ids.length
-    ? Promise.all(
-          ids.map((employee) =>
-            read(
-              'SELECT id, task, sent_to, sent_at, body, sent_body FROM outbound_message WHERE state = "sent" AND sent_to = $employee ORDER BY sent_at DESC LIMIT 1;',
-              { employee },
-            ),
-          ),
-        ).then(rows=>rows.flat())
-    : Promise.resolve([]),
+  const blockedTasks = tasks.filter(t => t.state === 'blocked');
+
+  const r2Sql: string[] = [];
+  const r2Vars: Record<string, unknown> = {};
+  let plansIdx = -1;
+  let langIdx = -1;
+  if (planIds.length) {
+    plansIdx = r2Sql.length;
+    r2Vars.planIds = planIds;
+    r2Sql.push('SELECT requirement, revision, body FROM requirement_plan WHERE id IN $planIds;');
+  }
+  const currentIdxs = ids.map((employee, i) => {
+    r2Vars[`emp${i}`] = employee;
+    const idx = r2Sql.length;
+    r2Sql.push(`SELECT id, task, sent_to, sent_at, body, sent_body FROM outbound_message WHERE state = "sent" AND sent_to = $emp${i} ORDER BY sent_at DESC LIMIT 1;`);
+    return idx;
+  });
+  const blockedIdxs = blockedTasks.map((t, i) => {
+    r2Vars[`bt${i}`] = t.id;
+    const idx = r2Sql.length;
     // A block can last much longer than the 40-event feed or 30-day timing window.
     // Read one bounded latest audit per blocked task, never infer its author from a released lease.
-    Promise.all(tasks.filter(t => t.state === 'blocked').map(t => read(
-      'SELECT id, task, actor, evidence, at FROM audit WHERE task = $task AND action = "block" ORDER BY at DESC LIMIT 1;',
-      {task:t.id},
-    ))).then(rows=>rows.flat()),
-  ]);
+    r2Sql.push(`SELECT id, task, actor, evidence, at FROM audit WHERE task = $bt${i} AND action = "block" ORDER BY at DESC LIMIT 1;`);
+    return idx;
+  });
+  if (blockedTasks.length) {
+    langIdx = r2Sql.length;
+    r2Sql.push('SELECT VALUE owner_lang FROM company_meta:config;');
+  }
+  const batch2 = r2Sql.length ? await db.query<Row[][]>(r2Sql.join('\n'), r2Vars) : [];
+  const plans = plansIdx >= 0 ? (batch2[plansIdx] ?? []) : [];
+  const current = currentIdxs.flatMap(idx => batch2[idx] ?? []);
+  const blockedAudits = blockedIdxs.flatMap(idx => batch2[idx] ?? []);
+  const rawLang = langIdx >= 0 ? batch2[langIdx]?.[0] : undefined;
+  const ownerLang = typeof rawLang === 'string' && LANG_CODE.test(rawLang) ? rawLang : OWNER_LANG_DEFAULT;
+
   // A blocker written in a role's own language shows in the owner's language once the cron has translated it (067 reply_translation).
-  const translated = blockedAudits.length ? await replyTranslationsOf(db, blockedAudits, await ownerLangOf(db)) : new Map<string, string>();
+  const translated = blockedAudits.length ? await replyTranslationsOf(db, blockedAudits, ownerLang) : new Map<string, string>();
   for (const audit of blockedAudits) {
     const text = translated.get(key(audit.id));
     if (text) Object.assign(audit, { evidence_original: audit.evidence, evidence: text });

@@ -163,17 +163,18 @@ function faultGrantReceipt(receipt: FaultRecoveryGrantReceipt): unknown {
  * here; withSessionCheck decides whether that absence can be trusted.
  */
 async function taskDetail(db: import('surrealdb').Surreal, taskId: string): Promise<unknown> {
-  const [rows] = await db.query<[Array<Record<string, unknown>>]>('SELECT * FROM $task;', { task: new RecordId('task', taskId) });
+  const taskRecord = new RecordId('task', taskId);
+  const [rows, audit, messages] = await db.query<[Array<Record<string, unknown>>, unknown[], unknown[]]>(
+    'SELECT * FROM $task; SELECT * FROM audit WHERE task = $task ORDER BY at; SELECT * FROM outbound_message WHERE task = $task ORDER BY created_at;',
+    { task: taskRecord },
+  );
   if (!rows?.length) throw new CompanyError('not_found', 'task not found');
-  const [audit] = await db.query<[unknown[]]>('SELECT * FROM audit WHERE task = $task ORDER BY at;', { task: new RecordId('task', taskId) });
-  const [messages] = await db.query<[unknown[]]>('SELECT * FROM outbound_message WHERE task = $task ORDER BY created_at;', { task: new RecordId('task', taskId) });
-  // 员工回报的译文（audit 编号 → 老板常用语言的译文）；没有译文的回报照原文显示。
-  const translations = Object.fromEntries(await replyTranslationsOf(db,
-    (audit ?? []) as Array<{ id?: unknown; evidence?: unknown; action?: unknown }>, await ownerLangOf(db)));
-  // 完工分析（审计编号 → 分析）：只展示，不参与派工。
-  const analyses = await turnAnalysesOf(db, (audit ?? []) as Array<{ id?: unknown }>).catch(() => ({}));
-  // 动作记录：每一轮里员工做了什么（一行一个动作），保留 7 天。读不出不影响任务详情。
-  const turns = await taskTurns(db, taskId).catch(() => []);
+  const auditRows = (audit ?? []) as Array<{ id?: unknown; evidence?: unknown; action?: unknown }>;
+  const [translations, analyses, turns] = await Promise.all([
+    ownerLangOf(db).then(lang => replyTranslationsOf(db, auditRows, lang)).then(map => Object.fromEntries(map)),
+    turnAnalysesOf(db, auditRows).catch(() => ({})),
+    taskTurns(db, taskId).catch(() => []),
+  ]);
   return { task: rows[0], audit, messages, translations, analyses, turns };
 }
 
@@ -527,7 +528,9 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       const role = text(input.role, 'role') as Role;
       if (!ROLES.includes(role)) throw new CompanyError('invalid', 'unknown role');
       // 修改已有定义时，没有给出的字段保持原值（thinking 传 null 才清空）；启用状态只经 enabled 或 def.enable/def.disable 改变。
-      const existing = (await ctx.workforce.allDefs()).find((def) => def.id === defId);
+      const [existingRows] = await db.query<[Array<{ thinking?: string; max_instances?: number; priority?: number; weight?: number; enabled?: boolean }>]>(
+        'SELECT thinking, max_instances, priority, weight, enabled FROM $def;', { def: new RecordId('employee_def', defId) });
+      const existing = existingRows?.[0];
       const count = (value: unknown, field: string): number | undefined => {
         if (value === undefined) return undefined;
         if (typeof value !== 'number' || !Number.isInteger(value)) throw new CompanyError('invalid', `${field} invalid`);
@@ -541,15 +544,16 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new CompanyError('invalid', 'enabled invalid');
       const workHours = input.workHours === undefined || input.workHours === null ? input.workHours as undefined | null
         : parseWorkHours(input.workHours) ?? (() => { throw new CompanyError('invalid', 'workHours invalid'); })();
-      const def = await ctx.workforce.upsertDef(defId, { role, provider: text(input.provider, 'provider'),
-        model: text(input.model, 'model'),
+      const provider = text(input.provider, 'provider');
+      const model = text(input.model, 'model');
+      await ctx.workforce.upsertDef(defId, { role, provider, model,
         thinking: input.thinking === null ? undefined : optionalText(input.thinking) ?? existing?.thinking,
-        maxInstances: count(input.maxInstances, 'maxInstances') ?? existing?.maxInstances,
+        maxInstances: count(input.maxInstances, 'maxInstances') ?? existing?.max_instances,
         priority: count(input.priority, 'priority') ?? existing?.priority,
         weight: count(input.weight, 'weight') ?? existing?.weight,
-        enabled: typeof input.enabled === 'boolean' ? input.enabled : existing?.enabled ?? true,
+        enabled: typeof input.enabled === 'boolean' ? input.enabled : existing ? existing.enabled !== false : true,
         tracks, quotaLimited: input.quotaLimited as boolean | undefined, workHours });
-      return def;
+      return { ok: true, id: defId, role, provider, model };
     }
     case 'def.disable': { const defId = text(input.id, 'id'); await db.query('UPDATE $def SET enabled = false, disabled_reason = $reason;',
       { def: new RecordId('employee_def', defId), reason: text(input.reason ?? '老板停用', 'reason') }); return { ok: true }; }

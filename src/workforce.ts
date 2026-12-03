@@ -472,28 +472,36 @@ export class Workforce {
     if (input.weight !== undefined && (!Number.isInteger(input.weight) || input.weight < 0 || input.weight > 1000)) {
       throw new CompanyError('invalid', 'Invalid weight');
     }
-    await this.db.query(`UPSERT $def MERGE {
+    const def = id('employee_def', defId);
+    const statements: string[] = [
+      `UPSERT $def MERGE {
       role: $role, provider: $provider, model: $model, thinking: $thinking,
-      max_instances: $max, priority: $priority, weight: $weight, enabled: $enabled };`, {
-      def: id('employee_def', defId), role: input.role, provider: input.provider, model: input.model,
+      max_instances: $max, priority: $priority, weight: $weight, enabled: $enabled };`,
+    ];
+    const vars: Record<string, unknown> = {
+      def, role: input.role, provider: input.provider, model: input.model,
       thinking: input.thinking, max: input.maxInstances ?? 1, priority: input.priority ?? 100,
       weight: input.weight ?? 10, enabled: input.enabled ?? true,
-    });
+    };
     // Tracks are written separately so an upsert without the field keeps the stored list;
     // pass [] to clear (a def then accepts every discipline again).
     if (input.tracks !== undefined) {
-      await this.db.query('UPDATE $def SET tracks = $tracks;', { def: id('employee_def', defId), tracks: input.tracks });
+      statements.push('UPDATE $def SET tracks = $tracks;');
+      vars.tracks = input.tracks;
     }
     // Written separately like tracks: an upsert that does not mention the flag keeps the stored
     // value, so editing other fields can never silently re-apply the quota limit.
     if (input.quotaLimited !== undefined) {
-      await this.db.query('UPDATE $def SET quota_limited = $q;', { def: id('employee_def', defId), q: input.quotaLimited });
+      statements.push('UPDATE $def SET quota_limited = $q;');
+      vars.q = input.quotaLimited;
     }
     // 工作时间同样单独写：不提即保持，null 清除（回到全天）。
-    if (input.workHours === null) await this.db.query('UPDATE $def SET work_hours = NONE;', { def: id('employee_def', defId) });
+    if (input.workHours === null) statements.push('UPDATE $def SET work_hours = NONE;');
     else if (input.workHours !== undefined) {
-      await this.db.query('UPDATE $def SET work_hours = $hours;', { def: id('employee_def', defId), hours: input.workHours });
+      statements.push('UPDATE $def SET work_hours = $hours;');
+      vars.hours = input.workHours;
     }
+    await this.db.query(statements.join('\n'), vars);
   }
 
   /**

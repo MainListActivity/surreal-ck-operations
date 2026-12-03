@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type {
   RuntimeDashboard,
   RuntimeAgentView,
@@ -11,13 +11,10 @@ import type {
 import type { RuntimeEstimate } from '../../../../src/runtime-timing.ts';
 import { HandoffConnections } from '../HandoffConnections.tsx';
 import { WorkContextFiles } from '../WorkContext.tsx';
-import { readDashboard, runCommand, outcomeText } from '../api.ts';
-import { useLiveRefresh, useLiveState } from '../realtime.ts';
-import {
-  expireObservations,
-  remainingText,
-  useObservationClock,
-} from '../runtime-state.ts';
+import { runCommand, outcomeText } from '../api.ts';
+import { useLiveState } from '../realtime.ts';
+import { useLiveDashboard } from '../store.ts';
+import { remainingText } from '../runtime-state.ts';
 import { Badge, ErrorState, Loading, roleText } from '../common.tsx';
 import { hrefOf, clockText, durationText, routeOf } from '../model.ts';
 import {
@@ -463,100 +460,49 @@ function HandoffReferences({ value, data }: {
   );
 }
 export function OverviewPage() {
-  const [snapshot, setData] = useState<RuntimeDashboard>(),
-    [error, setError] = useState(''),
-    [paused, setPaused] = useState(false);
+  const dash = useLiveDashboard();
+  const [frozen, setFrozen] = useState<RuntimeDashboard>();
+  const [localError, setLocalError] = useState('');
+  const [paused, setPaused] = useState(false);
   const [active, setActive] = useState(new Set<string>()),
     [project, setProject] = useState(
       () => routeOf(location.hash).params.project,
     );
   const [editing, setEditing] = useState<RuntimePendingMessage>();
-  const seen = useRef<Set<string> | undefined>(undefined),
-    loading = useRef(false),
-    pending = useRef(false),
-    mounted = useRef(true);
+  const seen = useRef<Set<string> | undefined>(undefined);
   const live = useLiveState(),
     animationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
       undefined,
     );
-  const load = useCallback(async () => {
-    if (loading.current) {
-      pending.current = true;
-      return;
-    }
-    loading.current = true;
-    try {
-      do {
-        pending.current = false;
-        const out = await readDashboard();
-        if (!mounted.current) return;
-        if (out.kind !== 'ok') {
-          setError(outcomeText(out, ''));
-          return;
-        }
-        const next = out.result,
-          fresh = seen.current
-            ? next.transfers.filter((t) => !seen.current!.has(t.id))
-            : [];
-        seen.current = new Set([
-          ...(seen.current ?? []),
-          ...next.transfers.map((t) => t.id),
-        ]);
-        if (seen.current.size > 4096)
-          seen.current = new Set([...seen.current].slice(-2048));
-        setData(next);
-        setError('');
-        if (fresh.length) {
-          setActive(new Set(fresh.map((t) => t.id)));
-          clearTimeout(animationTimer.current);
-          animationTimer.current = setTimeout(() => setActive(new Set()), 4500);
-        }
-      } while (pending.current);
-    } catch {
-      setError('读取失败，保留最后收到的画面');
-    } finally {
-      loading.current = false;
-    }
-  }, []);
+  const load = dash.reload;
+  const error = localError || dash.error;
   useEffect(() => {
-    mounted.current = true;
-    void load();
+    const next = dash.data;
+    if (!next || paused) return;
+    const fresh = seen.current
+      ? next.transfers.filter((t) => !seen.current!.has(t.id))
+      : [];
+    seen.current = new Set([
+      ...(seen.current ?? []),
+      ...next.transfers.map((t) => t.id),
+    ]);
+    if (seen.current.size > 4096)
+      seen.current = new Set([...seen.current].slice(-2048));
+    if (fresh.length) {
+      setActive(new Set(fresh.map((t) => t.id)));
+      clearTimeout(animationTimer.current);
+      animationTimer.current = setTimeout(() => setActive(new Set()), 4500);
+    }
+  }, [dash.data, paused]);
+  useEffect(() => {
     const changed = () => setProject(routeOf(location.hash).params.project);
     window.addEventListener('hashchange', changed);
     return () => {
-      mounted.current = false;
       clearTimeout(animationTimer.current);
       window.removeEventListener('hashchange', changed);
     };
-  }, [load]);
-  useLiveRefresh(
-    [
-      'agent_activity',
-      'task',
-      'project',
-      'employee',
-      'audit',
-      'runner_heartbeat',
-      'company_meta',
-      'outbound_message',
-      'product_requirement',
-      'requirement_plan',
-      'requirement_execution',
-      'acceptance_evidence',
-    ],
-    load,
-    !paused,
-  );
-  const observedNow = useObservationClock(
-    snapshot
-      ? [
-          ...snapshot.hosts.map((h) => h.at),
-          ...snapshot.agents.map((a) => a.observedAt),
-        ]
-      : [],
-    paused || snapshot?.sample,
-  );
-  const data = snapshot ? expireObservations(snapshot, observedNow) : undefined;
+  }, []);
+  const data = paused ? (frozen ?? dash.data) : dash.data;
   if (!data)
     return (
       <div class="page">
@@ -603,7 +549,7 @@ export function OverviewPage() {
       if (document.fullscreenElement) await document.exitFullscreen();
       else await document.querySelector('.runtime-page')?.requestFullscreen();
     } catch {
-      setError('浏览器未允许全屏');
+      setLocalError('浏览器未允许全屏');
     }
   };
   const renderRoom = (p: RuntimeProjectView) => {
@@ -761,8 +707,10 @@ export function OverviewPage() {
             onClick={() => {
               clearTimeout(animationTimer.current);
               if (paused) {
+                setFrozen(undefined);
                 setActive(new Set());
-                void load();
+              } else {
+                setFrozen(dash.data);
               }
               setPaused(!paused);
             }}

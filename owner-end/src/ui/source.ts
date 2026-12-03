@@ -5,10 +5,11 @@
  * - 大盘与看板用共享核心在浏览器里计算，结果过一次 JSON 序列化，和原 HTTP 接口的形状逐字段一致。
  * 本地设计模式（demo/server.ts）把本模块替换为 demo/source.ts，不连接任何数据库。
  */
-import { AuthenticationError, InvalidSessionError, NotAllowedError, Surreal, Table } from 'surrealdb';
+import { AuthenticationError, InvalidSessionError, NotAllowedError, RecordId, Surreal, Table } from 'surrealdb';
 import { readBoard } from '../../../src/board.ts';
+import type { Requirement } from '../../../src/iteration/requirements.ts';
 import { readMessageChains, type MessageChain } from '../../../src/message-chain.ts';
-import { readRuntimeDashboard, type RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
+import { readRuntimeDashboard, type HostMetrics, type RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
 import { BACKEND_OWNER_COMMANDS } from '../command-routing.ts';
 import { LIVE_TABLES } from '../live-tables.ts';
 import { accessToken, currentSession, loadConfig, refreshSession } from './auth.ts';
@@ -35,15 +36,46 @@ export class SourceError extends Error {
 /** 令牌在这之内到期就先续期再交给库，避免把将过期的令牌用于新会话。 */
 const RENEW_WITHIN_MS = 5 * 60_000;
 /** 同一批变更合并成一次通知，避免一次写入多表时页面连续重算。 */
-const FLUSH_MS = 150;
+const FLUSH_MS = 400;
 /** 会话保活的检查间隔（按真实时钟判断，休眠唤醒后第一次检查就会补上）。 */
 const SESSION_TICK_MS = 30_000;
+const READ_TIMEOUT_MS = 25_000;
+const WRITE_TIMEOUT_MS = 30_000;
 
 let connection: Promise<Surreal> | undefined;
 let keeper: SessionKeeper | undefined;
 let rejected = false;
+let activeCommands = 0;
+const commandIdleWaiters = new Set<() => void>();
 /** 保活时发现令牌已无法续期：通知打开中的 LIVE 回登录页。 */
 const sessionLost = new Set<() => void>();
+
+function waitCommandsIdle(): Promise<void> {
+  if (activeCommands === 0) return Promise.resolve();
+  return new Promise((resolve) => commandIdleWaiters.add(resolve));
+}
+
+function leaveCommand(): void {
+  activeCommands = Math.max(0, activeCommands - 1);
+  if (activeCommands === 0) {
+    for (const wake of [...commandIdleWaiters]) wake();
+    commandIdleWaiters.clear();
+  }
+}
+
+async function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SourceError('network', message)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function token(): Promise<string | null> {
   const session = currentSession();
@@ -108,17 +140,24 @@ export function isSessionExpired(error: unknown): boolean {
 /**
  * 读数据前确保会话未过期（休眠唤醒后计时器可能还没来得及续期）；
  * 仍收到会话过期就立即重新鉴权（同时触发 LIVE 重建）并重试一次。
+ * priority=false 的后台读取会在有交互命令执行时让路，避免抢占单条 WSS 带宽。
  */
-async function withSession<T>(read: (db: Surreal) => Promise<T>, retry = true): Promise<T> {
+async function withSession<T>(
+  read: (db: Surreal) => Promise<T>,
+  retry = true,
+  priority = false,
+  timeoutMs = READ_TIMEOUT_MS,
+): Promise<T> {
+  if (!priority && activeCommands > 0) await waitCommandsIdle();
   const db = await database();
   await keeper?.ensure();
   try {
-    return await read(db);
+    return await withTimeout(read(db), timeoutMs, '公司库响应超时，请稍后重试');
   } catch (error) {
     if (!keeper || !isSessionExpired(error)) throw error;
     await keeper.ensure(true);
     if (!retry) throw new SourceError('network', '与公司库的会话已过期并已恢复，请重试');
-    return read(db);
+    return withTimeout(read(db), timeoutMs, '公司库响应超时，请稍后重试');
   }
 }
 
@@ -139,12 +178,123 @@ function classify(error: unknown): SourceError {
   return new SourceError('network');
 }
 
-/** 与 HTTP 接口相同的序列化：RecordId、DateTime 等转为字符串。 */
-const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+/** 轻量归一化：把 RecordId / Date / DateTime 等 SDK 对象转为字符串，避免全量 JSON 序列化卡顿；安全透传 undefined。 */
+function normalizePlain<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (value instanceof Date) return value.toISOString() as unknown as T;
+  const jsonable = value as { toJSON?: () => unknown; toDate?: () => Date };
+  if (typeof jsonable.toJSON === 'function') {
+    const next = jsonable.toJSON();
+    if (next !== value) return normalizePlain(next) as T;
+  }
+  if (typeof jsonable.toDate === 'function') return jsonable.toDate().toISOString() as unknown as T;
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : normalizePlain(item))) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) out[k] = normalizePlain(v);
+  }
+  return out as T;
+}
+
+const keyOf = (value: unknown): string =>
+  value !== null && typeof value === 'object' && 'id' in value ? String((value as { id: unknown }).id) : String(value ?? '');
 
 export async function readDashboardData(): Promise<RuntimeDashboard> {
   try {
-    return plain(await withSession(readRuntimeDashboard));
+    return normalizePlain(await withSession((db) => readRuntimeDashboard(db, { timingTtlMs: 5 * 60_000 })));
+  } catch (error) {
+    throw classify(error);
+  }
+}
+
+export interface HeartbeatPatch {
+  at: number;
+  beats: Array<{ runner: string; host?: string; at?: number }>;
+  telemetry: Array<{ runner: string; node?: string; at?: number; metrics?: HostMetrics }>;
+}
+
+/** 仅刷新心跳与资源遥测，用于 runner_heartbeat 变更时原地更新主机状态而不重算整份大盘。 */
+export async function readHeartbeatsData(): Promise<HeartbeatPatch> {
+  try {
+    return normalizePlain(await withSession(async (db) => {
+      const [beats, telemetry] = await db.query<[
+        Array<{ runner: string; host?: string; at?: unknown }>,
+        Array<{ runner: string; node?: string; at?: unknown; metrics?: HostMetrics }>,
+      ]>(
+        'SELECT runner, host, at FROM runner_heartbeat;\nSELECT runner, node, at, metrics FROM company_meta WHERE kind = "runner_telemetry";',
+      );
+      const ms = (v: unknown): number | undefined => {
+        if (typeof v === 'number') return v;
+        if (!v) return undefined;
+        const t = new Date(typeof (v as { toDate?: () => Date }).toDate === 'function' ? (v as { toDate: () => Date }).toDate() : String(v)).getTime();
+        return Number.isFinite(t) ? t : undefined;
+      };
+      return {
+        at: Date.now(),
+        beats: (beats ?? []).map((b) => ({ runner: String(b.runner), host: b.host ? String(b.host) : undefined, at: ms(b.at) })),
+        telemetry: (telemetry ?? []).map((t) => ({
+          runner: String(t.runner),
+          node: typeof t.node === 'string' ? t.node : undefined,
+          at: ms(t.at),
+          metrics: t.metrics,
+        })),
+      };
+    }));
+  } catch (error) {
+    throw classify(error);
+  }
+}
+
+/** 单条点查派工开关，替代扫全表的 status 命令，也不拉起 commands.js 分块。 */
+export async function readDispatchPausedData(): Promise<{ paused: boolean }> {
+  try {
+    return await withSession(async (db) => {
+      const [rows] = await db.query<[unknown[]]>('SELECT VALUE paused FROM company_meta:config;');
+      return { paused: rows?.[0] === true };
+    });
+  } catch (error) {
+    throw classify(error);
+  }
+}
+
+/** 裁剪字段读取任务列表，不拉长正文，也不拉起 commands.js 分块。 */
+export async function readTaskSummariesData(): Promise<Array<Record<string, unknown>>> {
+  try {
+    return normalizePlain(await withSession(async (db) => {
+      const [rows] = await db.query<[Array<Record<string, unknown>>]>(
+        'SELECT id, title, state, project, executor_role, reviewer_role, type, parent, runtime_execution, created_at, updated_at FROM task ORDER BY created_at DESC LIMIT 300;',
+      );
+      return rows ?? [];
+    }));
+  } catch (error) {
+    throw classify(error);
+  }
+}
+
+/** 批量读取需求列表与活跃执行阶段（2 条 SQL 替代 1+20×4 条 N+1）。 */
+export async function readRequirementsWithStageData(project?: string, offset = 0): Promise<Array<Requirement & { stage?: string }>> {
+  try {
+    return normalizePlain(await withSession(async (db) => {
+      const [rows] = await db.query<[Array<Record<string, unknown>>]>(
+        'SELECT * FROM product_requirement WHERE $project = NONE OR project = $project ORDER BY updated_at DESC, id LIMIT 100 START $offset;',
+        { project: project || undefined, offset },
+      );
+      const list = (rows ?? []).map((r) => ({ ...r, id: keyOf(r.id) })) as Array<Requirement & { stage?: string }>;
+      const active = list.filter((r) => r.state === 'release_pending' || r.state === 'implementing').slice(0, 20);
+      if (active.length) {
+        const ids = active.map((r) => new RecordId('requirement_execution', `${r.id}:${r.approved_revision ?? r.revision}`));
+        const [execRows] = await db.query<[Array<{ id: unknown; stage?: string }>]>(
+          'SELECT id, stage FROM requirement_execution WHERE id IN $ids;',
+          { ids },
+        ).catch(() => [[]]);
+        const stageBy = new Map((execRows ?? []).map((e) => [keyOf(e.id), e.stage]));
+        for (const r of active) {
+          const stage = stageBy.get(`${r.id}:${r.approved_revision ?? r.revision}`);
+          if (stage) r.stage = stage;
+        }
+      }
+      return list;
+    }));
   } catch (error) {
     throw classify(error);
   }
@@ -174,21 +324,24 @@ function ownerSub(): string {
  */
 export async function runOwnerCommand(command: string, input: Record<string, unknown>): Promise<unknown> {
   // 命令执行链（共享核心的大部分）单独成块，第一次在页面里执行命令时才下载。
-  const { parseCommandBody, runOwnerCommandOn } = await import('../commands.ts');
-  const body = parseCommandBody({ command, input });
-  const actor = ownerSub();
+  activeCommands++;
   try {
+    const { parseCommandBody, runOwnerCommandOn } = await import('../commands.ts');
+    const body = parseCommandBody({ command, input });
+    const actor = ownerSub();
     // 一条命令可能分多条语句写库，会话中途过期时前面的写入已生效，所以不自动重试，交给老板重试。
-    return plain(await withSession((db) => runOwnerCommandOn({}, db, actor, body.command, body.input), false));
+    return normalizePlain(await withSession((db) => runOwnerCommandOn({}, db, actor, body.command, body.input), false, true, WRITE_TIMEOUT_MS));
   } catch (error) {
     if (error instanceof SourceError || isAuthFailure(error)) throw classify(error);
     throw error;
+  } finally {
+    leaveCommand();
   }
 }
 
 export async function readBoardData(): Promise<OwnerBoard> {
   try {
-    return plain(await withSession(readBoard)) as unknown as OwnerBoard;
+    return normalizePlain(await withSession(readBoard)) as unknown as OwnerBoard;
   } catch (error) {
     throw classify(error);
   }
@@ -197,7 +350,7 @@ export async function readBoardData(): Promise<OwnerBoard> {
 /** 消息链与看板一样直接读库：页面每次实时刷新都会读，不走命令通道（那里每次调用都记一条审计）。 */
 export async function readChainsData(): Promise<MessageChain[]> {
   try {
-    return plain(await withSession(readMessageChains));
+    return normalizePlain(await withSession(readMessageChains));
   } catch (error) {
     throw classify(error);
   }
@@ -216,15 +369,25 @@ export function openLive(handlers: LiveHandlers): () => void {
   const subs: Array<{ off(): void; kill(): Promise<void> }> = [];
   const pending = new Set<string>();
   let flush: ReturnType<typeof setTimeout> | undefined;
+  const scheduleFlush = () => {
+    flush ??= setTimeout(() => {
+      flush = undefined;
+      if (closed) return;
+      if (activeCommands > 0) {
+        void waitCommandsIdle().then(() => {
+          if (!closed && pending.size) scheduleFlush();
+        });
+        return;
+      }
+      const tables = [...pending];
+      pending.clear();
+      if (tables.length) handlers.change(tables);
+    }, FLUSH_MS);
+  };
   const changed = (table: string) => {
     if (closed) return;
     pending.add(table);
-    flush ??= setTimeout(() => {
-      flush = undefined;
-      const tables = [...pending];
-      pending.clear();
-      if (!closed && tables.length) handlers.change(tables);
-    }, FLUSH_MS);
+    scheduleFlush();
   };
   const drop = (list: typeof subs) => {
     for (const sub of list) {
@@ -233,15 +396,19 @@ export function openLive(handlers: LiveHandlers): () => void {
     }
   };
   const release = () => drop(subs.splice(0));
-  /** 先在当前会话下注册全部新订阅，再撤掉旧的，替换期间不漏推送。 */
+  /** 并发在当前会话下注册全部新订阅，再撤掉旧的，替换期间不漏推送。 */
   const subscribeAll = async (db: Surreal) => {
     const fresh: typeof subs = [];
     try {
-      for (const table of LIVE_TABLES) {
-        if (closed) break;
+      await Promise.all(LIVE_TABLES.map(async (table) => {
+        if (closed) return;
         const live = await db.live(new Table(table)).fields('id');
+        if (closed) {
+          void live.kill().catch(() => undefined);
+          return;
+        }
         fresh.push({ off: live.subscribe(() => changed(table)), kill: () => live.kill() });
-      }
+      }));
     } catch (error) {
       drop(fresh);
       throw error;
@@ -289,8 +456,8 @@ export function openLive(handlers: LiveHandlers): () => void {
       }
       await subscribeAll(db);
       if (closed) return;
+      // 首次建连成功不再广播 ['*']：各 store 与页面挂载时已触发首读，避免首屏刚读完再全量重读一遍。
       handlers.state('live');
-      handlers.change(['*']);
     } catch (error) {
       fail(error);
     }
