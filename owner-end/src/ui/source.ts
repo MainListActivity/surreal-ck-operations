@@ -41,6 +41,15 @@ const FLUSH_MS = 400;
 const SESSION_TICK_MS = 30_000;
 const READ_TIMEOUT_MS = 25_000;
 const WRITE_TIMEOUT_MS = 30_000;
+/**
+ * 弱网保活：SDK 默认 ping 后 10 秒没收到 pong 就关连接。老板端在跨洋弱网（约 50KB/s）上，
+ * pong 会排在 LIVE 推送与大读之后超过 10 秒，于是每约 100 秒断一次；重连又触发全量重读与
+ * 22 张表 LIVE 重注册，下一次 pong 依旧超时，形成死循环（2026-12-03 生产观测：每条连接
+ * 101.5–103.5 秒、约 1.4MB 下行，重注册冲击共享的生产库）。放宽到 60 秒：真断线仍由
+ * socket close 与下一次 ping 发现，只是不再把“慢”误判成“断”。
+ */
+const PING_INTERVAL_MS = 30_000;
+const PONG_TIMEOUT_MS = 60_000;
 
 interface DbChannel {
   connection?: Promise<Surreal>;
@@ -104,7 +113,7 @@ export function isAuthFailure(error: unknown): boolean {
 async function open(channel: DbChannel): Promise<Surreal> {
   const cfg = await loadConfig();
   if (!cfg.db) throw new SourceError('unavailable', '登录配置缺少公司库地址');
-  const db = new Surreal({ streaming: false });
+  const db = new Surreal({ streaming: false, pingInterval: PING_INTERVAL_MS, pongTimeout: PONG_TIMEOUT_MS });
   rejected = false;
   const session = new SessionKeeper(async () => {
     const value = await token();
