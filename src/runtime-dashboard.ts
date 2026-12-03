@@ -520,7 +520,8 @@ export async function readRuntimeDashboard(db: Surreal, opts?: { timingTtlMs?: n
     'SELECT id, runner_id, paseo_agent_id, runtime_at, runtime_state, runtime_model, session_task, last_task FROM employee WHERE revoked != true AND retired != true;',
     'SELECT runner, host, version, at FROM runner_heartbeat;',
     'SELECT runner, node, at, metrics FROM company_meta WHERE kind = "runner_telemetry";',
-    'SELECT id, title, state, kind, parent, proposed_in, executor_role, reviewer_role, current_employee, previous_employee, acceptance_head, acceptance_attempt, runtime_context, runtime_execution, delivery_id, project AS project_ref, project.name AS project_name FROM task;',
+    "SELECT id, title, state, kind, parent, proposed_in, executor_role, reviewer_role, current_employee, previous_employee, acceptance_head, acceptance_attempt, runtime_context, runtime_execution, delivery_id, project AS project_ref, project.name AS project_name FROM task WHERE state NOT IN ['done', 'void'];",
+    "SELECT id, title, state, acceptance_head, acceptance_attempt, project AS project_ref, project.name AS project_name FROM task WHERE state = 'done';",
     'SELECT id, task, sent_to, sent_at, step FROM outbound_message WHERE state = "sent" AND step IN ["execute", "review", "rework"] ORDER BY sent_at DESC LIMIT 240;',
     'SELECT id, task, actor, action, at FROM audit WHERE action IN ["claim", "checkpoint", "submit", "return", "accept", "block", "owner_approve"] ORDER BY at DESC LIMIT 40;',
     'SELECT requirement, revision, tasks FROM requirement_execution;',
@@ -539,21 +540,21 @@ export async function readRuntimeDashboard(db: Surreal, opts?: { timingTtlMs?: n
   }
   // 核心数据失败则整次失败，让页面保留旧快照并明确报错；不把失败伪装为零。
   const [board, batch1] = await Promise.all([
-    readBoard(db),
+    readBoard(db, { activeOnly: true }),
     db.query<Row[][]>(batch1Sql.join('\n')),
   ]);
   const employees = batch1[0] ?? [];
   const beats = batch1[1] ?? [];
   const telemetry = batch1[2] ?? [];
-  const tasks = batch1[3] ?? [];
-  const sent = batch1[4] ?? [];
-  const audits = batch1[5] ?? [];
-  const executions = batch1[6] ?? [];
-  const evidence = batch1[7] ?? [];
-  const activities = batch1[8] ?? [];
-  const projects = batch1[9] ?? [];
-  const requirements = batch1[10] ?? [];
-  const timingEvents = useTimingCache ? cachedTiming.rows : (batch1[11] ?? []);
+  const tasks = [...(batch1[3] ?? []), ...(batch1[4] ?? [])];
+  const sent = batch1[5] ?? [];
+  const audits = batch1[6] ?? [];
+  const executions = batch1[7] ?? [];
+  const evidence = batch1[8] ?? [];
+  const activities = batch1[9] ?? [];
+  const projects = batch1[10] ?? [];
+  const requirements = batch1[11] ?? [];
+  const timingEvents = useTimingCache ? cachedTiming.rows : (batch1[12] ?? []);
   if (!useTimingCache && ttl > 0) timingCache.set(db, { at: now, rows: timingEvents });
 
   const planIds = requirements

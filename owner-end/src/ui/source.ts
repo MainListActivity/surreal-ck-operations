@@ -42,8 +42,13 @@ const SESSION_TICK_MS = 30_000;
 const READ_TIMEOUT_MS = 25_000;
 const WRITE_TIMEOUT_MS = 30_000;
 
-let connection: Promise<Surreal> | undefined;
-let keeper: SessionKeeper | undefined;
+interface DbChannel {
+  connection?: Promise<Surreal>;
+  keeper?: SessionKeeper;
+}
+
+const readChannel: DbChannel = {};
+const commandChannel: DbChannel = {};
 let rejected = false;
 let activeCommands = 0;
 const commandIdleWaiters = new Set<() => void>();
@@ -96,10 +101,10 @@ export function isAuthFailure(error: unknown): boolean {
   return error instanceof NotAllowedError && (error.isTokenExpired || error.isInvalidAuth);
 }
 
-async function open(): Promise<Surreal> {
+async function open(channel: DbChannel): Promise<Surreal> {
   const cfg = await loadConfig();
   if (!cfg.db) throw new SourceError('unavailable', '登录配置缺少公司库地址');
-  const db = new Surreal();
+  const db = new Surreal({ streaming: false });
   rejected = false;
   const session = new SessionKeeper(async () => {
     const value = await token();
@@ -121,7 +126,7 @@ async function open(): Promise<Surreal> {
     throw error;
   }
   session.authenticated();
-  keeper = session;
+  channel.keeper = session;
   setInterval(() => {
     session.ensure().catch((error: unknown) => {
       // 网络问题交给 SDK 重连与下一次检查；令牌续不上才回登录页。
@@ -147,29 +152,30 @@ async function withSession<T>(
   retry = true,
   priority = false,
   timeoutMs = READ_TIMEOUT_MS,
+  channel: DbChannel = readChannel,
 ): Promise<T> {
   if (!priority && activeCommands > 0) await waitCommandsIdle();
-  const db = await database();
-  await keeper?.ensure();
+  const db = await database(channel);
+  await channel.keeper?.ensure();
   try {
     return await withTimeout(read(db), timeoutMs, '公司库响应超时，请稍后重试');
   } catch (error) {
-    if (!keeper || !isSessionExpired(error)) throw error;
-    await keeper.ensure(true);
+    if (!channel.keeper || !isSessionExpired(error)) throw error;
+    await channel.keeper.ensure(true);
     if (!retry) throw new SourceError('network', '与公司库的会话已过期并已恢复，请重试');
     return withTimeout(read(db), timeoutMs, '公司库响应超时，请稍后重试');
   }
 }
 
-/** 全页面共用一个连接；连接失败后下次调用重新建立。 */
-function database(): Promise<Surreal> {
-  if (!connection) {
-    connection = open().catch((error) => {
-      connection = undefined;
+/** 通道内复用一个连接；连接失败后下次调用重新建立。 */
+function database(channel: DbChannel = readChannel): Promise<Surreal> {
+  if (!channel.connection) {
+    channel.connection = open(channel).catch((error) => {
+      channel.connection = undefined;
       throw error;
     });
   }
-  return connection;
+  return channel.connection;
 }
 
 function classify(error: unknown): SourceError {
@@ -330,7 +336,8 @@ export async function runOwnerCommand(command: string, input: Record<string, unk
     const body = parseCommandBody({ command, input });
     const actor = ownerSub();
     // 一条命令可能分多条语句写库，会话中途过期时前面的写入已生效，所以不自动重试，交给老板重试。
-    return normalizePlain(await withSession((db) => runOwnerCommandOn({}, db, actor, body.command, body.input), false, true, WRITE_TIMEOUT_MS));
+    // 命令走独立 WSS 连接，不与大盘/看板读取及 LIVE 订阅争抢队头阻塞。
+    return normalizePlain(await withSession((db) => runOwnerCommandOn({}, db, actor, body.command, body.input), false, true, WRITE_TIMEOUT_MS, commandChannel));
   } catch (error) {
     if (error instanceof SourceError || isAuthFailure(error)) throw classify(error);
     throw error;
@@ -426,7 +433,7 @@ export function openLive(handlers: LiveHandlers): () => void {
   void (async () => {
     handlers.state('connecting');
     try {
-      const db = await database();
+      const db = await database(readChannel);
       if (closed) return;
       offs.push(
         db.subscribe('connected', () => {
@@ -444,8 +451,8 @@ export function openLive(handlers: LiveHandlers): () => void {
       const lost = () => { if (!closed) { handlers.state('offline'); handlers.unauthorized(); } };
       sessionLost.add(lost);
       offs.push(() => sessionLost.delete(lost));
-      if (keeper) {
-        offs.push(keeper.onRenewed((lapsed) => {
+      if (readChannel.keeper) {
+        offs.push(readChannel.keeper.onRenewed((lapsed) => {
           if (closed) return;
           subscribeAll(db).then(() => {
             if (closed || !lapsed) return;

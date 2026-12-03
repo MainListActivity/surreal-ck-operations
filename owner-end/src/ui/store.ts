@@ -148,7 +148,7 @@ const dashboard = sharedSource<RuntimeDashboard>(
   '公司运行数据读取失败',
   DASHBOARD_TABLES,
   (changed, current) => {
-    if (changed.length !== 1 || changed[0] !== 'runner_heartbeat' || current.sample) return undefined;
+    if (current.sample || !changed.length || !changed.every((t) => t === 'runner_heartbeat' || t === 'company_meta')) return undefined;
     return readHeartbeats().then((out) => (out.kind === 'ok' ? applyHeartbeatPatch(current, out.result) : undefined));
   },
 );

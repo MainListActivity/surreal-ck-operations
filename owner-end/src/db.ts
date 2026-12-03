@@ -22,7 +22,7 @@ export interface Sessions {
 }
 
 async function open(cfg: Config, auth: DbAuth): Promise<Surreal> {
-  const db = new Surreal();
+  const db = new Surreal({ streaming: false });
   try {
     await openDb(db, { url: cfg.db.url, namespace: cfg.db.namespace, database: cfg.db.database, auth });
   } catch (error) {

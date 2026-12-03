@@ -1,15 +1,15 @@
 {
-  "version": "0.13.90",
-  "title": "老板端直连 SurrealDB 极致性能优化与修复员工定义编辑报错",
+  "version": "0.13.91",
+  "title": "独立写通道、关闭 query_stream 并消除老板端后台重刷风暴",
   "changes": [
-    "修复 def.ensure 返回 undefined 导致前端 JSON 反序列化报错与长时间无响应问题，upsertDef 与 taskDetail 合并为单次多语句批处理查询，员工编辑弹窗补齐保存加载态与并发去重。",
-    "老板端完全消除冗余 HTTP 轮询与启动阻塞：/api/me 改为本地 JWT 解析、/api/config 增加 sessionStorage 会话缓存，agent.list/policy/guard/message.draft 等纯 DB 命令直连 SurrealDB 执行。",
-    "重构 board、runtime-dashboard、message-chain 与 requirements 查询为多语句批处理并增加 5 分钟统计缓存；新增写优先通道、22 表并行 LIVE 订阅、heartbeat 就地补丁更新及路由级代码分割（主包 app.js 从 272KB 降至 ~36KB）。"
+    "老板端前端 source.ts 与网关 db.ts 统一以 streaming: false 初始化 SurrealDB 连接，交互写命令走独立 WSS 写通道，彻底消除大读在途时 def.ensure 30 秒队头阻塞超时。",
+    "store.ts 将 runner_heartbeat 与 company_meta（runner_telemetry / runner_board）联合变更全部纳入 1 KB 级原地心跳补丁，根治每 30 秒触发一次 1.42 MB 全量重算的后台风暴。",
+    "runtime-dashboard.ts 拆分历史已完成任务仅取轻量标量字段（排除 void 与大正文）并以 activeOnly 读取看板，board.ts 的 returnedFocus 仅查询实际排队员工的 outbox 任务。"
   ],
   "impact": [
-    "老板端首屏与页面切换大幅提速，弱网 50KB/s 环境下不再因后台 LIVE 刷新阻塞写操作，编辑员工定义可秒级保存生效。",
+    "弱网 50 KB/s 下员工定义编辑保存从 30 秒超时降至秒级稳定成功，首屏与后台静置流量大幅降低，不再打满 WebSocket 带宽。",
     "沿用 schema 074，无数据库迁移。"
   ],
   "migration": "无 schema 变化（沿用 schema 074）。发布作业自动更新老板端前端、云端后端与执行端发行包。",
-  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.89；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
+  "rollback": "执行端启动脚本在新版本连续 3 次启动未确认时自动指回 0.13.90；手工回退见 docs/company-upgrades.md「手动回退到上一版」。"
 }

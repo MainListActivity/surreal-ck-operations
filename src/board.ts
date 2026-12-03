@@ -376,9 +376,10 @@ export function renderContextFor(view: BoardView, employeeId: string,
 }
 
 /** The owner board, read from the database and the scheduler's latest view. Read-only. */
-export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promise<OwnerBoard> {
+export async function readBoard(db: Surreal, opts: { now?: number; activeOnly?: boolean } = {}): Promise<OwnerBoard> {
   const now = opts.now ?? Date.now();
   const nowSec = Math.floor(now / 1000);
+  const unsentWhere = opts.activeOnly ? "state != 'sent' AND task.state NOT IN ['done', 'void']" : "state != 'sent'";
   const [viewRows, beats, employeeRows, openRows, recentRows, policyRows, unsentRows, ownerLangRows] = await db.query<
     [Array<{ json?: string }>, Row[], Row[], Row[], Row[], Row[], Row[], unknown[]]
   >([
@@ -392,7 +393,7 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
       ORDER BY at DESC LIMIT ${BOARD_RECENT_ROWS};`,
     'SELECT agent, lang FROM agent_policy;',
     `SELECT id, task, step, state, hold, hold_reason, body, body_verbatim, lang, lang_chosen, translated_text, translated_from_hash, created_at
-      FROM outbound_message WHERE state != 'sent' ORDER BY created_at DESC;`,
+      FROM outbound_message WHERE ${unsentWhere} ORDER BY created_at DESC;`,
     'SELECT VALUE owner_lang FROM company_meta:config;',
   ].join('\n'));
   const view = parseBoardViewRows(viewRows);
@@ -525,7 +526,13 @@ export async function readBoard(db: Surreal, opts: { now?: number } = {}): Promi
   const findingsFile = new Map<string, string>();
   const store = new OutboundMessageStore(db);
   const reworkFocus = [...focus.keys()].filter(taskId => stepOf(taskId) === 'rework');
-  const returnedFocus = [...focus.keys()].filter(taskId => returned.has(taskId));
+  const outboxTasks = new Set<string>();
+  for (const row of employeeRows ?? []) {
+    for (const entry of view?.employees[keyOf(row.id)]?.next ?? []) {
+      if (positionOf.has(`${entry.taskId}:${entry.phase}`)) outboxTasks.add(entry.taskId);
+    }
+  }
+  const returnedFocus = [...outboxTasks].filter(taskId => returned.has(taskId) && focus.has(taskId));
   await Promise.all([
     ...reworkFocus.map(async taskId => {
       if (await store.awaitingAnalysis(taskId, 'rework').catch(() => false)) analysing.add(taskId);
