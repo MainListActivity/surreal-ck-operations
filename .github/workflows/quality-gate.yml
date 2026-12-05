@@ -5,7 +5,7 @@ on:
     branches: [main]
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, taiwan-build]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -18,8 +18,10 @@ jobs:
       - name: 安装 zsh（真实 zsh 启动文件回归需要它，缺失时测试失败而不是跳过）
         run: |
           set -eu
-          sudo apt-get update
-          sudo apt-get install -y zsh
+          if ! command -v zsh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zsh
+          fi
           zsh --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
