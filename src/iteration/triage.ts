@@ -2,6 +2,7 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from '../core-errors.ts';
 import { Requirements, requirementContent } from './requirements.ts';
 import type { FeedbackInput } from './feedback.ts';
+import { isTrialApplication } from './trial-application.ts';
 
 export interface FeedbackDecision {
   disposition:'new'|'existing'|'dismiss';
@@ -53,9 +54,12 @@ export async function triageFeedback(db:Surreal,classify:ClassifyFeedback,now=Da
       if(!policy?.enabled)throw new CompanyError('not_configured','产品迭代已停用');
       const candidates=(await store.list(feedback.project)).filter(r=>!['rejected','merged'].includes(r.state)).slice(0,30).map(r=>({id:r.id,title:r.title,problem:r.problem.slice(0,600)}));
       const original=JSON.parse(feedback.body) as FeedbackInput;
-      // 联系方式不参与模型推理；仅供老板按需回访。
+      // 申请原文里的机构名称和自由文本只在收件箱展示。整理继续走现有流程。
+      const input = isTrialApplication(feedback.project, original)
+        ? { text: '收到官网试用或早期体验申请，请运营查看反馈原文。', page: '', version: '', requestKey: '', contact: '' }
+        : { ...original, contact: '' };
       stage='model';
-      const classified=await classify({feedback:{...original,contact:''},candidates});
+      const classified=await classify({feedback:input,candidates});
       stage='validate';
       const answer=feedbackDecision(classified,candidates.map(r=>r.id));
       const id=answer.disposition==='new'?`feedback-${String(feedback.id.id)}`:answer.requirementId;

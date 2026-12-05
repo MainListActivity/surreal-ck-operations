@@ -1,10 +1,14 @@
 import { createHmac } from 'node:crypto';
 import { beforeAll, afterAll, test, expect, setDefaultTimeout } from 'bun:test';
-import { Surreal } from 'surrealdb';
+import { DateTime, Duration, RecordId, Surreal } from 'surrealdb';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { Requirements } from '../src/iteration/requirements.ts';
+import { feedbackReceiptKey, trialReplayMarker } from '../src/iteration/feedback.ts';
+import { cleanupTrialApplications, trialExpiresAt } from '../src/iteration/trial-retention.ts';
+import { TRIAL_PROJECT } from '../src/iteration/trial-application.ts';
+import { handleFeedbackRequest } from '../owner-end/src/feedback.ts';
 
 setDefaultTimeout(60000);
 async function denied(promise:Promise<unknown>,reason:string){const error=await promise.then(()=>'',e=>String(e));expect(error).toContain(reason);}
@@ -24,6 +28,7 @@ beforeAll(async()=>{
   await db.query('DEFINE TABLE project SCHEMALESS; CREATE project:sample SET name="测试产品";');
   await db.query(readFileSync(join(import.meta.dir,'../schema/063-product-iteration.surql'),'utf8'));
   await db.query(readFileSync(join(import.meta.dir,'../schema/072-planned-message.surql'),'utf8'));
+  await db.query(readFileSync(join(import.meta.dir,'../schema/076-trial-retention.surql'),'utf8'));
   for(const access of ['owner','gateway','runner','automation'])await db.query(`DEFINE ACCESS ${access} ON DATABASE TYPE JWT ALGORITHM HS512 KEY '${secret}';`);
   store=new Requirements(db);
 },20000);
@@ -323,4 +328,142 @@ run('兼容已派出的旧版上线回归：不重复建单、不越过未完成
   await db.query('UPDATE $first SET state="done";',{first:new RecordId('task',ids[0]!)});
   await tick();expect((await store.get(req.id)).state).toBe('released');expect(created).toBe(0);
   expect(await store.approve(req.id,1,'owner')).toEqual(approval);
+});
+
+const trialOrigin = 'https://www.maplayer.top';
+const trialBody = (path = '/zh/trial/') => ({
+  requestKey: crypto.randomUUID(),
+  page: trialOrigin + path,
+  text: '官网试用申请\n机构：测试机构\n场景：债权人会议',
+  contact: '联系人：测试人员\n联系方式：trial@example.invalid',
+  version: '',
+});
+
+async function seedTrialFeedback(body: ReturnType<typeof trialBody>, received?: DateTime | string, project = TRIAL_PROJECT) {
+  const id = new RecordId('product_feedback', await feedbackReceiptKey(project, body.requestKey));
+  await db.query(`CREATE $id CONTENT { project: $project, body: $body, request_key: $key,
+    state: 'dismissed', attempts: 0, created_at: $received, updated_at: time::now() };`,
+    { id, project, body: JSON.stringify(body), key: body.requestKey, received });
+  return id;
+}
+
+run('申请留存：按 UTC 闰日边界分页扫描，默认演练，只删除明确到期的官网申请', async () => {
+  const old = new DateTime('2023-01-31T12:00:00Z');
+  const historical = await seedTrialFeedback(trialBody('/trial/'), old);
+  const english = await seedTrialFeedback(trialBody('/early-access/'), new DateTime('2024-02-29T12:00:00.123456789Z'));
+  const recent = await seedTrialFeedback(trialBody(), new DateTime('2026-01-31T12:00:00Z'));
+  const noTime = await seedTrialFeedback(trialBody());
+  const untrusted = await seedTrialFeedback(trialBody(), '2023-01-31T12:00:00Z');
+  const future = await seedTrialFeedback(trialBody(), new DateTime('2027-01-01T00:00:00Z'));
+  const ordinary = await seedTrialFeedback({ ...trialBody(), text: '中文申请页打不开' }, old);
+  const otherProduct = await seedTrialFeedback(trialBody(), old, 'sample');
+  const otherOrigin = await seedTrialFeedback({ ...trialBody(), page: 'https://sample.example/zh/trial/' }, old);
+  await db.query('INSERT INTO product_feedback $rows RETURN NONE;', {
+    rows: Array.from({ length: 100 }, (_, i) => ({
+      id: new RecordId('product_feedback', `-普通反馈-${i}`), project: TRIAL_PROJECT, request_key: `ordinary-${i}`,
+      state: 'dismissed', attempts: 0, body: JSON.stringify({ text: '普通反馈' }), created_at: old,
+    })),
+  });
+  const automation = await sessionFor('automation');
+  const due = new Date('2026-02-28T12:00:00.124Z');
+  expect(await cleanupTrialApplications(automation, { now: new Date(due.getTime() - 1) })).toEqual({
+    eligible: 1, deleted: 0, needsReview: 3, failed: 0,
+  });
+  expect(await cleanupTrialApplications(automation, { now: due })).toEqual({ eligible: 2, deleted: 0, needsReview: 3, failed: 0 });
+  expect(await db.select(historical)).toBeDefined();
+  expect(await db.select(english)).toBeDefined();
+  const [markers] = await db.query<[unknown[]]>('SELECT id FROM product_trial_replay;');
+  expect(markers).toHaveLength(0);
+
+  const live = { now: due, deleteExpired: true };
+  expect(await cleanupTrialApplications(automation, live)).toEqual({ eligible: 2, deleted: 2, needsReview: 3, failed: 0 });
+  expect(await cleanupTrialApplications(automation, live)).toEqual({ eligible: 0, deleted: 0, needsReview: 3, failed: 0 });
+  expect(await db.select(historical)).toBeUndefined();
+  expect(await db.select(english)).toBeUndefined();
+  for (const id of [recent, noTime, untrusted, future, ordinary, otherProduct, otherOrigin]) {
+    expect(await db.select(id)).toBeDefined();
+  }
+  const [remaining] = await db.query<[unknown[]]>(
+    "SELECT id FROM product_feedback WHERE project = $project AND string::starts_with(request_key, 'ordinary-');",
+    { project: TRIAL_PROJECT },
+  );
+  expect(remaining).toHaveLength(100);
+  await db.query('DELETE product_feedback WHERE project = $project;', { project: TRIAL_PROJECT });
+});
+
+run('申请留存：防重放标记写入中途失败，回滚对应删除，重试接续且并发重复执行安全', async () => {
+  const old = new DateTime('2023-03-31T17:00:00Z');
+  const ids = await Promise.all([seedTrialFeedback(trialBody(), old), seedTrialFeedback(trialBody('/early-access/'), old)]);
+  const [first, second] = ids.sort((a, b) => String(a.id).localeCompare(String(b.id))) as [RecordId, RecordId];
+  const failedMarker = await trialReplayMarker(String(second.id));
+  await db.query(`DEFINE EVENT fixture_replay_failure ON TABLE product_trial_replay
+    WHEN $event = 'CREATE' AND $after.id = ${failedMarker} THEN { THROW '试验记录写入中断'; };`);
+  const automation = await sessionFor('automation');
+  const live = { now: new Date('2025-03-31T17:00:00Z'), deleteExpired: true };
+  try {
+    expect(await cleanupTrialApplications(automation, live)).toEqual({ eligible: 2, deleted: 1, needsReview: 0, failed: 1 });
+    expect(await db.select(first)).toBeUndefined();
+    expect(await db.select(second)).toBeDefined();
+    expect(await db.select(failedMarker)).toBeUndefined();
+  } finally {
+    await db.query('REMOVE EVENT fixture_replay_failure ON TABLE product_trial_replay;');
+  }
+  const retries = await Promise.all([cleanupTrialApplications(automation, live), cleanupTrialApplications(await sessionFor('automation'), live)]);
+  expect(retries.reduce((deleted, result) => deleted + result.deleted, 0)).toBe(1);
+  expect(retries.every(result => result.failed === 0)).toBe(true);
+  expect(await db.select(second)).toBeUndefined();
+  expect(await db.select(failedMarker)).toEqual({ id: failedMarker });
+  expect(await cleanupTrialApplications(automation, live)).toEqual({ eligible: 0, deleted: 0, needsReview: 0, failed: 0 });
+});
+
+run('官网申请接收、运营查看和回执兼容：首次时间固定，迁移与删除后重放均不延长期限', async () => {
+  const { feedbackList } = await import('../src/iteration/inspection.ts');
+  const { triageFeedback } = await import('../src/iteration/triage.ts');
+  await db.query('CREATE project:surreal_ck SET name = "官网测试产品";');
+  await store.configure(TRIAL_PROJECT, { enabled: true, feedbackOrigins: [trialOrigin] }, 'owner');
+  const gateway = await sessionFor('gateway');
+  const automation = await sessionFor('automation');
+  const body = trialBody();
+  const send = (input = body) => handleFeedbackRequest(new Request('https://company.example/api/feedback/surreal_ck', {
+    method: 'POST', headers: { origin: trialOrigin, 'content-type': 'application/json' }, body: JSON.stringify(input),
+  }), gateway, TRIAL_PROJECT);
+  const accepted = await send();
+  expect(accepted.status).toBe(202);
+  const receipt = await accepted.json() as { ok: true; result: { id: string } };
+  const id = new RecordId('product_feedback', receipt.result.id);
+  const [initial] = await db.query<[Array<{ first_received_at: DateTime; created_at: DateTime }>]>(
+    'SELECT first_received_at, created_at FROM $id;', { id });
+  const firstReceived = initial[0]!.first_received_at;
+  expect(firstReceived).toEqual(initial[0]!.created_at);
+  expect((await send({ ...body, text: body.text + '已修改' })).status).toBe(409);
+
+  const triaged = await triageFeedback(automation, async input => {
+    expect(input.feedback).toEqual({
+      text: '收到官网试用或早期体验申请，请运营查看反馈原文。', page: '', version: '', requestKey: '', contact: '',
+    });
+    return { disposition: 'dismiss', reason: '合成申请', category: 'question' };
+  });
+  expect(triaged.dismissed).toBe(1);
+  expect((await feedbackList(db, TRIAL_PROJECT))[0]?.body).toEqual(body);
+
+  await denied(db.query('UPDATE $id SET created_at += 7d;', { id }), 'readonly');
+  await denied(db.query('UPDATE $id SET first_received_at = time::now() + 7d;', { id }), 'readonly');
+  // 模拟迁到空表，迁移工具重写通用时间时，独立的首次收件时间仍然保留。
+  const [rows] = await db.query<[Array<Record<string, unknown>>]>('SELECT * FROM $id;', { id });
+  const migrated = { ...rows[0], created_at: firstReceived.add(new Duration('7d')) };
+  await db.query('DELETE $id; CREATE $id CONTENT $migrated;', { id, migrated });
+  const repeat = await send();
+  expect(repeat.status).toBe(202);
+  expect(await repeat.json()).toEqual(receipt);
+  const [afterReplay] = await db.query<[Array<{ first_received_at: DateTime }>]>(
+    'SELECT first_received_at FROM $id;', { id });
+  expect(afterReplay[0]?.first_received_at).toEqual(firstReceived);
+
+  const now = new Date(trialExpiresAt(firstReceived).toDate().getTime() + 1);
+  expect(await cleanupTrialApplications(automation, { now, deleteExpired: true })).toMatchObject({ deleted: 1, failed: 0 });
+  const replayed = await send();
+  expect(replayed.status).toBe(202);
+  expect(await replayed.json()).toEqual(receipt);
+  expect(await db.select(id)).toBeUndefined();
+  expect(await feedbackList(db, TRIAL_PROJECT)).toEqual([]);
 });

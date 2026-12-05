@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import type { Surreal } from 'surrealdb';
+import { DateTime, type Surreal } from 'surrealdb';
 
 import { sourceHash } from '../../src/outbound-delivery.ts';
+import { trialExpiresAt } from '../../src/iteration/trial-retention.ts';
 import {
   DAILY_CRON,
   MINUTE_CRON,
@@ -346,7 +347,7 @@ describe('runScheduled 按 cron 表达式分派', () => {
     expect(identityWrites(calls).map((c) => c.vars.userId)).toEqual(['u1']);
   });
 
-  test('每日任务（30 19 * * *）：只跑笔记整理，不做身份同步与补译；没有笔记时为 no-change', async () => {
+  test('每日任务（30 19 * * *）：默认演练申请清理，并按原流程整理笔记', async () => {
     const { db, calls } = fakeDb(respondWith([
       ['FROM agent_identity', [{ employee: 'e1' }]],
       ['FROM employee WHERE', [employeeRow('e1')]],
@@ -357,7 +358,12 @@ describe('runScheduled 按 cron 表达式分派', () => {
     const { fetch, requests } = scriptedFetch([]);
     const result = await runScheduled(testConfig({ ...IDP_ENV, ...MAGPIE_ENV }), fakeSessions(withSelect), DAILY_CRON, { fetch, now: NOW });
 
-    expect(result).toEqual({ consolidated: 'no-change' });
+    expect(result).toEqual({
+      consolidated: 'no-change',
+      trialRetention: { eligible: 0, deleted: 0, needsReview: 0, failed: 0 },
+    });
+    expect(calls.some((c) => c.sql.includes('first_received_at'))).toBe(true);
+    expect(calls.some((c) => c.sql.includes('DELETE'))).toBe(false);
     expect(requests).toHaveLength(0);
     expect(calls.some((c) => c.sql.includes('agent_identity') || c.sql.includes('outbound_message'))).toBe(false);
     expect(calls.some((c) => c.sql.startsWith('UPSERT $marker'))).toBe(true);
@@ -370,10 +376,35 @@ describe('runScheduled 按 cron 表达式分派', () => {
     const { fetch, requests } = scriptedFetch([]);
     const result = await runScheduled(testConfig(MAGPIE_ENV), fakeSessions(withSelect), DAILY_CRON, { fetch, now: NOW });
 
-    expect(result).toEqual({ consolidated: 'not-due' });
+    expect(result).toEqual({
+      consolidated: 'not-due',
+      trialRetention: { eligible: 0, deleted: 0, needsReview: 0, failed: 0 },
+    });
     expect(requests).toHaveLength(0);
     expect(calls.some((c) => c.sql.includes('lane_note'))).toBe(false);
   });
+
+  test('申请扫描失败只返回计数，笔记仍会执行', async () => {
+    const { db, calls } = fakeDb(sql => {
+      if (sql.includes('first_received_at')) throw Error('含有原始记录的测试错误');
+      return [];
+    });
+    const withSelect = Object.assign(db, { select: async () => undefined });
+    expect(await runScheduled(testConfig(), fakeSessions(withSelect), DAILY_CRON, { now: NOW })).toEqual({
+      consolidated: 'no-change',
+      trialRetention: { eligible: 0, deleted: 0, needsReview: 0, failed: 1 },
+    });
+    expect(calls.some((c) => c.sql.startsWith('UPSERT $marker'))).toBe(true);
+  });
+});
+
+test.each([
+  ['2024-02-29T23:59:59.123456789Z', '2026-02-28T23:59:59.123456789Z'],
+  ['2022-02-28T00:00:00Z', '2024-02-28T00:00:00Z'],
+  ['2024-01-31T23:30:00-02:00', '2026-02-01T01:30:00Z'],
+  ['2024-03-31T00:00:00Z', '2026-03-31T00:00:00Z'],
+])('申请的 UTC 期限从 %s 算到 %s', (received, expiry) => {
+  expect(trialExpiresAt(new DateTime(received)).equals(new DateTime(expiry))).toBe(true);
 });
 
 test('完工分析缺省跟老板端的 MAGPIE_MODEL，可单独指定，调用上限 40 秒', async () => {

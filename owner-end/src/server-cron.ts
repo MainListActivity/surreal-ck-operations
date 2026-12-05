@@ -15,7 +15,7 @@ const hostExec: ExecFn = (command, args) => new Promise((resolve, reject) => {
 });
 
 /** 仅供服务管理器单次调用，不开放定时任务 HTTP 入口。 */
-export async function runServerCron(cron: string, env: Env, run: typeof runScheduled = runScheduled): Promise<unknown> {
+export async function runServerCron(cron: string, env: Env, run: typeof runScheduled = runScheduled) {
   if (cron !== MINUTE_CRON && cron !== DAILY_CRON) throw Error('仅支持已配置的分钟和每日 cron');
   const config = readConfig(env);
   return run(config, sessionsOf(config), cron, { exec: hostExec, fetch });
@@ -27,6 +27,7 @@ if (import.meta.main) {
     if (args.length !== 1) throw Error('需要唯一的 cron 表达式参数');
     const result = await runServerCron(args[0]!, readServerEnvironment(process.env));
     console.log(JSON.stringify({ cron: args[0], result }));
+    if (result.trialRetention?.failed || result.consolidated === 'failed') process.exitCode = 1;
   } catch {
     console.error('owner API cron 执行失败');
     process.exitCode = 1;

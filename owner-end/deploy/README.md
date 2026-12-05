@@ -80,6 +80,12 @@ handle_path /__company_owner/* {
 
 两个 timer 均 `Persistent=true`，恢复时只补一次触发，不补跑每个错过的分钟。分钟表达式为 `* * * * *`；每日为 UTC 19:30，对应 `30 19 * * *`。两个 oneshot 共享 `/var/lib/sck-owner-cron/cron.lock`：分钟任务遇锁跳过，当日任务等待最多 300 秒，超时明确失败。systemd 本身不会并行启动同一 service；单次分钟任务最多 180 秒、每日最多 900 秒（含锁等待），无无限重试。
 
+## 官网申请留存
+
+每日任务识别 `surreal_ck` 从 `https://www.maplayer.top` 转发的申请，包括旧版 `/trial/`、中文版 `/zh/trial/` 和英文版 `/early-access/`。以 UTC 首次收件时间加 24 个日历月计算到期时刻，目标月缺少原日期时取该月最后一天。迁移和恢复时保留原始收件时间及请求键。新申请使用 `first_received_at`，历史原始收件行使用存储的 `created_at`。时间缺失、类型不明、晚于本轮时刻或收件标识不一致的申请由维护方核对。
+
+默认仅演练，删除模式要求维护方显式设置非机密配置 `TRIAL_RETENTION_DELETE=1`。每日结果下的 `trialRetention` 只记录 `eligible`（发现的到期数）、`deleted`（实际提交的删除数）、`needsReview`（待维护方核对数）和 `failed`（本轮失败为 1）。失败时任务标记失败，仍执行笔记整理。下一轮继续扫描，已提交的删除和防重放标记保留。恢复时一并保留 `product_trial_replay`，其中只有由收件号派生的散列，供同一请求键重放时返回原收件号。
+
 ## 发布结果、回滚和资源边界
 
 接收器在全量校验后取非阻塞发布锁，把四个固定文件（含 `release.env`）写到 root 持有的临时目录，再原子移到 `releases/<sha>`。相同 SHA 只允许字节完全相同的重试。随后原子切换 `current`，仅重启 `sck-owner-backend.service`，最多 30 秒等待 `/healthz` 返回正确版本。每次明确的发布/回滚重启先对该服务 `reset-failed`，避免坏版本耗尽启动次数后连旧版本也无法启动。初次失败撤销 `current` 并停止后端；升级失败恢复旧指针、重启并验证旧版本。若旧版本也不健康，明确报告恢复未通过，不冒充回滚成功。发布脚本不会删除历史版本，也不会修改或展示环境文件。
