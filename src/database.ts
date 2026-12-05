@@ -100,7 +100,7 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => {
 });
 
 /** 本版本 applySchema 的最后一个结构版本；云端 bootstrap 只核对库内版本不低于它。 */
-export const CLOUD_SCHEMA_VERSION = 74;
+export const CLOUD_SCHEMA_VERSION = 75;
 
 const SCHEMA_CONFLICT_RE = /Transaction conflict|This transaction can be retried/i;
 
@@ -660,6 +660,8 @@ export class CompanyDatabase {
     // 074：事件恢复授权（fault_recovery_grant），只记授权，窗口在首次真实尝试时才开始。
     await exec(loadSchema('074-fault-recovery-grant.surql'));
     await exec('UPDATE company_meta:installation SET schema_version = 74 WHERE schema_version < 74;');
+    await exec(loadSchema('075-ops-alert.surql'));
+    await exec('UPDATE company_meta:installation SET schema_version = 75 WHERE schema_version < 75;');
   }
 
   /** Selects the configured namespace/database without touching schema (runtimes that only query). */

@@ -5,6 +5,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
 import { CompanyDatabase } from '../src/database.ts';
+import { reconcileOpsAlerts } from '../src/ops-alert.ts';
+import { taskBrief } from '../src/dispatcher/brief.ts';
+import type { ClaimResult } from '../src/contracts.ts';
 import { audit, decide, digestOf } from '../src/command-guard.ts';
 
 setDefaultTimeout(60000);
@@ -96,6 +99,91 @@ afterAll(async () => {
   await server?.exited;
 });
 
+run('075 只写告警 RPC：脱敏、不可读写既有记录，合并并在关闭后重新派工', async () => {
+  const key = 'ops-alert-rpc-fixture-key';
+  await company.db.query('UPSERT ops_alert_writer_credential:origin SET secret_hash = crypto::argon2::generate($key);', { key });
+  async function rpc(method: string, params: unknown[], token?: string) {
+    const response = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json',
+        'surreal-ns': NS, 'surreal-db': DATABASE, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify({ id: 1, method, params }),
+    });
+    return await response.json() as { result?: unknown; error?: unknown };
+  }
+  expect((await rpc('signin', [{ NS, DB: DATABASE, AC: 'ops_alert_writer', key: 'wrong' }])).error).toBeDefined();
+  const signIn = await rpc('signin', [{ NS, DB: DATABASE, AC: 'ops_alert_writer', key }]);
+  expect(signIn.error).toBeUndefined();
+  const signed = signIn.result as string | { access?: string; token?: string };
+  const token = typeof signed === 'string' ? signed : signed?.access ?? signed?.token;
+  expect(token).toBeTruthy();
+  async function query(sql: string, vars?: Record<string, unknown>) {
+    const reply = await rpc('query', vars ? [sql, vars] : [sql], token);
+    expect(reply.error).toBeUndefined();
+    return reply.result as Array<{ status: string; result: unknown }>;
+  }
+  const vars = { source: 'surreal-ck-server', key: 'paddle-webhook:consecutive-failures:signature',
+    severity: 'critical', title: 'Paddle 签名连续失败', detail: { failures: 3, token: 'fixture-only-secret' } };
+  const statement = 'fn::ops_alert_report($source, $key, $severity, $title, $detail, <datetime>$occurred_at)';
+  const time = (hour: number) => `2026-12-01T0${hour}:00:00Z`;
+  await seedTask('fx_incident_other');
+  const oversized = await query(statement, { ...vars, detail: { text: 'abc'.repeat(1500) }, occurred_at: time(1) });
+  expect(oversized[0]?.status).toBe('ERR');
+  expect((await query(statement, { ...vars, occurred_at: time(1) }))[0]).toMatchObject({ status: 'OK', result: null });
+  expect((await query(statement, { ...vars, title: 'token=private-fixture', detail: { failures: 4, status: { secret: 'private-fixture' } }, occurred_at: time(2) }))[0]?.status).toBe('OK');
+  const route = await company.db.query('SELECT label, executor_role, reviewer_role FROM route:incident;');
+  expect(route[0]).toEqual([{ label: '线上告警', executor_role: 'engineering', reviewer_role: 'qa' }]);
+
+  const runner = await session(tokenFor('runner', 'incident-runner'));
+  const peer = await session(tokenFor('runner', 'incident-peer'));
+  await Promise.all([reconcileOpsAlerts(runner), reconcileOpsAlerts(peer)]);
+  const alerts = 'SELECT *, type::string(first_at) AS first, type::string(last_at) AS last FROM ops_alert;';
+  const [[aggregate]] = await company.db.query<[Array<Record<string, unknown>>]>(alerts);
+  expect(aggregate).toMatchObject({ count: 2, detail: { failures: 4 }, first: time(1), last: time(2), title: '线上告警（标题已脱敏）' });
+  expect(JSON.stringify(aggregate)).not.toContain('private-fixture');
+  const tasks = "SELECT * FROM task WHERE type = 'incident' ORDER BY created_at;";
+  const [initial] = await company.db.query<[Array<ClaimResult['task'] & { id: unknown; executor_role: string; reviewer_role: string }>]>(tasks);
+  expect(initial).toHaveLength(1);
+  expect(initial[0]).toMatchObject({ title: '[P0] Paddle 签名连续失败', executor_role: 'engineering', reviewer_role: 'qa', state: 'ready' });
+  const brief = taskBrief({ task: initial[0]! });
+  for (const fact of ['累计次数：2', time(1), time(2), 'paddle-hosted-workspace-quota.md']) expect(brief).toContain(fact);
+
+  for (const read of await query('SELECT * FROM ops_alert; SELECT * FROM task; SELECT * FROM ops_alert_writer_credential;')) {
+    expect(read).toMatchObject({ status: 'OK', result: [] });
+  }
+  for (const denial of await query("CREATE task:fx_writer_forbidden SET state = 'ready'; UPDATE ops_alert SET count = 999 RETURN BEFORE; DELETE ops_alert RETURN BEFORE;")) {
+    if (denial.status === 'OK') expect(denial.result).toEqual([]);
+    else expect(typeof denial.result).toBe('string');
+  }
+  const [forbidden, [intact]] = await company.db.query<[unknown[], Array<{ count: number }>]>(
+    'SELECT * FROM task:fx_writer_forbidden; SELECT count FROM ops_alert;');
+  expect(forbidden).toEqual([]);
+  expect(intact?.count).toBe(2);
+
+  expect((await query(statement, { ...vars, occurred_at: time(3) }))[0]?.status).toBe('OK');
+  await runner.query("UPDATE $id SET state = 'done';", { id: initial[0]!.id });
+  await reconcileOpsAlerts(runner);
+  const [stillOne, [merged]] = await company.db.query<[unknown[], Array<Record<string, unknown>>]>(`${tasks}\n${alerts}`);
+  expect(stillOne).toHaveLength(1);
+  expect(merged).toMatchObject({ count: 3, first: time(1), last: time(3) });
+  expect((await query(statement, { ...vars, occurred_at: time(4) }))[0]?.status).toBe('OK');
+  await reconcileOpsAlerts(runner);
+  const [reopened, [latest]] = await company.db.query<[unknown[], Array<Record<string, unknown>>]>(`${tasks}\n${alerts}`);
+  expect(reopened).toHaveLength(2);
+  expect(latest).toMatchObject({ count: 1, first: time(4), last: time(4) });
+  expect(latest?.task).not.toEqual(initial[0]!.id);
+
+  expect((await query(statement, { ...vars, source: 'surreal-ck-host', key: 'host:fixture:systemd-failure:surrealdb-offsite-backup.service',
+    title: '主机任务失败：离站备份',
+    detail: { Result: 'exit-code', ExecMainStatus: '2', InvocationID: 'private-fixture' },
+    occurred_at: time(4) }))[0]?.status).toBe('OK');
+  await reconcileOpsAlerts(runner);
+  const [[backup]] = await company.db.query<[Array<{ detail: unknown; resources: string }>]>(
+    "SELECT detail, task.resources AS resources FROM ops_alert WHERE source = 'surreal-ck-host';");
+  expect(backup?.detail).toEqual({ Result: 'exit-code', ExecMainStatus: '2' });
+  expect(backup?.resources).toContain('surrealdb-offsite-backup.md');
+});
+
 run('055 令牌：ac 与签发方校验通过；无 ac、签发方不符、签名错、带 id 声明都被拒', async () => {
   const runner = await session(tokenFor('runner', 'runner-1'));
   const [access] = await runner.query<[string]>('RETURN $access;');
@@ -179,13 +267,13 @@ run('056 审计账本只能新增：任何身份修改或删除都被拒', async
   expect(kept.reason).toBeUndefined();
 });
 
-run('bootstrap 本机模式：不应用 055（没有访问方式），056 的表照常存在，schema_version 推到 56', async () => {
+run('bootstrap 本机模式：不应用 055 JWT，仅定义 075 RECORD access，056 的表照常存在', async () => {
   const local = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_local', database: DATABASE });
   await local.connect();
   try {
     await local.bootstrap();
     const [info] = await local.db.query<[{ accesses?: Record<string, string>; tables: Record<string, string> }]>('INFO FOR DB;');
-    expect(Object.keys(info.accesses ?? {})).toEqual([]);
+    expect(Object.keys(info.accesses ?? {})).toEqual(['ops_alert_writer']);
     expect(Object.keys(info.tables)).toEqual(expect.arrayContaining(['protected_command', 'agent_policy', 'ops_audit']));
     const marker = await local.db.select<{ schema_version: number }>(new RecordId('company_meta', 'installation'));
     expect(marker?.schema_version).toBeGreaterThanOrEqual(56);
