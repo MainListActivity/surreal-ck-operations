@@ -1,15 +1,16 @@
 import { planRequirements } from '../../src/iteration/planning.ts';
 import { planRequirementWith } from './iteration-planner.ts';
 import { triageFeedback } from '../../src/iteration/triage.ts';
+import { cleanupTrialApplications } from '../../src/iteration/trial-retention.ts';
 import { classifyFeedbackWith } from './feedback-triage.ts';
 import { analyzeTurns } from '../../src/turn-analysis.ts';
 import { analyzeTurnWith } from './turn-analyst.ts';
 /**
- * 定时任务（Worker 的 scheduled 入口，按 cron 表达式分派）：
+ * 定时任务由云后端按 cron 表达式分派：
  * - 每分钟：为在岗员工补齐 agent 身份（ma_hono 的 kind=agent 用户，记入 agent_identity）；
  *   为选了语言但译文缺失或过期的待发消息补译（一次最多 TRANSLATIONS_PER_RUN 条，避免超时）；
  *   把员工用职能语言写的提交、退回、受阻说明译回老板常用语言（refreshReplyTranslations，同样每次最多 TRANSLATIONS_PER_RUN 条）。
- * - 每天一次：笔记整理（consolidateDue，到期才真正运行）；配置了 magpie 时用它做改写，改写失败回退为原文。
+ * - 每天一次：官网申请留存清理、到期笔记整理。
  * 任何一步失败只记录，不影响其它步骤。定时任务用自动化令牌（ac=automation）访问数据库。
  */
 import { RecordId, type Surreal } from 'surrealdb';
@@ -29,7 +30,7 @@ import { runVpsLandscapeCheck, type ExecFn } from './landscape-observe.ts';
 
 /** 每分钟一次：身份同步与补译。 */
 export const MINUTE_CRON = '* * * * *';
-/** 每天一次：笔记整理。 */
+/** 每天一次：官网申请留存清理与笔记整理。 */
 export const DAILY_CRON = '30 19 * * *';
 export const TRANSLATIONS_PER_RUN = 5;
 
@@ -162,13 +163,15 @@ export async function refreshReplyTranslations(cfg: Config, db: Surreal, options
 }
 
 /** 按 cron 表达式执行一轮定时任务，返回可记录的摘要。 */
-export async function runScheduled(cfg: Config, sessions: Sessions, cron: string, options: CronOptions = {}): Promise<unknown> {
+export async function runScheduled(cfg: Config, sessions: Sessions, cron: string, options: CronOptions = {}) {
   const now = options.now ?? new Date();
   return withSession(await sessions.automation(), async (db) => {
     if (cron === DAILY_CRON) {
+      const trialRetention = await cleanupTrialApplications(db, { now, deleteExpired: cfg.deleteExpiredTrials });
       const rewrite = cfg.magpie ? rewriteNotesWith(cfg.magpie, options.fetch) : undefined;
-      const run = await consolidateDue(db, { now, actor: 'cron:consolidate', rewrite });
-      return { consolidated: run ? (run.id ?? 'no-change') : 'not-due' };
+      const consolidated = await consolidateDue(db, { now, actor: 'cron:consolidate', rewrite })
+        .then(run => run ? (run.id ?? 'no-change') : 'not-due', () => 'failed');
+      return { consolidated, trialRetention };
     }
     const identities = await syncAgentIdentities(cfg, db, options);
     const translations = await refreshTranslations(cfg, db, options);

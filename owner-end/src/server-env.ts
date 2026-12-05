@@ -30,6 +30,7 @@ export function readServerEnvironment(source: Record<string, string | undefined>
     MAGPIE_BASE_URL: source.MAGPIE_BASE_URL,
     MAGPIE_MODEL: source.MAGPIE_MODEL,
     MAGPIE_API_KEY: source.MAGPIE_API_KEY,
+    TRIAL_RETENTION_DELETE: source.TRIAL_RETENTION_DELETE,
     OWNER_RELEASE_VERSION: source.OWNER_RELEASE_VERSION,
     OWNER_RELEASE_SHA: source.OWNER_RELEASE_SHA,
   };

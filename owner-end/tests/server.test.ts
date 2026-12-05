@@ -3,6 +3,7 @@ import type { Surreal } from 'surrealdb';
 import { createOwnerServer, readServerEnvironment } from '../src/server.ts';
 import { handleFeedbackRequest } from '../src/feedback.ts';
 import { DAILY_CRON, MINUTE_CRON } from '../src/cron.ts';
+import { readConfig } from '../src/env.ts';
 import { runServerCron } from '../src/server-cron.ts';
 
 const proxyKey = 'local-fixture-proxy-key-32-characters-only';
@@ -247,12 +248,13 @@ test('停机窗口允许在途普通请求完成，同时拒绝新的业务工�
 
 test('仅允许两个单次 cron，失败保持拒绝；不启动 HTTP 或定时器', async () => {
   const calls: string[] = [];
+  const result = { consolidated: 'not-due', trialRetention: { eligible: 0, deleted: 0, needsReview: 0, failed: 0 } };
   for (const cron of [MINUTE_CRON, DAILY_CRON]) {
     expect(await runServerCron(cron, env(), async (config, sessions, selected) => {
       expect(config.db.namespace).toBe('fixture');
       expect(typeof sessions.automation).toBe('function');
-      calls.push(selected); return { completed: true };
-    })).toEqual({ completed: true });
+      calls.push(selected); return result;
+    })).toEqual(result);
   }
   await expect(runServerCron('unsupported', env(), async () => { throw Error('must not be called'); })).rejects.toThrow('仅支持');
   await expect(runServerCron(MINUTE_CRON, env(), async () => { throw Error('fixture failure'); })).rejects.toThrow('fixture failure');
@@ -263,4 +265,11 @@ test('仅允许两个单次 cron，失败保持拒绝；不启动 HTTP 或定时
   expect(await cli.exited).not.toBe(0);
   expect(await new Response(cli.stdout).text()).toBe('');
   expect(await new Response(cli.stderr).text()).toBe('owner API cron 执行失败\n');
+});
+
+test('申请清理仅在显式设置 TRIAL_RETENTION_DELETE=1 时可删除', () => {
+  for (const value of [undefined, '', '0', 'true', ' 1 ']) {
+    expect(readConfig(readServerEnvironment({ ...source, TRIAL_RETENTION_DELETE: value })).deleteExpiredTrials).toBe(false);
+  }
+  expect(readConfig(readServerEnvironment({ ...source, TRIAL_RETENTION_DELETE: '1' })).deleteExpiredTrials).toBe(true);
 });

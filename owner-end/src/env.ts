@@ -33,6 +33,8 @@ export interface Env {
   MAGPIE_BASE_URL?: string;
   MAGPIE_MODEL?: string;
   MAGPIE_API_KEY?: string;
+  /** 仅值为 1 时允许每日任务删除过期申请。 */
+  TRIAL_RETENTION_DELETE?: string;
   /** 完工分析用的模型；缺省为公司的 haiku 档路由组。分析要读懂任务卡与结果，和译文不是同一档活。 */
   MAGPIE_ANALYSIS_MODEL?: string;
   /** 仅本地开发（.dev.vars）：用 root 连本机 SurrealDB；readConfig 只在库地址为本机时接受。生产配置里不存在这两项。 */
@@ -79,6 +81,7 @@ export interface Config {
   cf?: { accountId: string; token: string };
   /** 译文服务（magpie，OpenAI 兼容 chat completions）。 */
   magpie?: { baseUrl: string; model: string; apiKey: string };
+  deleteExpiredTrials?: boolean;
   /** 完工分析用的模型（MAGPIE_ANALYSIS_MODEL，缺省跟 MAGPIE_MODEL）。 */
   analysisModel?: string;
   /** 仅本地开发。 */
@@ -138,7 +141,7 @@ export function readConfig(env: Env): Config {
     database: need(env.COMPANY_DB, 'COMPANY_DB'),
   };
   const locks = lockTargetsOf(idp.tenantId, listOf(env.PROTECTED_CF_SCRIPTS), listOf(env.PROTECTED_D1_IDS));
-  const config: Config = { idp, db, locks };
+  const config: Config = { idp, db, locks, deleteExpiredTrials: env.TRIAL_RETENTION_DELETE === '1' };
   if (text(env.GATEWAY_CLIENT_ID) && text(env.GATEWAY_CLIENT_SECRET)) {
     config.gateway = { clientId: text(env.GATEWAY_CLIENT_ID), clientSecret: text(env.GATEWAY_CLIENT_SECRET) };
   }

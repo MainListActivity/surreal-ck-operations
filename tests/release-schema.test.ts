@@ -127,7 +127,9 @@ expect(schemaRequirementFor('0.13.56').schema).toBe(73);
     expect(schemaRequirementFor('0.13.92').schema).toBe(74);
     expect(schemaRequirementFor('0.13.93').schema).toBe(75);
     expect(schemaRequirementFor('0.13.93').tables).toContain('ops_alert');
-    expect(CLOUD_SCHEMA_VERSION).toBe(75);
+    expect(schemaRequirementFor('0.13.94').schema).toBe(76);
+    expect(schemaRequirementFor('0.13.94').tables).toContain('product_trial_replay');
+    expect(CLOUD_SCHEMA_VERSION).toBe(76);
   });
 
   test('the version in package.json needs the schema this code applies', () => {
