@@ -1,14 +1,15 @@
 import { createHmac } from 'node:crypto';
 import { beforeAll, afterAll, test, expect, setDefaultTimeout } from 'bun:test';
 import { DateTime, Duration, RecordId, Surreal } from 'surrealdb';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { Requirements } from '../src/iteration/requirements.ts';
-import { feedbackReceiptKey, trialReplayMarker } from '../src/iteration/feedback.ts';
+import { feedbackReceiptKey, receiveFeedback, trialReplayMarker } from '../src/iteration/feedback.ts';
 import { cleanupTrialApplications, trialExpiresAt } from '../src/iteration/trial-retention.ts';
 import { TRIAL_PROJECT } from '../src/iteration/trial-application.ts';
 import { handleFeedbackRequest } from '../owner-end/src/feedback.ts';
+import { classifyFeedbackWith } from '../owner-end/src/feedback-triage.ts';
 
 setDefaultTimeout(60000);
 async function denied(promise:Promise<unknown>,reason:string){const error=await promise.then(()=>'',e=>String(e));expect(error).toContain(reason);}
@@ -338,6 +339,12 @@ const trialBody = (path = '/zh/trial/') => ({
   contact: '联系人：测试人员\n联系方式：trial@example.invalid',
   version: '',
 });
+const magpieFixture = (respond: (messages: Array<{ role: string; content: string }>) => object): typeof fetch =>
+  Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    return Response.json({ choices: [{ message: { content: JSON.stringify(respond(body.messages)) } }] });
+  }, { preconnect: () => undefined });
+const trialModel = { baseUrl: 'https://magpie.example.invalid/v1', model: 'fixture', apiKey: 'fixture-only' };
 
 async function seedTrialFeedback(body: ReturnType<typeof trialBody>, received?: DateTime | string, project = TRIAL_PROJECT) {
   const id = new RecordId('product_feedback', await feedbackReceiptKey(project, body.requestKey));
@@ -438,9 +445,7 @@ run('官网申请接收、运营查看和回执兼容：首次时间固定，迁
   expect((await send({ ...body, text: body.text + '已修改' })).status).toBe(409);
 
   const triaged = await triageFeedback(automation, async input => {
-    expect(input.feedback).toEqual({
-      text: '收到官网试用或早期体验申请，请运营查看反馈原文。', page: '', version: '', requestKey: '', contact: '',
-    });
+    expect(input.feedback).toEqual({ text: '官网试用申请，语言 zh，来源页 /zh/trial/' });
     return { disposition: 'dismiss', reason: '合成申请', category: 'question' };
   });
   expect(triaged.dismissed).toBe(1);
@@ -466,4 +471,170 @@ run('官网申请接收、运营查看和回执兼容：首次时间固定，迁
   expect(await replayed.json()).toEqual(receipt);
   expect(await db.select(id)).toBeUndefined();
   expect(await feedbackList(db, TRIAL_PROJECT)).toEqual([]);
+});
+
+run('两类官网申请发给 Magpie 的 HTTP 正文只含通用说明，衍生草稿保留通用内容', async () => {
+  const { feedbackList } = await import('../src/iteration/inspection.ts');
+  const { triageFeedback } = await import('../src/iteration/triage.ts');
+  await db.query('UPSERT project:surreal_ck SET name = "官网测试产品";');
+  await store.configure(TRIAL_PROJECT, { enabled: true, feedbackOrigins: [trialOrigin] }, 'owner');
+  const applications = [
+    trialBody(),
+    { ...trialBody('/early-access/'), text: '官网试用申请\n机构：合成英文机构\n场景：Private Cloud deployment' },
+  ];
+  await store.create({
+    project: TRIAL_PROJECT, title: '历史申请的合成机构', problem: applications[0]!.text, acceptance: '', priority: 2,
+  }, 'owner');
+  const receipts = [];
+  for (const body of applications) receipts.push(await receiveFeedback(db, TRIAL_PROJECT, trialOrigin, '192.0.2.71', body));
+
+  const requests: Array<{ role: string; content: string }> = [];
+  const classify = classifyFeedbackWith(trialModel, magpieFixture(messages => {
+    requests.push(...messages);
+    return {
+      disposition: 'new', category: 'question', reason: '测试机构', title: '测试机构',
+      problem: '合成英文机构，Private Cloud deployment', acceptance: '联系 trial@example.invalid', priority: 2,
+    };
+  }));
+  expect((await triageFeedback(await sessionFor('automation'), classify)).linked).toBe(2);
+  expect(requests.filter(message => message.role === 'user').map(message => JSON.parse(message.content)))
+    .toEqual(expect.arrayContaining([
+      { feedback: { text: '官网试用申请，语言 zh，来源页 /zh/trial/' }, candidates: [] },
+      { feedback: { text: '官网早期体验申请，语言 en，来源页 /early-access/' }, candidates: [] },
+    ]));
+  expect(requests).toHaveLength(4);
+  const inbox = await feedbackList(db, TRIAL_PROJECT);
+  for (const [index, receipt] of receipts.entries()) {
+    const draft = await store.get(`feedback-${receipt.id}`);
+    const row = inbox.find(feedback => feedback.id === receipt.id);
+    expect(row?.body).toEqual(applications[index]);
+    for (const fragment of ['测试机构', '合成英文机构', 'Private Cloud deployment', 'trial@example.invalid']) {
+      expect(JSON.stringify(draft)).not.toContain(fragment);
+      expect(row?.reason).not.toContain(fragment);
+    }
+  }
+});
+
+run('同一官网页面的普通反馈仍把反馈正文与候选需求交给 Magpie 整理', async () => {
+  const { triageFeedback } = await import('../src/iteration/triage.ts');
+  await db.query('UPSERT project:surreal_ck SET name = "官网测试产品";');
+  await store.configure(TRIAL_PROJECT, { enabled: true, feedbackOrigins: [trialOrigin] }, 'owner');
+  const candidate = await store.create({
+    project: TRIAL_PROJECT, title: '修复帮助入口', problem: '用户反馈帮助链接无法加载', acceptance: '', priority: 2,
+  }, 'owner');
+  const feedback = { ...trialBody(), text: '试用页帮助链接无法加载', version: '1.0' };
+  const receipt = await receiveFeedback(db, TRIAL_PROJECT, trialOrigin, '192.0.2.73', feedback);
+  const requests: unknown[] = [];
+  const classify = classifyFeedbackWith(trialModel, magpieFixture(messages => {
+    requests.push(JSON.parse(messages.find(message => message.role === 'user')!.content));
+    return { disposition: 'existing', category: 'bug', reason: '已有同一问题', requirementId: candidate.id };
+  }));
+  expect((await triageFeedback(await sessionFor('automation'), classify)).linked).toBe(1);
+  expect(requests).toEqual([{
+    feedback: { ...feedback, contact: '' },
+    candidates: expect.arrayContaining([{ id: candidate.id, title: candidate.title, problem: candidate.problem }]),
+  }]);
+  expect(await db.select(new RecordId('product_feedback', receipt.id))).toMatchObject({
+    requirement: candidate.id, reason: '已有同一问题', state: 'linked',
+  });
+});
+
+run('历史申请脱敏脚本先只读演练，显式写入后保留业务记录，重复运行零变更', async () => {
+  const organization = '合成留存核对事务所';
+  const contact = 'redaction-check@example.invalid';
+  const body = {
+    ...trialBody('/trial/'),
+    text: `官网试用申请\n机构：${organization}\n场景：债权人会议`,
+    contact: `联系人：合成核对人\n联系方式：${contact}`,
+  };
+  const source = await seedTrialFeedback(body);
+  const generated = new RecordId('product_requirement', `feedback-${source.id}`);
+  const linked = new RecordId('product_requirement', 'linked-redaction-fixture');
+  const unrelated = new RecordId('product_requirement', 'unrelated-redaction-fixture');
+  const approval = new RecordId('requirement_approval', `${generated.id}:1`);
+  const plan = new RecordId('requirement_plan', `${generated.id}:1`);
+  const execution = new RecordId('requirement_execution', `${generated.id}:1`);
+  const task = new RecordId('task', 'redaction-fixture-task');
+  const tagged = new RecordId('task', 'redaction-fixture-tagged-task');
+  const shared = new RecordId('task', 'redaction-fixture-shared-task');
+  const message = new RecordId('outbound_message', 'redaction-fixture-message');
+  const planned = new RecordId('planned_message', `${generated.id}:1:0:execute`);
+  const style = new RecordId('owner_style_memory', 'redaction-fixture-style');
+  const replay = new RecordId('idempotency', 'redaction-fixture-task-replay');
+  const text = `保留操作说明。联系${organization}（${contact}），核对债权人会议。保留验收步骤。`;
+  const fields = { project: TRIAL_PROJECT, title: organization, problem: text, acceptance: '保留验收步骤。', priority: 2 };
+  const snapshot = { requirement: generated.id, revision: 1, actor: '审批测试', content: fields, policy: {} };
+  await db.query(`
+    UPDATE $source SET requirement = $linked_key, reason = $text;
+    CREATE $generated, $linked, $unrelated CONTENT $fields;
+    CREATE $approval CONTENT { requirement: $generated_key, revision: 1, actor: '审批测试', snapshot: $snapshot };
+    CREATE $plan CONTENT { requirement: $generated_key, revision: 1, approval: $approval, body: $plan_body };
+    CREATE $execution CONTENT { requirement: $generated_key, revision: 1, tasks: [$task_key], stage: 'running' };
+    CREATE $task CONTENT { title: $text, context: $text, requirement: $text, state: 'done' };
+    CREATE $tagged CONTENT { title: $text, state: 'ready', project: $project_id, tag: $linked_tag };
+    CREATE $shared CONTENT { title: '修复债权人会议入口', state: 'ready', project: $project_id, tag: $linked_tag };
+    CREATE $message CONTENT { task: $task, step: 'execute', role: 'engineering', body: $text, state: 'sent',
+      sent_body: $text, translated_text: $text, sent_to: '合成执行者' };
+    CREATE $planned CONTENT { requirement: $generated_key, revision: 1, index: 0, step: 'execute', body: $text, hold: true };
+    CREATE $style CONTENT { task: $task, before_body: $text, after_body: $text };
+    CREATE $replay CONTENT { result: (SELECT * FROM ONLY $task), payload_digest: '原业务摘要' };`, {
+    source, generated, linked, unrelated, linked_key: linked.id, generated_key: generated.id,
+    fields: { ...fields, state: 'paused', revision: 1 }, text, approval, plan, snapshot: JSON.stringify(snapshot),
+    plan_body: JSON.stringify({ steps: [{ title: fields.title, context: text, acceptance: fields.acceptance }] }),
+    execution, task, task_key: task.id, tagged, shared, project_id: new RecordId('project', TRIAL_PROJECT),
+    linked_tag: `requirement:${linked.id}`,
+    message, planned, style, replay,
+  });
+  const tables = [source, generated, linked, unrelated, approval, plan, execution, task, tagged, shared, message, planned, style, replay];
+  const rows = async () => (await db.query<[Array<Record<string, unknown>>]>('SELECT * FROM $ids;', { ids: tables }))[0];
+  const before = await rows();
+  const ownerCredentials = join(dir, 'redaction-writer.json');
+  const viewerCredentials = join(dir, 'redaction-reader.json');
+  await db.query(`
+    DEFINE USER fixture_redactor ON DATABASE PASSWORD 'isolated-redaction-fixture' ROLES OWNER;
+    DEFINE USER fixture_reader ON DATABASE PASSWORD 'isolated-redaction-fixture' ROLES VIEWER;`);
+  writeFileSync(ownerCredentials, JSON.stringify({ username: 'fixture_redactor', password: 'isolated-redaction-fixture' }), { mode: 0o600 });
+  writeFileSync(viewerCredentials, JSON.stringify({ username: 'fixture_reader', password: 'isolated-redaction-fixture' }), { mode: 0o600 });
+  const script = async (apply = false) => {
+    const proc = Bun.spawn([process.execPath, '--no-env-file', 'scripts/redact-trial-application-derivatives.ts',
+      '--url', endpoint, '--namespace', 'iteration', '--database', 'fixture',
+      '--credentials', apply ? ownerCredentials : viewerCredentials, ...(apply ? ['--apply'] : [])],
+    { cwd: join(import.meta.dir, '..'), stdout: 'pipe', stderr: 'pipe' });
+    const [code, output, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    expect(stderr).toBe('');
+    expect(code).toBe(0);
+    for (const value of [organization, contact, String(generated.id), String(task.id)]) expect(output).not.toContain(value);
+    return JSON.parse(output);
+  };
+  const counts = {
+    product_feedback: 1, product_requirement: 2, requirement_approval: 1, requirement_plan: 1, task: 2,
+    planned_message: 1, outbound_message: 1, owner_style_memory: 1, idempotency: 1,
+  };
+  expect(await script()).toMatchObject({ matched: counts, updated: 0, failed: 0 });
+  expect(await rows()).toEqual(before);
+  expect(await script(true)).toMatchObject({ matched: counts, updated: 11, failed: 0 });
+  const after = await rows();
+  const find = (id: RecordId) => after.find(row => String(row.id) === String(id));
+  expect(after).toHaveLength(before.length);
+  expect(find(source)?.body).toBe(JSON.stringify(body));
+  expect(find(unrelated)).toEqual(before.find(row => String(row.id) === String(unrelated)));
+  expect(find(shared)).toEqual(before.find(row => String(row.id) === String(shared)));
+  expect(find(approval)).toMatchObject({ revision: 1, actor: '审批测试' });
+  expect(find(plan)).toMatchObject({ approval, revision: 1 });
+  expect(find(task)).toMatchObject({ state: 'done' });
+  expect(find(message)).toMatchObject({ state: 'sent', sent_to: '合成执行者' });
+  expect(find(planned)).toMatchObject({ hold: true });
+  expect(find(replay)).toMatchObject({ payload_digest: '原业务摘要' });
+  for (const id of [generated, linked, approval, plan, task, tagged, message, planned, style, replay]) {
+    const content = JSON.stringify(find(id));
+    expect(content).not.toContain(organization);
+    expect(content).not.toContain(contact);
+    expect(content).not.toContain('债权人会议');
+    if (!id.equals(tagged)) expect(content).toContain('保留');
+    expect(content).toContain('官网申请信息已脱敏');
+  }
+  expect(await script(true)).toMatchObject({
+    matched: Object.fromEntries(Object.keys(counts).map(table => [table, 0])), updated: 0, failed: 0,
+  });
+  expect(await rows()).toEqual(after);
 });

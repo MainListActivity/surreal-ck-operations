@@ -2,7 +2,7 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from '../core-errors.ts';
 import { Requirements, requirementContent } from './requirements.ts';
 import type { FeedbackInput } from './feedback.ts';
-import { isTrialApplication } from './trial-application.ts';
+import { isTrialApplication, trialApplicationDescription } from './trial-application.ts';
 
 export interface FeedbackDecision {
   disposition:'new'|'existing'|'dismiss';
@@ -14,7 +14,10 @@ export interface FeedbackDecision {
   acceptance?:string;
   priority?:number;
 }
-export interface TriageInput {feedback:FeedbackInput;candidates:Array<{id:string;title:string;problem:string}>}
+export interface TriageInput {
+  feedback: Pick<FeedbackInput, 'text'> & Partial<Omit<FeedbackInput, 'text'>>;
+  candidates: Array<{id:string;title:string;problem:string}>;
+}
 export type ClassifyFeedback=(input:TriageInput)=>Promise<unknown>;
 export function feedbackDecision(value:unknown,candidates:readonly string[]):FeedbackDecision{
   if(!value||typeof value!=='object'||Array.isArray(value))throw new CompanyError('invalid','反馈整理结果格式错误');
@@ -52,18 +55,24 @@ export async function triageFeedback(db:Surreal,classify:ClassifyFeedback,now=Da
       const store=new Requirements(db);
       const policy=await store.policy(feedback.project);
       if(!policy?.enabled)throw new CompanyError('not_configured','产品迭代已停用');
-      const candidates=(await store.list(feedback.project)).filter(r=>!['rejected','merged'].includes(r.state)).slice(0,30).map(r=>({id:r.id,title:r.title,problem:r.problem.slice(0,600)}));
       const original=JSON.parse(feedback.body) as FeedbackInput;
-      // 申请原文里的机构名称和自由文本只在收件箱展示。整理继续走现有流程。
-      const input = isTrialApplication(feedback.project, original)
-        ? { text: '收到官网试用或早期体验申请，请运营查看反馈原文。', page: '', version: '', requestKey: '', contact: '' }
-        : { ...original, contact: '' };
+      const trial = isTrialApplication(feedback.project, original) ? trialApplicationDescription(original) : undefined;
+      // 历史候选需求也可能含有申请原文。两类官网申请使用独立的整理上下文。
+      const candidates = trial ? [] : (await store.list(feedback.project))
+        .filter(r => !['rejected', 'merged'].includes(r.state)).slice(0, 30)
+        .map(r => ({ id: r.id, title: r.title, problem: r.problem.slice(0, 600) }));
+      const input = trial ? { text: trial } : { ...original, contact: '' };
       stage='model';
       const classified=await classify({feedback:input,candidates});
       stage='validate';
       const answer=feedbackDecision(classified,candidates.map(r=>r.id));
       const id=answer.disposition==='new'?`feedback-${String(feedback.id.id)}`:answer.requirementId;
-      const content=answer.disposition==='new'?requirementContent({project:feedback.project,title:answer.title,problem:answer.problem,acceptance:answer.acceptance??'',priority:answer.priority??2}):undefined;
+      const draft = trial
+        ? { title: '官网申请待处理', problem: trial, acceptance: '运营在反馈收件箱核对并处理申请。' }
+        : { title: answer.title, problem: answer.problem, acceptance: answer.acceptance ?? '' };
+      const content = answer.disposition === 'new'
+        ? requirementContent({ ...draft, project: feedback.project, priority: answer.priority ?? 2 })
+        : undefined;
       stage='persist';
       await db.query(`BEGIN TRANSACTION;
         LET $changed=UPDATE $feedback SET state=$state, category=$category, reason=$reason, requirement=$requirement, last_error=NONE, diagnostic=NONE, updated_at=time::now()
@@ -73,7 +82,7 @@ export async function triageFeedback(db:Surreal,classify:ClassifyFeedback,now=Da
           CREATE $req CONTENT { project:$content.project, title:$content.title, problem:$content.problem, acceptance:$content.acceptance,
             priority:$content.priority, revision:1, state:'pending', actor:'automation:feedback', created_at:time::now(), updated_at:time::now() };
         };
-        COMMIT TRANSACTION;`,{feedback:feedback.id,claimToken,state:answer.disposition==='dismiss'?'dismissed':'linked',category:answer.category,reason:answer.reason,
+        COMMIT TRANSACTION;`,{feedback:feedback.id,claimToken,state:answer.disposition==='dismiss'?'dismissed':'linked',category:answer.category,reason:trial??answer.reason,
           requirement:id,req:new RecordId('product_requirement',id??'unused'),create:answer.disposition==='new',content});
       if(answer.disposition==='dismiss')result.dismissed++;else result.linked++;
     }catch(error){
