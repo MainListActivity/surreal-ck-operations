@@ -17,6 +17,7 @@ fn::ops_alert_report($source, $key, $severity, $title, $detail, <datetime>$occur
 - `source` 为 `surreal-ck-server` 或 `surreal-ck-host`；`key` 为 1–200 字符的稳定键；禁止将客户、付款或凭证标识拼入 key。
 - `severity` 为 `critical`、`warning` 或 `info`；`title` 至多 200 字符，只传固定诊断标题，不拼接请求或原始错误；`occurred_at` 为 ISO 时间，调用时转换为 datetime。
 - `detail` 为不超过 4 KiB 的对象。生产者先脱敏并限长。数据库只保留已知诊断字段中的 32 位整数、布尔值和受限状态（如 Paddle 环境和 systemd 退出状态），不落库自由文本、凭证、嵌套值或原始载荷。标题触发敏感模式时替换为通用通知。
+- schema 077 额外接受完整的生产发布详情：`run_url` 只接受 `MainListActivity/surreal_ck` 的 GitHub Actions run 链接（可带 job 或 attempt），`target_sha` 必须为 40 位十六进制，`state` 和 `note` 必须是预定义值；任一个无效即不保留这一组，且不会保留其额外字段。
 - 函数只写入队列并返回 NONE，不代表已经派工。写入身份无法读取告警、凭证或任务，无法修改既有告警或创建任务。只允许新增投递，避免只写客户端通过探测聚合或更新返回值获得既有内容。
 
 执行端将投递与聚合、任务写入放在同一事务，按 `(source,key)` 复用未关闭任务，保留首次时间、最近时间、累计次数和最新脱敏详情。任务 `done` 或 `void` 后，下一次收到的报告开启新任务并从 1 计数；关单前已入队的报告仍归原任务。工程岗核查线上故障和恢复；QA 独立复核影响与恢复证据。该路线默认只诊断，不授予代码或生产操作权限；`critical` 新任务标题标记 `[P0]`。备份、Paddle 与其他告警分别附相应手册。

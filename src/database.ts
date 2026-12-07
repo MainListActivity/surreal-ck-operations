@@ -100,7 +100,7 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => {
 });
 
 /** 本版本 applySchema 的最后一个结构版本；云端 bootstrap 只核对库内版本不低于它。 */
-export const CLOUD_SCHEMA_VERSION = 76;
+export const CLOUD_SCHEMA_VERSION = 77;
 
 const SCHEMA_CONFLICT_RE = /Transaction conflict|This transaction can be retried/i;
 
@@ -664,6 +664,8 @@ export class CompanyDatabase {
     await exec('UPDATE company_meta:installation SET schema_version = 75 WHERE schema_version < 75;');
     await exec(loadSchema('076-trial-retention.surql'));
     await exec('UPDATE company_meta:installation SET schema_version = 76 WHERE schema_version < 76;');
+    await exec(loadSchema('077-deploy-alert-fields.surql'));
+    await exec('UPDATE company_meta:installation SET schema_version = 77 WHERE schema_version < 77;');
   }
 
   /** Selects the configured namespace/database without touching schema (runtimes that only query). */

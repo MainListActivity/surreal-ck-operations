@@ -215,6 +215,33 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
   expect(after?.[0]?.schema_version).toBe(CLOUD_SCHEMA_VERSION);
   expect(after?.[0]?.owner).toBe(marker?.[0]?.owner);
   expect(await countRows(admin)).toEqual(before);
+
+  const base = {
+    run_url: 'https://github.com/MainListActivity/surreal_ck/actions/runs/123',
+    target_sha: '0123456789abcdef0123456789abcdef01234567',
+    state: 'failed',
+    note: 'bridge_health_failed',
+  };
+  const safeDetail = async (detail: Record<string, unknown>) => {
+    const [safe] = await admin.query<[Record<string, unknown>]>('RETURN fn::ops_alert_safe_detail($detail);', { detail });
+    return safe;
+  };
+  for (const suffix of ['', '/job/456', '/attempts/2']) {
+    const detail = { ...base, run_url: base.run_url + suffix };
+    expect(await safeDetail({ ...detail, secret: 'fixture-secret', status: 1 })).toEqual(detail);
+  }
+  for (const invalid of [
+    { run_url: base.run_url + '?token=fixture-secret' },
+    { run_url: base.run_url.replace('surreal_ck', 'other_repo') },
+    { run_url: ['unsafe'] },
+    { target_sha: 'g'.repeat(40) },
+    { state: 'healthy' },
+    { note: 'fixture-secret' },
+  ]) {
+    expect(await safeDetail({ ...base, ...invalid, secret: 'fixture-secret' })).toEqual({});
+  }
+  expect(await safeDetail({ Result: 'exit-code', ExecMainStatus: '1', secret: 'fixture-secret' }))
+    .toEqual({ Result: 'exit-code', ExecMainStatus: '1' });
 });
 
 run('055 渲染后：owner、runner、automation、gateway、migrator、viewer 六个访问方式都存在', async () => {
