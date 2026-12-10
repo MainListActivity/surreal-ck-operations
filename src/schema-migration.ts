@@ -208,6 +208,33 @@ export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: stri
   if (hash !== CERTIFIED_01397_PLAN_SHA256) fail('current_schema_plan_not_certified');
 }
 
+// Exact .4 fork INFO rendering, including permissions; do not normalize away unknown clauses.
+const SOURCE_075 = "DEFINE FIELD source ON ops_alert TYPE string ASSERT $value INSIDE ['surreal-ck-server', 'surreal-ck-host'] PERMISSIONS FULL";
+const SOURCE_077 = SOURCE_075.replace("'surreal-ck-host']", "'surreal-ck-host', 'company-owner-end']");
+const FIELD_INFO = 'RETURN (INFO FOR TABLE ops_alert).fields.source;';
+export async function certified077(steps: MigrationStep[], query: MigrationQuery, release: string, installed: number,
+  target: number, tables: readonly string[], options: MigrationOptions = {}): Promise<void> {
+  if (installed !== 76 && installed !== 77) fail('uncertified_forward_start');
+  // Certifies every 076 file, the single widening and the trailing marker in exact order.
+  assertCertifiedCurrentPlan(steps, release, target, target);
+  await verifyCurrentSchemaReadOnly(steps, query, [...new Set([...tables, 'task', 'ops_job', 'ops_audit', 'ops_alert'])], options);
+  let field: unknown;
+  await runMigrationFile('inline-0', FIELD_INFO, async (sql,v,s) => {
+    const out = await query(sql,v,s); field = Array.isArray(out) && out.length === 1 ? out[0] : undefined; return out;
+  }, {...options, phase:'preflight'});
+  if (field !== SOURCE_077 && (installed !== 76 || field !== SOURCE_075)) fail('ops_alert_source_definition_drift');
+  if (installed === 77) return;
+  // One implicit transaction; recheck both inputs inside the write to avoid a preflight race.
+  const ddl = migrationStatements(steps[steps.length-2]!.sql)[0]!;
+  const sql = `IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 76 {
+    IF (INFO FOR TABLE ops_alert).fields.source = $old { ${ddl}; };
+    IF (INFO FOR TABLE ops_alert).fields.source != $next { THROW 'source_drift'; };
+    UPDATE company_meta:installation SET schema_version = 77 WHERE schema_version = 76;
+    IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) != 77 { THROW 'marker_drift'; };
+  } ELSE { THROW 'marker_drift'; };`;
+  await runMigrationFile('077-feedback-triage-alert.surql', sql, query, {...options, vars:{old:SOURCE_075,next:SOURCE_077}});
+}
+
 /** Build the effective catalog from the same ordered steps we actually execute. Index identities
  * include their table. A later REMOVE TABLE erases all its earlier definitions, even if the
  * table name is later reused; later definitions supersede earlier ones strictly by position. */

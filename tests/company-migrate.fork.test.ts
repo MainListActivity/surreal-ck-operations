@@ -209,6 +209,17 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
   const [beforeGoalIndexes] = await admin.query<[Record<string,string>]>('RETURN (INFO FOR TABLE goal).indexes;');
   const before = await countRows(admin);
 
+  await admin.query("UPDATE company_meta:installation SET schema_version=76; DEFINE FIELD OVERWRITE source ON ops_alert TYPE string;");
+  await expect(runCompanyMigrate(configFor(MIGRATE_NS), {log:()=>{}})).rejects.toThrow('ops_alert_source_definition_drift');
+  const check = async () => (await admin.query('SELECT VALUE schema_version FROM ONLY company_meta:installation;'))[0];
+  expect(await check()).toBe(76);
+  await admin.query("DEFINE FIELD OVERWRITE source ON ops_alert TYPE string ASSERT $value IN ['surreal-ck-server','surreal-ck-host'];");
+  for (const partial of [false,true]) {
+    if (partial) await admin.query('UPDATE company_meta:installation SET schema_version=76;');
+    await runCompanyMigrate(configFor(MIGRATE_NS), {log:()=>{}});
+    expect(await check()).toBe(77);
+    expect(String((await admin.query('RETURN (INFO FOR TABLE ops_alert).fields.source;'))[0])).toContain('company-owner-end');
+  }
   const secondLines: string[] = [];
   const second = await runCompanyMigrate(configFor(MIGRATE_NS), { log: line => secondLines.push(line) });
   expect(second.fresh).toBe(false);
@@ -223,7 +234,7 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
 
   // 101 历史 DEFINE 中，052/060/062 之后只剩 62 个当前索引；已退役的 39 个不重建。
   expect(secondLines.filter(l => l.includes('phase=preflight') && l.includes('status=skip_match'))).toHaveLength(62);
-  expect(secondLines).toContain('migration status=current_schema_verified_readonly verified_indexes=62 required_tables=3 mutation_statements=0');
+  expect(secondLines).toContain('migration status=current_schema_verified_readonly verified_indexes=62 required_tables=20 mutation_statements=0');
   expect(secondLines.filter(l => l.startsWith('migration file=')).every(l => l.includes('phase=preflight'))).toBe(true);
   const [sentinel, legacyIndexes] = await admin.query<[string,Record<string,string>]>(
     'SELECT VALUE value FROM ONLY goal:preserve; RETURN (INFO FOR TABLE goal).indexes;');

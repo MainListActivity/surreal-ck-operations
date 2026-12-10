@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Surreal } from 'surrealdb';
 import { connectDb, type DbTarget } from '../../src/db-connection.ts';
-import { runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
+import { buildCompanySchemaPlan } from '../../src/database.ts';
+import { schemaRequirementFor } from '../../src/company-release.ts';
+import { certified077, runMigrationPlan, runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
 
 const ip = process.env.FIXTURE_CONTAINER_IP;
 assert(process.env.GITHUB_ACTIONS === 'true' && ip === '127.0.0.1', 'only run in disposable CI via the companion script');
@@ -151,6 +153,47 @@ try {
   await runCurrent('drift');
   await runCurrent('missing');
   await runCurrent('table_missing');
+  // New, isolated database. Bootstrap the real 076 prefix only; never replay it after the sentinel is created.
+  await db.query('DEFINE DATABASE forward077;');
+  await db.use({ namespace: target.namespace, database: 'forward077' });
+  const q = async (sql: string, vars?: Record<string, unknown>) => await db.query(sql, vars);
+  const fresh = buildCompanySchemaPlan(true, {});
+  assert.equal(fresh.at(-2)?.file, '077-feedback-triage-alert.surql');
+  await runMigrationPlan(fresh.slice(0,-2), q, {mode:'fresh'});
+  await q("DEFINE TABLE goal SCHEMALESS; CREATE goal:keep SET n = 41;");
+  const oldSig = "DEFINE FIELD source ON ops_alert TYPE string ASSERT $value INSIDE ['surreal-ck-server', 'surreal-ck-host'] PERMISSIONS FULL";
+  const newSig = oldSig.replace("'surreal-ck-host']", "'surreal-ck-host', 'company-owner-end']");
+  const field = async () => (await q('RETURN (INFO FOR TABLE ops_alert).fields.source;'))[0];
+  const state = async () => (await q('SELECT VALUE schema_version FROM ONLY company_meta:installation;'))[0];
+  const sentinel = async () => (await q('SELECT VALUE n FROM ONLY goal:keep;'))[0];
+  const plan = buildCompanySchemaPlan(false, {});
+  const required = schemaRequirementFor('0.13.97').tables;
+  let writes = 0, loseAck = false;
+  const instrument = async (sql: string, vars?: Record<string, unknown>) => {
+    if (sql === 'RETURN object::keys((INFO FOR DB).tables);' || /^RETURN \(INFO FOR TABLE [a-z_]+\)\.indexes;$/.test(sql) ||
+        sql === 'RETURN (INFO FOR TABLE ops_alert).fields.source;') return q(sql, vars);
+    assert(sql.startsWith('IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 76 {'));
+    assert(!/REMOVE|DEFINE INDEX|goal/i.test(sql));
+    assert.deepEqual(vars, { old:oldSig, next:newSig });
+    writes++;
+    const out = await q(sql,vars);
+    if (loseAck) throw new Error('connection closed after committed synthetic statement');
+    return out;
+  };
+  const verify = async (v:number) => certified077(plan, instrument, '0.13.97', v, 77, required);
+  assert.equal(await field(),oldSig); assert.equal(await state(),76);
+  await q('DEFINE FIELD OVERWRITE source ON ops_alert TYPE string;');
+  await assert.rejects(verify(76),/ops_alert_source_definition_drift/);
+  assert.equal(writes,0); assert.equal(await state(),76); assert.equal(await sentinel(),41);
+  await q("DEFINE FIELD OVERWRITE source ON ops_alert TYPE string ASSERT $value IN ['surreal-ck-server','surreal-ck-host'];");
+  assert.equal(await field(),oldSig);
+  loseAck = true;
+  await assert.rejects(verify(76),/connection_lost_outcome_unknown/);
+  assert.equal(writes,1); assert.equal(await state(),77); assert.equal(await field(),newSig);
+  assert.equal(await sentinel(),41); loseAck = false;
+  await verify(77);
+  assert.equal(writes,1); assert.equal(await field(),newSig); assert.equal(await state(),77); assert.equal(await sentinel(),41);
+  console.log('forward077: drift blocked at 76; old->new exact complete field; synthetic lost ACK not replayed; marker=77; current rerun read-only; goal untouched');
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
     currentPlan: { legacyGoalPreserved: true, activeMatch: true, driftBlocked: true, missingBlocked: true, requiredTableMissingBlocked: true, mutationAttempts: 0 },
     rowCounts: tables, freshCreates, matchingSkipped: 4, driftBlocked: true, indexDdlsDuringReplay: 0, metadataReads: reads,

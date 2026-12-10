@@ -9,7 +9,7 @@ import type { SnapshotChannel, SnapshotLink } from './snapshot-store.ts';
 import { IdpClient, type IssuedToken } from './cloud/idp.ts';
 import { readSecretFile } from './cloud/secret.ts';
 
-import { MIGRATION_STATEMENT_MS, assertCertifiedCurrentPlan, verifyCurrentSchemaReadOnly, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
+import { MIGRATION_STATEMENT_MS, certified077, assertCertifiedCurrentPlan, verifyCurrentSchemaReadOnly, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
 
 import { schemaRequirementFor } from './company-release.ts';
 
@@ -723,6 +723,10 @@ export class CompanyDatabase {
       if (typeof release !== 'string') throw new Error('invalid_migration_release');
       const requirement = schemaRequirementFor(release);
       if (requirement.schema !== CLOUD_SCHEMA_VERSION) throw new Error('release_schema_contract_mismatch');
+      if (CLOUD_SCHEMA_VERSION === 77 && (version === 76 || version === 77)) {
+        await certified077(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
+        return;
+      }
       if (version === CLOUD_SCHEMA_VERSION) {
         assertCertifiedCurrentPlan(steps, release, version, CLOUD_SCHEMA_VERSION);
         await verifyCurrentSchemaReadOnly(steps, query, requirement.tables, { log });
