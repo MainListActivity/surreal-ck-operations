@@ -178,7 +178,7 @@ test('0.13.97 的固定 077 证书覆盖真实 126 个有序条目，不是动�
 test('旧版升级：marker 已越过 DROP 时意外仍存的表必须人工处置，不能清理其数据', async () => {
   const calls: string[] = [];
   const plan = [{file:'051-test.surql', sql:'UPDATE task SET n=9;'}, {file:'052-test.surql',sql:'REMOVE TABLE IF EXISTS goal;'}];
-  await expect(runMigrationPlan(plan, async s => { calls.push(s); return [['task','goal']]; }, {mode:'upgrade', installedOlderSchema:61}))
-    .rejects.toThrow('previously_retired_table_manual_plan table=goal');
-  expect(calls).toEqual(['RETURN object::keys((INFO FOR DB).tables);']);
+  await expect(runMigrationPlan(plan, async s => { calls.push(s); return [['task','goal']]; }, {mode:'upgrade'} as never))
+    .rejects.toThrow('bootstrap_requires_pristine_database');
+  expect(calls).toEqual([]);
 });

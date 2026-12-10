@@ -9,7 +9,7 @@ import type { SnapshotChannel, SnapshotLink } from './snapshot-store.ts';
 import { IdpClient, type IssuedToken } from './cloud/idp.ts';
 import { readSecretFile } from './cloud/secret.ts';
 
-import { MIGRATION_STATEMENT_MS, assertCertifiedCurrentPlan, verifyCurrentSchemaReadOnly, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
+import { MIGRATION_STATEMENT_MS, certified077, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
 
 import { schemaRequirementFor } from './company-release.ts';
 
@@ -661,20 +661,16 @@ export class CompanyDatabase {
 
   /** 核对库内归属标记。库为空返回 true（需要整套应用结构）；有结构但标记不符则拒绝改写。 */
   private async checkDatabaseMarker(): Promise<boolean> {
-    const [dbInfo] = await this.db.query<[Record<string, unknown>]>('INFO FOR DB;');
-    const tables = dbInfo.tables as Record<string, string> | undefined;
-    const tableNames = Object.keys(tables ?? {});
+    const [tableNames] = await this.db.query<[string[]]>('RETURN object::keys((INFO FOR DB).tables);');
+    if (!Array.isArray(tableNames) || !tableNames.every(x=>typeof x === 'string')) throw new Error('invalid_table_catalog');
     if (tableNames.length === 0) {
-      // 'quota' is server metadata reported by newer SurrealDB versions, not a user-defined resource.
-      // 云端的访问方式（accesses）可能由 055 或运维预先定义，空库也会有，不算已有资源。
-      const ignored = this.config.cloud ? ['tables', 'quota', 'accesses'] : ['tables', 'quota'];
-      const otherDefinitions = Object.entries(dbInfo).filter(([kind, definitions]) =>
-        !ignored.includes(kind) && definitions !== null && typeof definitions === 'object' &&
-        Object.keys(definitions as Record<string, unknown>).length > 0
-      );
-      if (otherDefinitions.length > 0) {
-        throw new Error('Target database has resources but no ownership marker; refusing to alter it');
-      }
+      // Evaluate inside the server: never fetch catalog definitions / signing keys into the runner.
+      const [clean] = await this.db.query<[boolean]>(`RETURN
+        object::entries((INFO FOR DB)).filter(|$e| $e[0] NOT IN ['tables','accesses','quota','compatibility'] AND $e[1] != {} AND $e[1] != NONE) = []
+        AND ((INFO FOR DB).compatibility = NONE OR (INFO FOR DB).compatibility = 4)
+        AND ((INFO FOR DB).accesses = {} OR ($cloud AND object::keys((INFO FOR DB).accesses) = ['migrator']
+          AND string::starts_with((INFO FOR DB).accesses.migrator, 'DEFINE ACCESS migrator ON DATABASE TYPE JWT ')));`, {cloud:!!this.config.cloud});
+      if (clean !== true) throw new Error('Target database has resources but no ownership marker; refusing to alter it');
       return true;
     }
     if (!tableNames.includes('company_meta')) {
@@ -706,8 +702,8 @@ export class CompanyDatabase {
       finally { pending.delete(finished); done(); }
     };
     const steps = buildCompanySchemaPlan(fresh, this.config);
-    let installedOlderSchema: number | undefined;
-    if (!fresh && this.config.cloud) {
+    if (fresh && !(await this.checkDatabaseMarker())) throw new Error('database_not_pristine');
+    if (!fresh) {
       let version: unknown;
       await runMigrationFile('inline-0', 'SELECT schema_version FROM company_meta:installation;',
         async (sql, vars, signal) => {
@@ -723,15 +719,18 @@ export class CompanyDatabase {
       if (typeof release !== 'string') throw new Error('invalid_migration_release');
       const requirement = schemaRequirementFor(release);
       if (requirement.schema !== CLOUD_SCHEMA_VERSION) throw new Error('release_schema_contract_mismatch');
-      if (version === CLOUD_SCHEMA_VERSION) {
-        assertCertifiedCurrentPlan(steps, release, version, CLOUD_SCHEMA_VERSION);
-        await verifyCurrentSchemaReadOnly(steps, query, requirement.tables, { log });
-        return; // Critically, do not replay any historical DDL or data migrations.
+      // Routes are release-reviewed, never inferred from historical file numbers or CREATE order.
+      const registry: Record<number, { from: number; apply: typeof certified077 }> = {
+        77: {from:76, apply:certified077},
+      };
+      const route = registry[CLOUD_SCHEMA_VERSION];
+      if (!route || (version !== route.from && version !== CLOUD_SCHEMA_VERSION)) {
+        throw new Error('unmapped_schema_upgrade_manual_plan installed=' + version + ' target=' + CLOUD_SCHEMA_VERSION);
       }
-      installedOlderSchema = version;
+      await route.apply(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
+      return;
     }
-    await runMigrationPlan(steps, query, installedOlderSchema !== undefined ? { log, mode:'upgrade', installedOlderSchema }
-      : { log, mode: this.config.cloud ? 'fresh' : 'local' });
+    await runMigrationPlan(steps, query, { log, mode:'fresh' });
   }
 
   /** Selects the configured namespace/database without touching schema (runtimes that only query). */
