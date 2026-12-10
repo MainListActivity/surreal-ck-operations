@@ -6,7 +6,7 @@ set -euo pipefail
 }
 suffix="$(mktemp -d)"
 name="ci-idx-${suffix##*.}"
-pd="$name-pd"; kv="$name-kv"; db="$name-db"
+pd="$name-pd"; kv="$name-kv"; db="$name-db"; check="$name-config"
 pd_image=docker.io/pingcap/pd@sha256:c26dbbaaf95f2d5e15402f40f829f8dc26f5b2a39d8d90d74c30a9de7689521b
 kv_image=docker.io/pingcap/tikv@sha256:8d0b99d78b9b6fe5a9389d3680835386a3afb572168fc87bf7ddb27ab1359919
 db_image=ghcr.io/mainlistactivity/surrealdb-native-quota@sha256:5ba0c62fe3e44c503eb1cd52ec183fb0380b28d3972086cd9c38f082ca5a9c59
@@ -15,8 +15,8 @@ stage=pull
 report() {
   local n label item
   echo "fixture failed at stage=$stage" >&2
-  for label in pd kv db; do
-    case "$label" in pd) n="$pd";; kv) n="$kv";; db) n="$db";; esac
+  for label in pd check kv db; do
+    case "$label" in pd) n="$pd";; check) n="$check";; kv) n="$kv";; db) n="$db";; esac
     docker inspect "$n" >/dev/null 2>&1 || continue
     printf '%s %s\n' "$label" "$(docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$n")" >&2
     # Only fixed classes and counts; no stderr, SQL, env, option values, or log messages are printed.
@@ -25,12 +25,15 @@ report() {
        if(l~/permission denied|read.only file system|no space left/) storage++; if(l~/no leader|election|not bootstrapped/) leader++;
        if(l~/dial|connect.*refused|resolve|lookup.*failed/) connection++; if(l~/memory.*limit|out.of.memory/) memory++}
       END {printf "diagnostic_counts fatal=%d config=%d storage=%d leader=%d network=%d memory=%d\n",fatal,config,storage,leader,connection,memory}' >&2 || :
+    if [[ "$label" == kv || "$label" == check ]]; then
+      docker logs --tail 160 "$n" 2>&1 | python3 scripts/ci/company-migration-tikv-diagnostics.py >&2 || :
+    fi
   done
 }
 cleanup() {
   local rc=$?
   if ((rc != 0)); then report || :; fi
-  docker rm -fv "$db" "$kv" "$pd" >/dev/null 2>&1 || :
+  docker rm -fv "$db" "$kv" "$check" "$pd" >/dev/null 2>&1 || :
   rm -rf -- "$suffix"
 }
 trap cleanup EXIT
@@ -58,11 +61,32 @@ for _ in {1..45}; do
 done
 jq -e 'any(.[]; .health == true)' "$suffix/health.json" >/dev/null
 echo 'fixture stage=pd-ready'
+# Bounded one-store configuration. The pinned 8.5.6 source defaults to 40960 FDs
+# per engine and 5+1 GiB disk reservations, sized for production rather than a short CI run.
+cat > "$suffix/kv.toml" <<'TOML'
+memory-usage-limit = "1536MB"
+[storage]
+reserve-space = "128MB"
+reserve-raft-space = "64MB"
+[storage.block-cache]
+capacity = "256MB"
+[rocksdb]
+max-open-files = 1024
+[raftdb]
+max-open-files = 1024
+TOML
+chmod 0644 "$suffix/kv.toml"
+limits=(--memory=3g --ulimit nofile=65536:65536)
+opts=(--addr=127.0.0.1:20160 --advertise-addr=127.0.0.1:20160 --status-addr=127.0.0.1:20260
+      --pd=127.0.0.1:2379 --data-dir=/tmp/kv-data --config=/tmp/kv.toml)
+stage=kv-config-check
+docker create --network none --name "$check" "${limits[@]}" "$kv_image" "${opts[@]}" --config-check >/dev/null
+docker cp "$suffix/kv.toml" "$check:/tmp/kv.toml"; docker start "$check" >/dev/null
+[[ "$(docker wait "$check")" == 0 ]] || exit 1
+echo 'fixture stage=kv-config-valid'
 stage=kv-start
-# Use TiKV's defaults; 3 GiB cgroup makes automatic cache sizing deterministic.
-docker run -d --network "container:$pd" --name "$kv" --memory=3g "$kv_image" \
-  --addr=127.0.0.1:20160 --advertise-addr=127.0.0.1:20160 --status-addr=127.0.0.1:20260 \
-  --pd=127.0.0.1:2379 --data-dir=/tmp/kv-data >/dev/null
+docker create --network "container:$pd" --name "$kv" "${limits[@]}" "$kv_image" "${opts[@]}" >/dev/null
+docker cp "$suffix/kv.toml" "$kv:/tmp/kv.toml"; docker start "$kv" >/dev/null
 stage=store-up
 for _ in {1..75}; do
   [[ "$(docker inspect -f '{{.State.Running}}' "$kv")" == true ]] || exit 1
