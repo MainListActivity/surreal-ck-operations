@@ -72,8 +72,8 @@ try {
     return await db.query(sql, vars);
   };
   const freshSql = 'DEFINE INDEX IF NOT EXISTS ci_first ON ci_new_index FIELDS n;';
-  await runMigrationFile('fixture-fresh.surql', freshSql, freshQuery, { timeoutMs: 10_000 });
-  await runMigrationFile('fixture-fresh.surql', freshSql, freshQuery, { timeoutMs: 10_000 });
+  await runMigrationFile('998-fixture-fresh.surql', freshSql, freshQuery, { timeoutMs: 10_000 });
+  await runMigrationFile('998-fixture-fresh.surql', freshSql, freshQuery, { timeoutMs: 10_000 });
   assert.equal(freshCreates, 1, 'second invocation must skip rather than create again');
   const [freshIndexes] = await db.query<[Record<string, string>]>('RETURN (INFO FOR TABLE ci_new_index).indexes;');
   assert(/^DEFINE INDEX ci_first ON (?:TABLE )?ci_new_index FIELDS n;?$/i.test(freshIndexes.ci_first));
