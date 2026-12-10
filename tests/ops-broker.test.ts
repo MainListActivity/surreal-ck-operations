@@ -60,7 +60,7 @@ describe('ops gate', () => {
       'ops_idp_provision_rotate',
       'ops_info', 'ops_internal_ai_approval_diagnose', 'ops_internal_ai_deliver', 'ops_internal_ai_prepare', 'ops_internal_ai_prove', 'ops_internal_ai_revoke', 'ops_internal_ai_rotate_key', 'ops_internal_ai_trust',
       'ops_invitation_issue', 'ops_login', 'ops_logout', 'ops_magpie_route_restore', 'ops_magpie_route_sample', 'ops_magpie_window_prepare', 'ops_member_add', 'ops_member_list', 'ops_member_remove',
-      'ops_oci', 'ops_operator_login', 'ops_origin_health', 'ops_origin_logs', 'ops_origin_status', 'ops_platform_operator_list', 'ops_product_magpie_candidate', 'ops_product_magpie_observe', 'ops_product_magpie_price_approve', 'ops_product_pulse', 'ops_query', 'ops_release_diagnose', 'ops_request', 'ops_supplier_plan_sample', 'ops_test_fixture_ready', 'ops_workspace_ensure',
+      'ops_oci', 'ops_operator_login', 'ops_origin_backup_summary', 'ops_origin_health', 'ops_origin_logs', 'ops_origin_status', 'ops_platform_operator_list', 'ops_product_magpie_candidate', 'ops_product_magpie_observe', 'ops_product_magpie_price_approve', 'ops_product_pulse', 'ops_query', 'ops_release_diagnose', 'ops_request', 'ops_supplier_plan_sample', 'ops_test_fixture_ready', 'ops_workspace_ensure',
     ]);
   });
 
@@ -168,6 +168,22 @@ describe('ops origin host', () => {
     expect(sent).toHaveLength(0);
     await call(r, 'ops_origin_logs', { service: 'caddy' });
     expect(sent).toEqual([{ op: 'logs', service: 'caddy', since: '30m', lines: 200 }]);
+  });
+
+  test('backup summaries only run on a production CK lease with a bounded count', async () => {
+    const { r, sent } = originRig(() => ({ ok: true, schemaVersion: 1 }));
+    expect((await failure(call(r, 'ops_origin_backup_summary'))).code).toBe('forbidden');
+    r.company.env('surreal_ck', 'production', brokerConfig({ origin: ORIGIN }));
+    const cred = r.company.lease('qa-ck', 'qa', 'task-ck', 'surreal_ck');
+    const as = { cred, task: 'task-ck' };
+    for (const args of [{ limit: null }, { limit: 11 }, { limit: '3' }, { unit: 'irrelevant' }, { env: 'production' }]) {
+      expect((await failure(call(r, 'ops_origin_backup_summary', args, as))).code).toBe('invalid');
+    }
+    expect(sent).toHaveLength(0);
+    expect(await call(r, 'ops_origin_backup_summary', {}, as)).toEqual({ schemaVersion: 1 });
+    expect(sent).toEqual([{ op: 'backup_summary', limit: 3 }]);
+    expect(r.company.audits.filter(a => a.action === 'ops_call').at(-1)?.evidence)
+      .toBe('ops_origin_backup_summary limit=3');
   });
 
   test('an environment without an origin host says so', async () => {

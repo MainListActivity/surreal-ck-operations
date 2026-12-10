@@ -31,6 +31,7 @@ jobs:
         working-directory: owner-end
       - run: pnpm test:comm
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s owner-end/deploy -p 'test_*.py'
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/origin-agent -p 'test_*.py'
       # Fork integration is independently run on the company's installed fork.
       # No upstream database or private production credentials in hosted CI.
       # 发布由下方 release 作业完成：本作业通过后，main 上的合入会迁移云端库并发布 GitHub Release 资产。

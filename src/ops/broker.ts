@@ -24,7 +24,7 @@ import { controlPlaneEnv, parseBrokerConfig, type BrokerConfig, type ControlPlan
 import { cloudflareD1, type D1Client } from './d1.ts';
 import { opsFetch, type Fetcher } from './fetcher.ts';
 import { FUNNEL_PULSE_EVENTS, isFunnelPulseEvent, isUtcDay, parseFunnelPulse } from './funnel-pulse.ts';
-import { originLogsRequest, sshOriginAgent, type OriginAgent, type OriginRequest } from './origin.ts';
+import { originBackupSummaryRequest, originLogsRequest, sshOriginAgent, type OriginAgent, type OriginRequest } from './origin.ts';
 import { VaultClient } from '../media/vault.ts';
 import {
   formatOciResult, ociAuditSummary, parseOciRequest, resolveOciRoles, vaultOciRunner,
@@ -87,7 +87,7 @@ export const OPS_TOOLS = [
   'ops_idp_principal_mint', 'ops_idp_principal_revoke', 'ops_idp_principal_list', 'ops_idp_admin_request',
   'ops_idp_provision_rotate', 'ops_invitation_issue',
   'ops_internal_ai_prepare', 'ops_internal_ai_prove', 'ops_internal_ai_approval_diagnose', 'ops_internal_ai_deliver', 'ops_internal_ai_revoke', 'ops_internal_ai_trust', 'ops_internal_ai_rotate_key',
-  'ops_supplier_plan_sample', 'ops_product_magpie_observe', 'ops_product_magpie_candidate', 'ops_magpie_route_sample', 'ops_magpie_route_restore', 'ops_magpie_window_prepare', 'ops_product_magpie_price_approve', 'ops_platform_operator_list', 'ops_product_pulse', 'ops_origin_status', 'ops_origin_health', 'ops_origin_logs', 'ops_release_diagnose', 'ops_test_fixture_ready', 'ops_oci',
+  'ops_supplier_plan_sample', 'ops_product_magpie_observe', 'ops_product_magpie_candidate', 'ops_magpie_route_sample', 'ops_magpie_route_restore', 'ops_magpie_window_prepare', 'ops_product_magpie_price_approve', 'ops_platform_operator_list', 'ops_product_pulse', 'ops_origin_status', 'ops_origin_health', 'ops_origin_logs', 'ops_origin_backup_summary', 'ops_release_diagnose', 'ops_test_fixture_ready', 'ops_oci',
 ] as const;
 export type OpsTool = typeof OPS_TOOLS[number];
 
@@ -440,6 +440,12 @@ export class OpsBroker {
       ops_origin_status: (ctx) => this.origin(ctx, { op: 'status' }),
       ops_origin_health: (ctx) => this.origin(ctx, { op: 'health' }),
       ops_origin_logs: (ctx, args) => this.origin(ctx, originLogsRequest(args)),
+      ops_origin_backup_summary: (ctx, args) => {
+        if (ctx.scope.project !== 'surreal_ck' || ctx.env !== 'production') {
+          throw new CompanyError('forbidden', '备份回执只对 surreal_ck 生产环境任务开放');
+        }
+        return this.origin(ctx, originBackupSummaryRequest(args));
+      },
       ops_release_diagnose: (ctx, args) => this.releaseDiagnose(ctx, args),
       ops_test_fixture_ready: (ctx, args) => this.testFixtureReady(ctx, args),
       ops_oci: (ctx, args) => this.oci(ctx, args),
@@ -862,8 +868,19 @@ export class OpsBroker {
   /** Status, health probes and journal tails of the origin host; the agent there redacts first, this redacts again. */
   private async origin(ctx: Ctx, request: OriginRequest): Promise<Outcome> {
     if (!ctx.cfg.origin) throw new CompanyError('not_configured', `${ctx.scope.project}/${ctx.env} has no origin host configured`);
-    const { ok: _ok, ...reply } = await (this.deps.originAgent ?? sshOriginAgent)(ctx.cfg.origin, request);
+    let response: Record<string, unknown>;
+    try {
+      response = await (this.deps.originAgent ?? sshOriginAgent)(ctx.cfg.origin, request);
+    } catch (error) {
+      if (request.op === 'backup_summary') throw new CompanyError('upstream_error', '源站备份摘要不可用：核对已安装源站采集器', true);
+      throw error;
+    }
+    const { ok: _ok, ...reply } = response;
+    if (request.op === 'backup_summary' && reply.schemaVersion !== 1) {
+      throw new CompanyError('upstream_error', '源站备份摘要版本不匹配', true);
+    }
     const value = redactJson(reply, this.sessions.secrets(ctx.scope.actor.employeeId));
+    if (request.op === 'backup_summary') return { value, audit: { action: 'ops_call', evidence: `ops_origin_backup_summary limit=${request.limit}` } };
     const detail = request.op === 'logs' ? ` service=${request.service} since=${request.since} matched=${String(reply.matched)}${request.grep ? ` grep=${request.grep}` : ''}` : '';
     return { value, audit: { action: 'ops_call', evidence: `ops_origin_${request.op} host=${ctx.cfg.origin.host}${detail}` } };
   }
