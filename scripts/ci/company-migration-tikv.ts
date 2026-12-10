@@ -193,6 +193,7 @@ try {
   const instrument = async (sql: string, vars?: Record<string, unknown>) => {
     assert(!/\b(?:goal|scorecard)\b/i.test(sql), 'must never address either retired table');
     if (sql === 'RETURN object::keys((INFO FOR DB).tables);' || /^RETURN \(INFO FOR TABLE [a-z_]+\)\.indexes;$/.test(sql) ||
+        sql === 'SELECT VALUE schema_version FROM ONLY company_meta:installation;' ||
         sql === 'RETURN (INFO FOR TABLE ops_alert).fields.source;') return q(sql, vars);
     const lines = sql.split('\n');
     assert.equal(lines.shift(), 'BEGIN TRANSACTION;');
