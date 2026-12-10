@@ -51,18 +51,33 @@ try {
   await db.use({ namespace: target.namespace });
   await db.query('DEFINE DATABASE synthetic;');
   await db.use({ namespace: target.namespace, database: target.database });
+  for (const t of Object.keys(tables)) await db.query(`DEFINE TABLE ${t} SCHEMALESS;`);
+  // Independent baseline: first creation on empty tables only, never a replay.
+  for (const { sql } of declarative)
+    await db.query(sql.replace(/^DEFINE INDEX (?:OVERWRITE |IF NOT EXISTS )?/i, 'DEFINE INDEX '));
   for (const [t, n] of Object.entries(tables)) {
-    await db.query(`DEFINE TABLE ${t} SCHEMALESS;`);
     const rows = Array.from({ length: n }, (_, i) => ({
       state: i % 2 ? 'open' : 'closed', employee: `synthetic-${i % 3}`, observed_at: i,
       expires_at: i + 25, runtime_execution: { agent: `synthetic-${i % 3}`, turn: i },
     }));
     await db.query(`INSERT INTO ${t} $rows;`, { rows });
   }
-  // First creation only. Independent baseline setup; never replay an overwrite on the DB.
-  for (const { sql } of declarative)
-    await db.query(sql.replace(/^DEFINE INDEX (?:OVERWRITE |IF NOT EXISTS )?/i, 'DEFINE INDEX '));
   const baseline = await snapshot();
+  // An absent index on a NEW empty table must create exactly once, guarded and with no OVERWRITE.
+  await db.query('DEFINE TABLE ci_new_index SCHEMALESS;');
+  let freshCreates = 0;
+  const freshQuery = async (sql: string, vars?: Record<string, unknown>) => {
+    const stmt = sql.trim();
+    if (/^DEFINE INDEX IF NOT EXISTS ci_first ON (?:TABLE )?ci_new_index FIELDS n;?$/i.test(stmt)) ++freshCreates;
+    else if (!/^RETURN\s*\(INFO FOR TABLE ci_new_index\)\.indexes;?$/i.test(stmt)) throw new Error('unexpected statement in the empty-table positive control');
+    return await db.query(sql, vars);
+  };
+  const freshSql = 'DEFINE INDEX IF NOT EXISTS ci_first ON ci_new_index FIELDS n;';
+  await runMigrationFile('fixture-fresh.surql', freshSql, freshQuery, { timeoutMs: 10_000 });
+  await runMigrationFile('fixture-fresh.surql', freshSql, freshQuery, { timeoutMs: 10_000 });
+  assert.equal(freshCreates, 1, 'second invocation must skip rather than create again');
+  const [freshIndexes] = await db.query<[Record<string, string>]>('RETURN (INFO FOR TABLE ci_new_index).indexes;');
+  assert(/^DEFINE INDEX ci_first ON (?:TABLE )?ci_new_index FIELDS n;?$/i.test(freshIndexes.ci_first));
 
   // Guard at the actual SDK boundary. Test fails on attempted mutation even if it returns
   // quickly or is subsequently reverted. No old/rebuilding statement can reach the engine.
@@ -90,7 +105,7 @@ try {
   assert.equal(rejected, 0, 'drift must fail before trying any index DDL');
   assert.deepEqual(await snapshot(), baseline, 'schema and synthetic row counts unchanged');
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
-    rowCounts: tables, matchingSkipped: 4, driftBlocked: true, indexDdlsDuringReplay: 0, metadataReads: reads,
+    rowCounts: tables, freshCreates, matchingSkipped: 4, driftBlocked: true, indexDdlsDuringReplay: 0, metadataReads: reads,
     scope: 'safe migration on existing indexes only; not a reproduction of the old stall' }));
 } finally {
   await db.close();

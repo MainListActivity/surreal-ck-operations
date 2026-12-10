@@ -46,10 +46,19 @@ docker create --network "$net" --name "$kv" "$kv_image" --addr=0.0.0.0:20160 \
   --advertise-addr="$kv:20160" --status-addr=0.0.0.0:20260 --pd=pd:2379 \
   --data-dir=/tmp/kv --config=/tmp/kv.toml >/dev/null
 docker cp "$suffix/kv.toml" "$kv:/tmp/kv.toml"; docker start "$kv" >/dev/null
+address() { docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+pd_addr="$(address "$pd")"
+# Wait for a live store (not just a listening PD); SurrealDB must never fall back to another backend.
+for _ in {1..60}; do
+  if curl --noproxy '*' --connect-timeout 1 --max-time 2 -fsS "http://$pd_addr:2379/pd/api/v1/stores" >"$suffix/stores.json" 2>/dev/null &&
+     jq -e '[.stores[]? | select(.store.state_name == "Up")] | length == 1' "$suffix/stores.json" >/dev/null; then break; fi
+  sleep 1
+done
+jq -e '[.stores[]? | select(.store.state_name == "Up")] | length == 1' "$suffix/stores.json" >/dev/null
 # Internal-only bridge: the host reaches its own container address, no published ports.
 docker run -d --network "$net" --name "$db" -e SURREAL_QUOTA_WRITE_FENCE_DRAIN=true \
   "$db_image" start --no-banner --no-defaults --bind 0.0.0.0:8000 --user fixture --pass ci-synthetic-only tikv://pd:2379 >/dev/null
-ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$db")"
+ip="$(address "$db")"
 [[ "$(docker network inspect --format '{{.Internal}}' "$net")" = true && -n "$ip" ]]
 # Verify the flag actually reached the fixture process without logging any environment.
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$db" | grep -qx 'SURREAL_QUOTA_WRITE_FENCE_DRAIN=true'
