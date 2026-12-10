@@ -1,13 +1,13 @@
 {
-  "version": "0.13.98",
-  "title": "D64：受限的备份摘要任务通道",
+  "version": "0.13.99",
+  "title": "magpie 推理模型适配：短任务快通道与截断失败识别",
   "changes": [
-    "增加 chatgpt-dot 专用备份摘要执行通道，仅接受显式绑定的公司任务。",
-    "加入机器主体、任务及操作范围检查，保留独立验收步骤。"
+    "翻译、笔记整理、反馈分类走快通道：MAGPIE_FAST_MODEL 可指定非推理模型，MAGPIE_FAST_REASONING_EFFORT 可透传推理档位，两者只作用短任务。",
+    "推理模型长度截断 content 为 null 时视为失败；需求规划超时 20s 升至 40s 与完工分析对齐。"
   ],
   "impact": [
-    "发布代码不会创建员工、启用编制、配置运行路由或授予机器主体权限。"
+    "MAGPIE_FAST_MODEL/MAGPIE_FAST_REASONING_EFFORT 缺省时行为与现状一致；规划与完工分析仍用主模型。"
   ],
-  "migration": "既有公司库必须已是经核验的 schema 077。本版不从 076 升级，不重放迁移，不改业务数据。",
-  "rollback": "按 docs/company-upgrades.md 回退到 0.13.97。若已另行启用 D64，先停用专属编制和路由；无需回退数据库。"
+  "migration": "沿用 schema 077，无数据库变更。",
+  "rollback": "按 docs/company-upgrades.md 回退。"
 }
