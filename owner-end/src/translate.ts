@@ -12,9 +12,15 @@ export const LANG = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/;
 
 export type Magpie = NonNullable<Config['magpie']>;
 
+/** 短任务快通道：MAGPIE_FAST_MODEL 缺省回落主模型；MAGPIE_FAST_REASONING_EFFORT 配置后透传 reasoning_effort。
+ * 推理档位只作用于快通道，规划与完工分析等长任务仍按主模型默认行为。 */
+export function fastLane(cfg: Magpie): Magpie & { reasoningEffort?: string } {
+  return { ...cfg, model: cfg.fastModel ?? cfg.model, reasoningEffort: cfg.fastReasoningEffort, fastReasoningEffort: undefined };
+}
+
 /** 一次 chat completions 调用，返回助手的文字内容（去首尾空白后非空，且不超过 MAX_TRANSLATION）。 */
 export async function chatText(
-  cfg: Magpie,
+  cfg: Magpie & { reasoningEffort?: string },
   messages: Array<{ role: 'system' | 'user'; content: string }>,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 20_000,
@@ -24,20 +30,28 @@ export async function chatText(
     response = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${cfg.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ model: cfg.model, temperature: 0, messages }),
+      body: JSON.stringify({
+        model: cfg.model, temperature: 0, messages,
+        ...(cfg.reasoningEffort ? { reasoning_effort: cfg.reasoningEffort } : {}),
+      }),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     throw new CompanyError('upstream_error', '译文服务不可达');
   }
   if (!response.ok) throw new CompanyError('upstream_error', `译文服务返回 ${response.status}`);
-  let body: { choices?: Array<{ message?: { content?: unknown } }> };
+  let body: { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> };
   try {
     body = (await response.json()) as typeof body;
   } catch {
     throw new CompanyError('upstream_error', '译文服务返回了无法解析的响应');
   }
-  const content = body.choices?.[0]?.message?.content;
+  const choice = body.choices?.[0];
+  const content = choice?.message?.content;
+  // 推理模型在长度截断时 content 可为 null：必须视为失败，不能当空结果咽下。
+  if (content === null && choice?.finish_reason === 'length') {
+    throw new CompanyError('upstream_error', '译文服务返回被长度截断');
+  }
   if (typeof content !== 'string' || content.trim().length === 0 || content.length > MAX_TRANSLATION) {
     throw new CompanyError('upstream_error', '译文服务没有返回可用的译文');
   }
@@ -54,7 +68,7 @@ export async function translateText(
   if (input.text.trim().length === 0 || input.text.length > MAX_TRANSLATION) throw new CompanyError('invalid', 'text invalid');
   const system = `把用户消息翻译成语言代码 ${input.lang} 对应的语言。`
     + '文件名、路径、命令、代码、数字和标识符保持原样，不翻译。只输出译文，不加解释。';
-  return chatText(cfg, [{ role: 'system', content: system }, { role: 'user', content: input.text }], fetchImpl);
+  return chatText(fastLane(cfg), [{ role: 'system', content: system }, { role: 'user', content: input.text }], fetchImpl);
 }
 
 const NOTE_SYSTEM = '把下面几条同一条线的工作笔记合并成一条经验教训。保留关键事实、数字、文件名和命令，'
@@ -62,7 +76,7 @@ const NOTE_SYSTEM = '把下面几条同一条线的工作笔记合并成一条�
 
 /** 笔记整理的改写：把一组笔记合成一条。失败由整理流程回退为最新的原文。 */
 export function rewriteNotesWith(cfg: Magpie, fetchImpl: typeof fetch = fetch): RewriteNotes {
-  return (texts) => chatText(cfg, [
+  return (texts) => chatText(fastLane(cfg), [
     { role: 'system', content: NOTE_SYSTEM },
     { role: 'user', content: texts.map((text, index) => `${index + 1}. ${text}`).join('\n') },
   ], fetchImpl);
