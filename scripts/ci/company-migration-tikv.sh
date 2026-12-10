@@ -1,73 +1,90 @@
 #!/usr/bin/env bash
-# Disposable CI runner only. No existing cluster, credentials, host volumes or production URLs.
+# Disposable CI only; three processes share an isolated loopback network namespace.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$(uname -m)" == aarch64 ]] || {
   echo 'refusing: requires an isolated GitHub-hosted Linux ARM64 runner' >&2; exit 1;
 }
 suffix="$(mktemp -d)"
-net="ci-idx-${suffix##*.}"
-pd="$net-pd"; kv="$net-kv"; db="$net-db"
+name="ci-idx-${suffix##*.}"
+pd="$name-pd"; kv="$name-kv"; db="$name-db"
 pd_image=docker.io/pingcap/pd@sha256:c26dbbaaf95f2d5e15402f40f829f8dc26f5b2a39d8d90d74c30a9de7689521b
 kv_image=docker.io/pingcap/tikv@sha256:8d0b99d78b9b6fe5a9389d3680835386a3afb572168fc87bf7ddb27ab1359919
 db_image=ghcr.io/mainlistactivity/surrealdb-native-quota@sha256:5ba0c62fe3e44c503eb1cd52ec183fb0380b28d3972086cd9c38f082ca5a9c59
-# Use an empty Docker config: the pinned release must pull without production credentials.
 export DOCKER_CONFIG="$suffix/docker"; mkdir -m 0700 "$DOCKER_CONFIG"
+stage=pull
+report() {
+  local n label item
+  echo "fixture failed at stage=$stage" >&2
+  for label in pd kv db; do
+    case "$label" in pd) n="$pd";; kv) n="$kv";; db) n="$db";; esac
+    docker inspect "$n" >/dev/null 2>&1 || continue
+    printf '%s %s\n' "$label" "$(docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$n")" >&2
+    # Only fixed classes and counts; no stderr, SQL, env, option values, or log messages are printed.
+    docker logs --tail 80 "$n" 2>&1 | awk '
+      {l=tolower($0); if(l~/panic|fatal/) fatal++; if(l~/unknown flag|unknown argument|invalid.*config|unrecognized|invalid value|unrecognized option/) config++;
+       if(l~/permission denied|read.only file system|no space left/) storage++; if(l~/no leader|election|not bootstrapped/) leader++;
+       if(l~/dial|connect.*refused|resolve|lookup.*failed/) connection++; if(l~/memory.*limit|out.of.memory/) memory++}
+      END {printf "diagnostic_counts fatal=%d config=%d storage=%d leader=%d network=%d memory=%d\n",fatal,config,storage,leader,connection,memory}' >&2 || :
+  done
+}
 cleanup() {
+  local rc=$?
+  if ((rc != 0)); then report || :; fi
   docker rm -fv "$db" "$kv" "$pd" >/dev/null 2>&1 || :
-  docker network rm "$net" >/dev/null 2>&1 || :
   rm -rf -- "$suffix"
 }
 trap cleanup EXIT
 for image in "$pd_image" "$kv_image" "$db_image"; do docker pull "$image"; done
-docker network create --internal "$net" >/dev/null
+stage=pd-start
 printf '[replication]\nmax-replicas = 1\n' > "$suffix/pd.toml"
-cat > "$suffix/kv.toml" <<'TOML'
-memory-usage-limit = "768MB"
-[storage]
-scheduler-worker-pool-size = 2
-api-version = 1
-[rocksdb]
-max-open-files = 1024
-[raftstore]
-store-pool-size = 1
-apply-pool-size = 1
-[readpool.unified]
-min-thread-count = 1
-max-thread-count = 2
-[server]
-grpc-concurrency = 2
-TOML
-docker create --network "$net" --name "$pd" --network-alias pd "$pd_image" \
-  --name=fixture-pd --client-urls=http://0.0.0.0:2379 --advertise-client-urls=http://pd:2379 \
-  --peer-urls=http://0.0.0.0:2380 --advertise-peer-urls=http://pd:2380 \
-  --initial-cluster=fixture-pd=http://pd:2380 --data-dir=/tmp/pd --config=/tmp/pd.toml >/dev/null
+chmod 0644 "$suffix/pd.toml"
+docker create --network none --name "$pd" "$pd_image" --name=fixture-pd \
+  --client-urls=http://127.0.0.1:2379 --advertise-client-urls=http://127.0.0.1:2379 \
+  --peer-urls=http://127.0.0.1:2380 --advertise-peer-urls=http://127.0.0.1:2380 \
+  --initial-cluster=fixture-pd=http://127.0.0.1:2380 --data-dir=/tmp/pd-data --config=/tmp/pd.toml >/dev/null
 docker cp "$suffix/pd.toml" "$pd:/tmp/pd.toml"; docker start "$pd" >/dev/null
-docker create --network "$net" --name "$kv" "$kv_image" --addr=0.0.0.0:20160 \
-  --advertise-addr="$kv:20160" --status-addr=0.0.0.0:20260 --pd=pd:2379 \
-  --data-dir=/tmp/kv --config=/tmp/kv.toml >/dev/null
-docker cp "$suffix/kv.toml" "$kv:/tmp/kv.toml"; docker start "$kv" >/dev/null
-address() { docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-pd_addr="$(address "$pd")"
-# Wait for a live store (not just a listening PD); SurrealDB must never fall back to another backend.
-for _ in {1..60}; do
-  if curl --noproxy '*' --connect-timeout 1 --max-time 2 -fsS "http://$pd_addr:2379/pd/api/v1/stores" >"$suffix/stores.json" 2>/dev/null &&
+pid="$(docker inspect --format '{{.State.Pid}}' "$pd")"
+[[ "$pid" =~ ^[1-9][0-9]*$ && "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$pd")" == none ]]
+# Enter only this disposable container's network namespace on the hosted runner,
+# dropping back to the runner UID before executing any probe or test. No host network.
+ns=(sudo -n nsenter --target "$pid" --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups)
+probe() { "${ns[@]}" curl --noproxy '*' --connect-timeout 1 --max-time 2 -fsS "$1" 2>/dev/null; }
+stage=pd-ready
+for _ in {1..45}; do
+  [[ "$(docker inspect -f '{{.State.Running}}' "$pd")" == true ]] || exit 1
+  if probe http://127.0.0.1:2379/pd/api/v1/health > "$suffix/health.json" &&
+    jq -e 'any(.[]; .health == true)' "$suffix/health.json" >/dev/null; then break; fi
+  sleep 1
+done
+jq -e 'any(.[]; .health == true)' "$suffix/health.json" >/dev/null
+echo 'fixture stage=pd-ready'
+stage=kv-start
+# Use TiKV's defaults; 3 GiB cgroup makes automatic cache sizing deterministic.
+docker run -d --network "container:$pd" --name "$kv" --memory=3g "$kv_image" \
+  --addr=127.0.0.1:20160 --advertise-addr=127.0.0.1:20160 --status-addr=127.0.0.1:20260 \
+  --pd=127.0.0.1:2379 --data-dir=/tmp/kv-data >/dev/null
+stage=store-up
+for _ in {1..75}; do
+  [[ "$(docker inspect -f '{{.State.Running}}' "$kv")" == true ]] || exit 1
+  if probe http://127.0.0.1:2379/pd/api/v1/stores > "$suffix/stores.json" &&
      jq -e '[.stores[]? | select(.store.state_name == "Up")] | length == 1' "$suffix/stores.json" >/dev/null; then break; fi
   sleep 1
 done
 jq -e '[.stores[]? | select(.store.state_name == "Up")] | length == 1' "$suffix/stores.json" >/dev/null
-# Internal-only bridge: the host reaches its own container address, no published ports.
-docker run -d --network "$net" --name "$db" -e SURREAL_QUOTA_WRITE_FENCE_DRAIN=true \
-  "$db_image" start --no-banner --no-defaults --bind 0.0.0.0:8000 --user fixture --pass ci-synthetic-only tikv://pd:2379 >/dev/null
-ip="$(address "$db")"
-[[ "$(docker network inspect --format '{{.Internal}}' "$net")" = true && -n "$ip" ]]
-# Verify the flag actually reached the fixture process without logging any environment.
-docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$db" | grep -qx 'SURREAL_QUOTA_WRITE_FENCE_DRAIN=true'
+echo 'fixture stage=store-up count=1'
+stage=fork-start
+docker run -d --network "container:$pd" --name "$db" -e SURREAL_QUOTA_WRITE_FENCE_DRAIN=true \
+  "$db_image" start --no-banner --no-defaults --bind 127.0.0.1:8000 --user fixture --pass ci-synthetic-only tikv://127.0.0.1:2379 >/dev/null
+[[ "$(docker inspect --format '{{range .Config.Env}}{{if eq . "SURREAL_QUOTA_WRITE_FENCE_DRAIN=true"}}enabled{{end}}{{end}}' "$db")" == enabled ]]
+stage=fork-ready
 for _ in {1..90}; do
-  if curl --noproxy '*' --connect-timeout 1 --max-time 2 -fsS "http://$ip:8000/capabilities" >"$suffix/cap.json" 2>/dev/null && \
+  [[ "$(docker inspect -f '{{.State.Running}}' "$db")" == true ]] || exit 1
+  if probe http://127.0.0.1:8000/capabilities >"$suffix/cap.json" &&
      jq -e '.storage.ready == true' "$suffix/cap.json" >/dev/null; then break; fi
   sleep 1
 done
 jq -ec '{git_sha:.build.git_sha,engine_version:.build.engine_version,backend:.storage.backend,ready:.storage.ready} |
   select(.git_sha == "da48181eaad4fd200c621fbf2177a3b6591222af" and .backend == "tikv" and .ready == true and (.engine_version|contains("native-quota.4")))' "$suffix/cap.json"
-# No configurable database URL: only the internal network created above.
-FIXTURE_CONTAINER_IP="$ip" timeout 120s bun scripts/ci/company-migration-tikv.ts
+stage=safe-migration
+"${ns[@]}" env -i PATH=/usr/bin:/bin HOME="$suffix" GITHUB_ACTIONS=true FIXTURE_CONTAINER_IP=127.0.0.1 \
+  timeout 120s "$(command -v bun)" scripts/ci/company-migration-tikv.ts

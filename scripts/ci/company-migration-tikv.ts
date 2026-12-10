@@ -1,14 +1,13 @@
 // Exact-release acceptance, synthetic data only. Exercise the same runMigrationFile
 // and SDK shape as production, not an independent implementation of index matching.
 import assert from 'node:assert/strict';
-import { isIPv4 } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { Surreal } from 'surrealdb';
 import { connectDb, type DbTarget } from '../../src/db-connection.ts';
 import { runMigrationFile } from '../../src/schema-migration.ts';
 
 const ip = process.env.FIXTURE_CONTAINER_IP;
-assert(process.env.GITHUB_ACTIONS === 'true' && !!ip && isIPv4(ip), 'only run in disposable CI via the companion script');
+assert(process.env.GITHUB_ACTIONS === 'true' && ip === '127.0.0.1', 'only run in disposable CI via the companion script');
 const capabilities = await (await fetch(`http://${ip}:8000/capabilities`, { redirect: 'error' })).json();
 assert.equal(capabilities?.build?.git_sha, 'da48181eaad4fd200c621fbf2177a3b6591222af');
 assert.equal(capabilities?.storage?.backend, 'tikv');
