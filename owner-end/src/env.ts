@@ -39,6 +39,7 @@ export interface Env {
   MAGPIE_ANALYSIS_MODEL?: string;
   MAGPIE_FAST_MODEL?: string;
   MAGPIE_FAST_REASONING_EFFORT?: string;
+  MAGPIE_FALLBACK_MODEL?: string;
   /** 仅本地开发（.dev.vars）：用 root 连本机 SurrealDB；readConfig 只在库地址为本机时接受。生产配置里不存在这两项。 */
   DEV_DB_ROOT_USER?: string;
   DEV_DB_ROOT_PASS?: string;
@@ -85,7 +86,7 @@ export interface Config {
    * fastModel：翻译、笔记整理、反馈分类等短任务用的模型（MAGPIE_FAST_MODEL，缺省跟 MAGPIE_MODEL）；
    * fastReasoningEffort：短任务请求透传的 reasoning_effort 档位（MAGPIE_FAST_REASONING_EFFORT），
    * 用于在推理模型上关闭或压低推理；网关不支持该参数时不要配置。 */
-  magpie?: { baseUrl: string; model: string; apiKey: string; fastModel?: string; fastReasoningEffort?: string };
+  magpie?: { baseUrl: string; model: string; apiKey: string; fastModel?: string; fastReasoningEffort?: string; fallbackModel?: string };
   deleteExpiredTrials?: boolean;
   /** 完工分析用的模型（MAGPIE_ANALYSIS_MODEL，缺省跟 MAGPIE_MODEL）。 */
   analysisModel?: string;
@@ -172,6 +173,7 @@ export function readConfig(env: Env): Config {
       model: text(env.MAGPIE_MODEL),
       apiKey: text(env.MAGPIE_API_KEY),
       fastModel: text(env.MAGPIE_FAST_MODEL) || undefined,
+      fallbackModel: text(env.MAGPIE_FALLBACK_MODEL) || undefined,
       fastReasoningEffort: effort || undefined,
     };
   }

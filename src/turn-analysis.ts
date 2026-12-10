@@ -94,6 +94,7 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
     const rid = new RecordId('turn_analysis', String(row.id.id));
     const hash = sha256Hex(row.evidence);
     let stage = 'load';
+    let fallbackUsed = false;
     const started = Date.now();
     try {
       const [tasks] = await db.query<[Array<{ title?: string; context?: string; requirement?: string; resources?: string; acceptance_text?: string; state?: string }>]>(
@@ -113,27 +114,29 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
         if (typeof subs?.[0]?.evidence === 'string' && subs[0].evidence) submitted = clip(subs[0].evidence);
       }
       stage = 'model';
-      const answer = await analyze({
+      const answerRaw = await analyze({
         action: row.action,
         task: { title: String(task.title ?? ''), requirement: clip(task.requirement?.trim() || requirementOf(task.context ?? '')).text,
           ...(task.resources ? { resources: task.resources } : {}), ...(task.acceptance_text ? { acceptance: clip(task.acceptance_text).text } : {}) },
         result: shown.text, ...(submitted ? { submitted: submitted.text } : {}),
       });
+      fallbackUsed = Boolean((answerRaw as { fallbackUsed?: unknown } | null)?.fallbackUsed);
       stage = 'validate';
-      const parsed = turnAnalysis(answer);
+      const parsed = turnAnalysis(answerRaw);
       stage = 'persist';
       // 把握不只听模型自评：它没看全的结果，一律按把握不足。
       const lowReason = shown.cut || submitted?.cut ? '结果原文过长，模型只看了前一部分' : undefined;
       await db.query(`UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, status = $status, summary = $summary,
-        needs = $needs, next = $next, confidence = $confidence, low_reason = $low_reason, failed_at = NONE, error = NONE, elapsed_ms = $elapsed, at = time::now();`,
+        needs = $needs, next = $next, confidence = $confidence, low_reason = $low_reason, failed_at = NONE, error = NONE, elapsed_ms = $elapsed, fallback = $fallback, at = time::now();`,
         { rid, source: row.id, task: row.task, action: row.action, hash, status: parsed.status, summary: parsed.summary, needs: parsed.needs,
-          next: parsed.next || undefined, confidence: lowReason ? 'low' : parsed.confidence, low_reason: lowReason, elapsed: Date.now() - started });
+          next: parsed.next || undefined, confidence: lowReason ? 'low' : parsed.confidence, low_reason: lowReason, elapsed: Date.now() - started, fallback: fallbackUsed });
       result.analyzed++;
     } catch (error) {
       // 记下哪一步失败、错误类别与耗时；CompanyError 的文字是本模块自己写的形态描述，其它错误只留类别，模型正文与员工输出不进库也不进日志。
       const reason = `${stage}: ${error instanceof CompanyError ? `${error.code} ${error.message}` : error instanceof SyntaxError ? 'invalid_json' : stage === 'persist' || stage === 'load' ? 'database_error' : 'error'}`.slice(0, 300);
-      await db.query('UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, attempts = (attempts ?? 0) + 1, failed_at = time::now(), error = $error, elapsed_ms = $elapsed, at = time::now();',
-        { rid, source: row.id, task: row.task, action: row.action, hash, error: reason, elapsed: Date.now() - started }).catch(() => undefined);
+      await db.query('UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, attempts = (attempts ?? 0) + 1, failed_at = time::now(), error = $error, elapsed_ms = $elapsed, fallback = $fallback, at = time::now();',
+        { rid, source: row.id, task: row.task, action: row.action, hash, error: reason, elapsed: Date.now() - started,
+          fallback: fallbackUsed || (error as { fallbackAttempted?: boolean } | null)?.fallbackAttempted === true }).catch(() => undefined);
       result.failed++;
     }
   }

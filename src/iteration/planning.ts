@@ -34,6 +34,7 @@ export async function planRequirements(db: Surreal, plan: PlanRequirement, now =
       WHERE state='queued' AND (planning_until = NONE OR planning_until < $now) RETURN AFTER;`, { id: row.id, claim, now, until: now + 120000 });
     if (!claimed.length) continue;
     let stage = 'approval';
+    let fallbackUsed = false;
     const started = Date.now();
     try {
       const approvalId = new RecordId('requirement_approval', `${requirement}:${row.approved_revision}`);
@@ -44,7 +45,9 @@ export async function planRequirements(db: Surreal, plan: PlanRequirement, now =
       const [existing] = await db.query<[unknown[]]>('SELECT id FROM $id;', { id: planId });
       if (!existing.length) {
         stage = 'model';
-        const parsed = iterationPlan(await plan(approval));
+        const raw = await plan(approval);
+        fallbackUsed = Boolean((raw as { fallbackUsed?: unknown } | null)?.fallbackUsed);
+        const parsed = iterationPlan(raw);
         stage = 'persist';
         await db.query(`BEGIN TRANSACTION;
           LET $claimed=UPDATE $id SET planning_error=NONE WHERE state='queued' AND planning_claim=$claim RETURN AFTER;
@@ -53,10 +56,11 @@ export async function planRequirements(db: Surreal, plan: PlanRequirement, now =
             body:$body, created_at:time::now() }; };
           COMMIT TRANSACTION;`, { id: row.id, claim, plan: planId, requirement, revision: approval.revision, approval: approvalId, body: JSON.stringify(parsed) }).retry();
       }
-      await db.query(`UPDATE $id SET planned=true, planning_until=$until, planning_error=NONE, planning_diagnostic=NONE WHERE planning_claim=$claim;`, { id: row.id, claim, until: now + 60000 });
+      await db.query(`UPDATE $id SET planned=true, planning_until=$until, planning_error=NONE, planning_diagnostic=NONE, planning_fallback=$fallback WHERE planning_claim=$claim;`, { id: row.id, claim, until: now + 60000, fallback: fallbackUsed });
       result.planned++;
     } catch (error) {
-      const diagnostic = { stage, elapsedMs: Date.now() - started, code: error instanceof CompanyError ? error.code : error instanceof SyntaxError ? 'invalid_json' : 'database_error', reason: error instanceof CompanyError ? error.message : undefined };
+      const diagnostic = { stage, elapsedMs: Date.now() - started, code: error instanceof CompanyError ? error.code : error instanceof SyntaxError ? 'invalid_json' : 'database_error', reason: error instanceof CompanyError ? error.message : undefined,
+        ...(fallbackUsed || (error as { fallbackAttempted?: boolean } | null)?.fallbackAttempted ? { fallback: true } : {}) };
       await db.query(`UPDATE $id SET planning_error='规划未完成，请检查需求或重试', planning_diagnostic=$diagnostic, planning_until=$until WHERE planning_claim=$claim;`, { id: row.id, claim, until: now + 60000, diagnostic });
       result.failed++;
     }
