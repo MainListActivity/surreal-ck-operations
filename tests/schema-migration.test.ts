@@ -164,10 +164,13 @@ test('0.13.97 的固定 077 证书覆盖真实 126 个有序条目，不是动�
   expect(configured).toHaveLength(126);
   expect(() => assertCertifiedCurrentPlan(configured, '0.13.97', 77, 77)).not.toThrow();
   expect(() => assertCertifiedCurrentPlan(unconfigured, '0.13.97', 77, 77)).not.toThrow();
+  expect(() => assertCertifiedCurrentPlan(configured, '0.13.98',77,77)).not.toThrow();
+  expect(() => assertCertifiedCurrentPlan(configured, '0.13.99',77,77)).toThrow('current_schema_release_not_certified');
   const altered = (name: string) => configured.map(s => s.file === name ? {...s,sql:s.sql+'; UPDATE task SET n=0;'} : s);
   for (const modified of [altered('066-agent-activity.surql'), altered('inline-1'), [...configured].reverse(),
     configured.filter(s => s.file!=='055-access.surql'), altered('055-access.surql'),
     configured.map(s => s.file==='055-access.surql' ? {...s, accessTemplate:'different trusted template'} : s)]) {
+    expect(() => assertCertifiedCurrentPlan(modified, '0.13.98', 77,77)).toThrow('current_schema_plan_not_certified');
     expect(() => assertCertifiedCurrentPlan(modified, '0.13.97', 77, 77)).toThrow('current_schema_plan_not_certified');
   }
   for (const [version, installed, target] of [['0.13.96',76,76],['0.13.97',76,76],['0.13.97',76,77],['0.13.97',77,76]] as const) {
@@ -178,7 +181,7 @@ test('0.13.97 的固定 077 证书覆盖真实 126 个有序条目，不是动�
 test('旧版升级：marker 已越过 DROP 时意外仍存的表必须人工处置，不能清理其数据', async () => {
   const calls: string[] = [];
   const plan = [{file:'051-test.surql', sql:'UPDATE task SET n=9;'}, {file:'052-test.surql',sql:'REMOVE TABLE IF EXISTS goal;'}];
-  await expect(runMigrationPlan(plan, async s => { calls.push(s); return [['task','goal']]; }, {mode:'upgrade', installedOlderSchema:61}))
-    .rejects.toThrow('previously_retired_table_manual_plan table=goal');
-  expect(calls).toEqual(['RETURN object::keys((INFO FOR DB).tables);']);
+  await expect(runMigrationPlan(plan, async s => { calls.push(s); return [['task','goal']]; }, {mode:'upgrade'} as never))
+    .rejects.toThrow('bootstrap_requires_pristine_database');
+  expect(calls).toEqual([]);
 });

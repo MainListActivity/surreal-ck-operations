@@ -29,8 +29,8 @@ export function reasonOf(error: unknown): string {
 export async function migrateCompanySchema(db: CompanyDatabase, log: MigrateLog): Promise<{ fresh: boolean }> {
   log('阶段 2/3：核对库归属（claimDatabase）');
   const fresh = await db.claimDatabase();
-  log(fresh ? '  空库：按新装处理' : '  已有公司库：按序补齐 schema');
-  log('阶段 3/3：按序应用全部 schema 文件');
+  log(fresh ? '  空库：按新装处理' : '  已有公司库：仅允许登记的前向迁移');
+  log(fresh ? '阶段 3/3：空库初始化' : '阶段 3/3：核验当前结构并执行登记的前向迁移');
   await db.applySchema(fresh, log);
   return { fresh };
 }

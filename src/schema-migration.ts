@@ -1,3 +1,4 @@
+import { isRetryableConflict } from 'surrealdb';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
@@ -192,7 +193,7 @@ export interface MigrationStep {
 // inline 登记，计划 126 个有序条目；哈希按与 0.13.96 相同的算法对完整有序计划独立复算后登记。
 export const CERTIFIED_01397_PLAN_SHA256 = '9e03db0993af5537e128ee00ab89830eb09621f8c8d692c0f63ef718de8e97e9';
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
-  if (release !== '0.13.97' || installed !== 77 || target !== 77) fail('current_schema_release_not_certified');
+  if ((release !== '0.13.97' && release !== '0.13.98') || installed !== 77 || target !== 77) fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
     if (!s.accessTemplate) return fail('current_schema_plan_not_certified');
@@ -206,6 +207,53 @@ export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: stri
   });
   const hash = createHash('sha256').update(JSON.stringify(body)).digest('hex');
   if (hash !== CERTIFIED_01397_PLAN_SHA256) fail('current_schema_plan_not_certified');
+}
+
+// Exact .4 fork INFO rendering, including permissions; do not normalize away unknown clauses.
+const SOURCE_075 = "DEFINE FIELD source ON ops_alert TYPE string ASSERT $value INSIDE ['surreal-ck-server', 'surreal-ck-host'] PERMISSIONS FULL";
+const SOURCE_077 = SOURCE_075.replace("'surreal-ck-host']", "'surreal-ck-host', 'company-owner-end']");
+const FIELD_INFO = 'RETURN (INFO FOR TABLE ops_alert).fields.source;';
+export async function certified077(steps: MigrationStep[], query: MigrationQuery, release: string, installed: number,
+  target: number, tables: readonly string[], options: MigrationOptions = {}): Promise<void> {
+  if (release === '0.13.98' && installed !== 77) fail('d64_requires_verified_schema_077');
+  if (installed !== 76 && installed !== 77) fail('uncertified_forward_start');
+  // Certifies every 076 file, the single widening and the trailing marker in exact order.
+  assertCertifiedCurrentPlan(steps, release, target, target);
+  await verifyCurrentSchemaReadOnly(steps, query, [...new Set([...tables, 'task', 'ops_job', 'ops_audit', 'ops_alert'])], options);
+  let field: unknown;
+  await runMigrationFile('inline-0', FIELD_INFO, async (sql,v,s) => {
+    const out = await query(sql,v,s); field = Array.isArray(out) && out.length === 1 ? out[0] : undefined; return out;
+  }, {...options, phase:'preflight'});
+  if (field !== SOURCE_077 && (installed !== 76 || field !== SOURCE_075)) fail('ops_alert_source_definition_drift');
+  if (installed === 77) { options.log?.('migration status=current_marker_verified_readonly schema_version=77 release='+release); return; }
+  // One explicit transaction in one pinned request; neither its body nor COMMIT travels separately.
+  const ddl = migrationStatements(steps[steps.length-2]!.sql)[0]!;
+  const sql = `IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 76 {
+    IF (INFO FOR TABLE ops_alert).fields.source = $old { ${ddl}; };
+    IF (INFO FOR TABLE ops_alert).fields.source != $next { THROW 'source_drift'; };
+    UPDATE company_meta:installation SET schema_version = 77 WHERE schema_version = 76;
+    IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) != 77 { THROW 'marker_drift'; };
+  } ELSE { THROW 'marker_drift'; };`;
+  const submit: MigrationQuery = async (statement, vars, signal) => {
+    for (let attempt=0;;attempt++) {
+      signal?.throwIfAborted();
+      try { return await query('BEGIN TRANSACTION;\n'+statement+'\nCOMMIT TRANSACTION;', vars, signal); }
+      catch (err) {
+        if (attempt >= 2 || !isRetryableConflict(err) || signal?.aborted) throw err;
+        options.log?.('migration delta=076_to_077 retry=definitive_transaction_conflict attempt='+(attempt+2));
+        await new Promise(r => setTimeout(r, [50,150][attempt]));
+      }
+    }
+  };
+  await runMigrationFile('077-feedback-triage-alert.surql', sql, submit, {...options, vars:{old:SOURCE_075,next:SOURCE_077}});
+  for (const [statement, expected] of [[FIELD_INFO,SOURCE_077], ['SELECT VALUE schema_version FROM ONLY company_meta:installation;',77]] as const) {
+    await runMigrationFile('inline-0', statement, async (q,v,s) => {
+      const raw = await query(q,v,s);
+      if (!Array.isArray(raw) || raw.length !== 1 || raw[0] !== expected) fail('committed_state_readback_mismatch');
+      return raw;
+    }, {...options,phase:'preflight'});
+  }
+  options.log?.('migration delta=076_to_077 status=verified schema_version=77');
 }
 
 /** Build the effective catalog from the same ordered steps we actually execute. Index identities
@@ -274,25 +322,7 @@ export async function verifyCurrentSchemaReadOnly(steps: MigrationStep[], query:
     + ' required_tables=' + requiredTables.length + ' mutation_statements=0');
 }
 
-export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & (
-  { mode: 'local' | 'fresh' } | { mode: 'upgrade'; installedOlderSchema: number }
-)): Promise<void> {
-  if (!options || !['local','fresh','upgrade'].includes(options.mode)) return fail('missing_explicit_migration_mode');
-  if (options.mode === 'upgrade') {
-    if (!Number.isSafeInteger(options.installedOlderSchema) || options.installedOlderSchema < 1) return fail('invalid_upgrade_marker');
-    const removedBefore = new Set<string>();
-    for (const step of steps) {
-      const fileVersion = /^([0-9]{3})-/.exec(step.file)?.[1];
-      if (!fileVersion || Number(fileVersion) > options.installedOlderSchema) continue;
-      for (const stmt of migrationStatements(step.sql)) {
-        const m = /^REMOVE\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*)$/i.exec(stmt);
-        if (m) removedBefore.add(m[1]);
-      }
-    }
-    if (removedBefore.size) {
-      const names = await tableNames(query, options);
-      for (const name of removedBefore) if (names.includes(name)) fail('previously_retired_table_manual_plan table=' + name);
-    }
-  }
+export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & { mode:'fresh' }): Promise<void> {
+  if (options?.mode !== 'fresh') return fail('bootstrap_requires_pristine_database');
   for (const step of steps) await runMigrationFile(step.file, step.sql, query, { ...options, vars: step.vars });
 }

@@ -2,9 +2,11 @@
 // and SDK shape as production, not an independent implementation of index matching.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Surreal } from 'surrealdb';
+import { Surreal, isRetryableConflict } from 'surrealdb';
 import { connectDb, type DbTarget } from '../../src/db-connection.ts';
-import { runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
+import { buildCompanySchemaPlan } from '../../src/database.ts';
+import { schemaRequirementFor } from '../../src/company-release.ts';
+import { certified077, runMigrationPlan, runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
 
 const ip = process.env.FIXTURE_CONTAINER_IP;
 assert(process.env.GITHUB_ACTIONS === 'true' && ip === '127.0.0.1', 'only run in disposable CI via the companion script');
@@ -151,6 +153,90 @@ try {
   await runCurrent('drift');
   await runCurrent('missing');
   await runCurrent('table_missing');
+  // New, isolated database. Bootstrap the real 076 prefix only; never replay it after the sentinel is created.
+  const database = 'forward_isolated';
+  await db.query('DEFINE DATABASE '+database+';');
+  await db.use({ namespace: target.namespace, database });
+  const q = async (sql: string, vars?: Record<string, unknown>) => await db.query(sql, vars);
+  const fresh = buildCompanySchemaPlan(true, {});
+  assert.equal(fresh.at(-2)?.file, '077-feedback-triage-alert.surql');
+  await runMigrationPlan(fresh.slice(0,-2), q, {mode:'fresh'});
+  for (const legacy of [false,true]) {
+  // Only reset the two synthetic 077 outputs; never replay 001–076 for the sentinel case.
+  if (legacy) {
+    await q("DEFINE FIELD OVERWRITE source ON ops_alert TYPE string ASSERT $value IN ['surreal-ck-server','surreal-ck-host'];");
+    await q("UPDATE ONLY company_meta:installation SET schema_version = 76;");
+  }
+  if (legacy) await q("DEFINE TABLE goal SCHEMALESS; CREATE goal:keep SET n = 41; DEFINE TABLE scorecard SCHEMALESS; CREATE scorecard:keep SET n = 43;");
+  const legacyEvidence = async () => {
+    const [names] = await db.query<[string[]]>('RETURN object::keys((INFO FOR DB).tables);');
+    const present = ['goal','scorecard'].filter(t => names.includes(t));
+    assert.deepEqual(present, legacy ? ['goal','scorecard'] : []);
+    if (legacy) assert.deepEqual(await q('SELECT VALUE n FROM ONLY goal:keep; SELECT VALUE n FROM ONLY scorecard:keep;'),[41,43]);
+  };
+  await legacyEvidence();
+  // Capture a bona fide typed SDK conflict on a disposable unrelated record; never collide with live DDL.
+  await q('UPSERT ci_retry_probe:one SET n=0;');
+  const txn = await db.beginTransaction();
+  let confirmed: unknown;
+  try {
+    assert.deepEqual(await txn.query('SELECT VALUE n FROM ONLY ci_retry_probe:one;'),[0]);
+    await q('UPDATE ci_retry_probe:one SET n=1;');
+    await txn.query('UPDATE ci_retry_probe:one SET n=2;');
+    await txn.commit();
+  } catch (e) { confirmed=e; } finally { await txn.cancel().catch(()=>{}); }
+  assert(isRetryableConflict(confirmed),'expected real structured conflict on disposable row');
+  assert.deepEqual(await q('SELECT VALUE n FROM ONLY ci_retry_probe:one;'),[1]);
+  const oldSig = "DEFINE FIELD source ON ops_alert TYPE string ASSERT $value INSIDE ['surreal-ck-server', 'surreal-ck-host'] PERMISSIONS FULL";
+  const newSig = oldSig.replace("'surreal-ck-host']", "'surreal-ck-host', 'company-owner-end']");
+  const field = async () => (await q('RETURN (INFO FOR TABLE ops_alert).fields.source;'))[0];
+  const state = async () => (await q('SELECT VALUE schema_version FROM ONLY company_meta:installation;'))[0];
+
+  const plan = buildCompanySchemaPlan(false, {});
+  const required = schemaRequirementFor('0.13.97').tables;
+  let writes = 0, attempts = 0, conflictBudget = 0, loseAck = false;
+  const instrument = async (sql: string, vars?: Record<string, unknown>) => {
+    assert(!/\b(?:goal|scorecard)\b/i.test(sql), 'must never address either retired table');
+    if (sql === 'RETURN object::keys((INFO FOR DB).tables);' || /^RETURN \(INFO FOR TABLE [a-z_]+\)\.indexes;$/.test(sql) ||
+        sql === 'SELECT VALUE schema_version FROM ONLY company_meta:installation;' ||
+        sql === 'RETURN (INFO FOR TABLE ops_alert).fields.source;') return q(sql, vars);
+    const lines = sql.split('\n');
+    assert.equal(lines.shift(), 'BEGIN TRANSACTION;');
+    assert.equal(lines.pop(), 'COMMIT TRANSACTION;');
+    const cas = lines.join('\n');
+    assert(!/\b(?:BEGIN|COMMIT|CANCEL)\s+TRANSACTION\b/i.test(cas));
+    assert(cas.startsWith('IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 76 {'));
+    assert(!/REMOVE|DEFINE INDEX|goal/i.test(sql));
+    assert.deepEqual(vars, { old:oldSig, next:newSig });
+    ++attempts;
+    if (conflictBudget-- > 0) throw confirmed; // deterministic injection BEFORE actual write submission
+    writes++;
+    const out = await q(sql,vars);
+    if (loseAck) throw new Error('connection closed after committed synthetic statement');
+    return out;
+  };
+  const verify = async (v:number) => certified077(plan, instrument, '0.13.97', v, 77, required);
+  assert.equal(await field(),oldSig); assert.equal(await state(),76);
+  await q('DEFINE FIELD OVERWRITE source ON ops_alert TYPE string;');
+  await assert.rejects(verify(76),/ops_alert_source_definition_drift/);
+  assert.equal(writes,0); assert.equal(await state(),76); await legacyEvidence();
+  await q("DEFINE FIELD OVERWRITE source ON ops_alert TYPE string ASSERT $value IN ['surreal-ck-server','surreal-ck-host'];");
+  assert.equal(await field(),oldSig);
+  conflictBudget = 100;
+  await assert.rejects(verify(76), /conflict/i);
+  assert.equal(attempts,3); assert.equal(writes,0); assert.equal(await state(),76); assert.equal(await field(),oldSig); await legacyEvidence();
+  conflictBudget = 1;
+  loseAck = legacy;
+  if (legacy) await assert.rejects(verify(76),/connection_lost_outcome_unknown/);
+  else await verify(76);
+  assert.equal(attempts,5);
+  assert.equal(writes,1); assert.equal(await state(),77); assert.equal(await field(),newSig);
+  await legacyEvidence(); loseAck = false;
+  await verify(77);
+  assert.equal(writes,1); assert.equal(await field(),newSig); assert.equal(await state(),77); await legacyEvidence();
+  assert.equal(attempts,5);
+  console.log(JSON.stringify({forward077:'pass',legacy,actualTiKVRowConflict:true,injectedConflictBeforeDDL:true,exhaustionAttempts:3,recoveryAttempts:2,actualMigrationWrites:writes,lostAckInjected:legacy,currentRerunMutations:0}));
+  }
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
     currentPlan: { legacyGoalPreserved: true, activeMatch: true, driftBlocked: true, missingBlocked: true, requiredTableMissingBlocked: true, mutationAttempts: 0 },
     rowCounts: tables, freshCreates, matchingSkipped: 4, driftBlocked: true, indexDdlsDuringReplay: 0, metadataReads: reads,
