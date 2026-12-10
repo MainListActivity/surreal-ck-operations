@@ -472,6 +472,7 @@ export class Workforce {
     if (input.weight !== undefined && (!Number.isInteger(input.weight) || input.weight < 0 || input.weight > 1000)) {
       throw new CompanyError('invalid', 'Invalid weight');
     }
+    if (input.provider === 'chatgpt-dot' && (defId !== 'chatgpt-dot-backup-summary' || (input.maxInstances ?? 1) !== 1)) throw new CompanyError('invalid', 'Only the single D64 dot seat is supported');
     const def = id('employee_def', defId);
     const statements: string[] = [
       `UPSERT $def MERGE {
@@ -481,7 +482,7 @@ export class Workforce {
     const vars: Record<string, unknown> = {
       def, role: input.role, provider: input.provider, model: input.model,
       thinking: input.thinking, max: input.maxInstances ?? 1, priority: input.priority ?? 100,
-      weight: input.weight ?? 10, enabled: input.enabled ?? true,
+      weight: input.weight ?? 10, enabled: input.enabled ?? (input.provider !== 'chatgpt-dot'),
     };
     // Tracks are written separately so an upsert without the field keeps the stored list;
     // pass [] to clear (a def then accepts every discipline again).

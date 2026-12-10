@@ -50,7 +50,7 @@ validateLanes(config.lanes);
 const laneStateRoot = join(serviceHome(), 'native', hostId, 'lanes');
 /** 通道供应商的私密环境变量：沙箱外由执行端读取 private/lanes/<provider>.env（KEY=VALUE），桥接进程只继承变量不读文件。 */
 function laneSecretEnv(provider: string): Record<string, string> {
-  if (!isLaneProvider(provider)) return {};
+  if (provider === 'chatgpt-dot' || !isLaneProvider(provider)) return {};
   try {
     const env: Record<string, string> = {};
     for (const line of readFileSync(join(serviceHome(), 'private', 'lanes', `${provider}.env`), 'utf8').split(/\r?\n/)) {

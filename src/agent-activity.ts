@@ -200,7 +200,7 @@ export class ActivityCollector {
       if (e.type === 'message' && e.role === 'assistant' && typeof e.text === 'string') this.append('output', e.text, at);
       if (e.type === 'tool_call') this.start(e.toolId ?? e.toolCallId ?? e.id, e.toolName, at, e.parameters);
       if (e.type === 'tool_result') this.end(e.toolId ?? e.toolCallId ?? e.id, e.isError === true, at);
-    } else if (provider === 'codex-cloud' || provider === 'devin-cloud' || provider === 'jules') {
+    } else if (provider === 'codex-cloud' || provider === 'devin-cloud' || provider === 'chatgpt-dot' || provider === 'jules') {
       // 云端通道桥接进程的进展行：只取状态短语，不取供应商转录。
       if (e.type === 'lane_status' && typeof e.status === 'string') { this.append('status', `云端运行中：${e.status}`, at); this.laneStep(e.status, lanePhase(e.phase), at); }
     } else if (provider === 'warp' || provider === 'grok-bot' || provider === 'muse-web' || provider === 'chatgpt-web' || provider === 'gemini-web') {

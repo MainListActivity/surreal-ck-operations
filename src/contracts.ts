@@ -643,6 +643,7 @@ export interface CompanyCore {
    * 持租约的通道侧在按下发送前 open（清空上一轮旧结论），轮询时 read（只读到本租约代际的结论）。
    * 只对「credential 员工 = 任务 current_employee 且 delivery_id/fence 与 proof 一致」开放，否则 forbidden。
    */
+  dotRound?(credential: Credential, proof: LeaseProof, op:'open'|'read'): Promise<{accepted:boolean;outcome:McpOutcome|null}>;
   mcpOutcome?(credential: Credential, proof: LeaseProof, op: 'open' | 'read'): Promise<
     { opened: true } | { outcome: McpOutcome | null }
   >;

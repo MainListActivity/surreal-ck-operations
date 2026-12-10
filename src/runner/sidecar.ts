@@ -61,7 +61,7 @@ const BASE_TOOLS = [
   "steward_lane_assist",
   // MCP-2 云端通道收尾：桥接进程在按下发送前开闸（清旧 mcp_outcome）、轮询时读本租约代际的 MCP 结论。
   // 只作用于 live() 租约；agent 直接调也只能碰自己的租约。
-  "lane_mcp_open", "lane_mcp_outcome",
+  "lane_mcp_open", "lane_mcp_outcome", "lane_dot_open", "lane_dot_read",
   // 本机公司工具统一入口：Paseo 插件薄壳与 `sck mcp` 都经此转到 src/runner/company-tools.ts 的
   // runCompanyTool（绑定在租任务、校验、再按内层工具递归回本 dispatch）。
   "company_tool",
@@ -1595,6 +1595,25 @@ export class SidecarPool {
           return { decision: 'reply', message: String(redactSecrets(outcome.message)) };
         }
         return { decision: 'escalate', reason: outcome.kind === 'escalate' ? outcome.reason : '协助结论无法处理，转交老板裁决' };
+      }
+      case "lane_dot_open":
+      case "lane_dot_read": {
+        const claim = live();
+        if (args.taskId !== claim.taskId || args.deliveryId !== claim.proof.deliveryId || args.fence !== claim.proof.fence)
+          throw Object.assign(new Error('stale dot round'), {code:'no_lease'});
+        if (!this.journal || !core.dotRound) throw Object.assign(new Error('dot bridge unavailable'), {code:'temporarily_unavailable'});
+        const round = await core.dotRound(cred,claim.proof,tool === 'lane_dot_open' ? 'open':'read');
+        // Materialize the accepted, immutable business verdict for the existing journal closeout,
+        // not a second task transition. Replays rewrite identical bytes; never let a free-text
+        // model judge reinterpret a typed submission. Re-check after awaiting remote DB.
+        live();
+        const out = round.outcome;
+        if (round.accepted && (out?.kind === 'submit' || out?.kind === 'block')) {
+          writeFileAtomic(join(this.commDirFor(instId),'result.json'), JSON.stringify({
+            outcome:out.kind === 'submit' ? 'completed':'blocked', summary:out.text,
+          }));
+        }
+        return round;
       }
       case "lane_mcp_open": {
         // 通道桥接进程在按下发送前开闸：清掉上一轮旧结论，只作用于 live() 租约，不碰状态机。

@@ -164,10 +164,13 @@ test('0.13.97 的固定 077 证书覆盖真实 126 个有序条目，不是动�
   expect(configured).toHaveLength(126);
   expect(() => assertCertifiedCurrentPlan(configured, '0.13.97', 77, 77)).not.toThrow();
   expect(() => assertCertifiedCurrentPlan(unconfigured, '0.13.97', 77, 77)).not.toThrow();
+  expect(() => assertCertifiedCurrentPlan(configured, '0.13.98',77,77)).not.toThrow();
+  expect(() => assertCertifiedCurrentPlan(configured, '0.13.99',77,77)).toThrow('current_schema_release_not_certified');
   const altered = (name: string) => configured.map(s => s.file === name ? {...s,sql:s.sql+'; UPDATE task SET n=0;'} : s);
   for (const modified of [altered('066-agent-activity.surql'), altered('inline-1'), [...configured].reverse(),
     configured.filter(s => s.file!=='055-access.surql'), altered('055-access.surql'),
     configured.map(s => s.file==='055-access.surql' ? {...s, accessTemplate:'different trusted template'} : s)]) {
+    expect(() => assertCertifiedCurrentPlan(modified, '0.13.98', 77,77)).toThrow('current_schema_plan_not_certified');
     expect(() => assertCertifiedCurrentPlan(modified, '0.13.97', 77, 77)).toThrow('current_schema_plan_not_certified');
   }
   for (const [version, installed, target] of [['0.13.96',76,76],['0.13.97',76,76],['0.13.97',76,77],['0.13.97',77,76]] as const) {

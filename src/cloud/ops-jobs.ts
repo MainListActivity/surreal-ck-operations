@@ -276,7 +276,28 @@ export class OpsJobRunner {
     if (command.startsWith('ops_')) {
       const task = idOf(row.task);
       if (!task || task.trim() === '') throw invalid('ops_* 作业缺少 task');
-      return this.deps.opsCall({ actor, task, tool: command, args: plainObject(input, 'input 必须是对象') });
+      const args = plainObject(input, 'input 必须是对象');
+      // The marker is emitted inside the gateway's reservation/CREATE transaction; never
+      // pass it (or a caller-selected environment) to the host command.
+      if ('_dotRound' in args) {
+        const round = plainObject(args._dotRound, '轮次无效');
+        if (command !== 'ops_origin_backup_summary' || typeof round.delivery !== 'string' || !Number.isInteger(round.fence) ||
+          Object.keys(args).some(key => key !== '_dotRound' && key !== 'limit')) throw invalid('轮次无效');
+        const [rows] = await this.deps.db.query<[unknown[]]>(`SELECT VALUE id FROM $task
+          WHERE state = 'doing' AND type = 'ops-origin-backup-summary' AND project = $project AND current_employee = $actor
+          AND lease_expires_at > time::unix(time::now()) AND delivery_id = $delivery AND fence = $fence
+          AND dot_offer.employee = $actor AND dot_offer.delivery = $delivery AND dot_offer.fence = $fence
+          AND dot_offer.expires_at > time::unix(time::now())
+          AND dot_accept.employee = $actor AND dot_accept.delivery = $delivery AND dot_accept.fence = $fence
+          AND $job IN dot_accept.jobs AND $def.enabled = true AND $def.provider = 'chatgpt-dot'
+          AND $def.max_instances = 1 AND $def.dot_seat = $task AND $employee.revoked != true AND $employee.retired != true AND $employee.def = $def AND $employee.provider = 'chatgpt-dot';`,
+          {task:new RecordId('task',task),project:new RecordId('project','surreal_ck'), actor,
+            job:idOf(row.id), delivery:round.delivery,fence:round.fence,def:new RecordId('employee_def','chatgpt-dot-backup-summary'),
+            employee:new RecordId('employee',actor)});
+        if (!rows?.length) throw invalid('已过期的取证作业');
+        return this.deps.opsCall({actor,task,tool:command,args:{limit:args.limit}});
+      }
+      return this.deps.opsCall({ actor, task, tool: command, args });
     }
     if (this.deps.runnerOnlyCommands.has(command)) {
       return this.deps.runnerOnly({ command, input: plainObject(input, 'input 必须是对象') });

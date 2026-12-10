@@ -193,7 +193,7 @@ export interface MigrationStep {
 // inline 登记，计划 126 个有序条目；哈希按与 0.13.96 相同的算法对完整有序计划独立复算后登记。
 export const CERTIFIED_01397_PLAN_SHA256 = '9e03db0993af5537e128ee00ab89830eb09621f8c8d692c0f63ef718de8e97e9';
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
-  if (release !== '0.13.97' || installed !== 77 || target !== 77) fail('current_schema_release_not_certified');
+  if ((release !== '0.13.97' && release !== '0.13.98') || installed !== 77 || target !== 77) fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
     if (!s.accessTemplate) return fail('current_schema_plan_not_certified');
@@ -215,6 +215,7 @@ const SOURCE_077 = SOURCE_075.replace("'surreal-ck-host']", "'surreal-ck-host', 
 const FIELD_INFO = 'RETURN (INFO FOR TABLE ops_alert).fields.source;';
 export async function certified077(steps: MigrationStep[], query: MigrationQuery, release: string, installed: number,
   target: number, tables: readonly string[], options: MigrationOptions = {}): Promise<void> {
+  if (release === '0.13.98' && installed !== 77) fail('d64_requires_verified_schema_077');
   if (installed !== 76 && installed !== 77) fail('uncertified_forward_start');
   // Certifies every 076 file, the single widening and the trailing marker in exact order.
   assertCertifiedCurrentPlan(steps, release, target, target);
@@ -224,7 +225,7 @@ export async function certified077(steps: MigrationStep[], query: MigrationQuery
     const out = await query(sql,v,s); field = Array.isArray(out) && out.length === 1 ? out[0] : undefined; return out;
   }, {...options, phase:'preflight'});
   if (field !== SOURCE_077 && (installed !== 76 || field !== SOURCE_075)) fail('ops_alert_source_definition_drift');
-  if (installed === 77) { options.log?.('migration status=current_marker_verified_readonly schema_version=77'); return; }
+  if (installed === 77) { options.log?.('migration status=current_marker_verified_readonly schema_version=77 release='+release); return; }
   // One explicit transaction in one pinned request; neither its body nor COMMIT travels separately.
   const ddl = migrationStatements(steps[steps.length-2]!.sql)[0]!;
   const sql = `IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 76 {
