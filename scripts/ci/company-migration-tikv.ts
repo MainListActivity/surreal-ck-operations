@@ -154,14 +154,19 @@ try {
   await runCurrent('missing');
   await runCurrent('table_missing');
   // New, isolated database. Bootstrap the real 076 prefix only; never replay it after the sentinel is created.
-  for (const legacy of [false,true]) {
-  const database = legacy ? 'forward_legacy' : 'forward_absent';
+  const database = 'forward_isolated';
   await db.query('DEFINE DATABASE '+database+';');
   await db.use({ namespace: target.namespace, database });
   const q = async (sql: string, vars?: Record<string, unknown>) => await db.query(sql, vars);
   const fresh = buildCompanySchemaPlan(true, {});
   assert.equal(fresh.at(-2)?.file, '077-feedback-triage-alert.surql');
   await runMigrationPlan(fresh.slice(0,-2), q, {mode:'fresh'});
+  for (const legacy of [false,true]) {
+  // Only reset the two synthetic 077 outputs; never replay 001–076 for the sentinel case.
+  if (legacy) {
+    await q("DEFINE FIELD OVERWRITE source ON ops_alert TYPE string ASSERT $value IN ['surreal-ck-server','surreal-ck-host'];");
+    await q("UPDATE ONLY company_meta:installation SET schema_version = 76;");
+  }
   if (legacy) await q("DEFINE TABLE goal SCHEMALESS; CREATE goal:keep SET n = 41; DEFINE TABLE scorecard SCHEMALESS; CREATE scorecard:keep SET n = 43;");
   const legacyEvidence = async () => {
     const [names] = await db.query<[string[]]>('RETURN object::keys((INFO FOR DB).tables);');
@@ -171,7 +176,7 @@ try {
   };
   await legacyEvidence();
   // Capture a bona fide typed SDK conflict on a disposable unrelated record; never collide with live DDL.
-  await q('CREATE ci_retry_probe:one SET n=0;');
+  await q('UPSERT ci_retry_probe:one SET n=0;');
   const txn = await db.beginTransaction();
   let confirmed: unknown;
   try {
