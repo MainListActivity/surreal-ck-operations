@@ -29,7 +29,9 @@ beforeAll(async()=>{
   await db.query('DEFINE TABLE project SCHEMALESS; CREATE project:sample SET name="测试产品";');
   await db.query(readFileSync(join(import.meta.dir,'../schema/063-product-iteration.surql'),'utf8'));
   await db.query(readFileSync(join(import.meta.dir,'../schema/072-planned-message.surql'),'utf8'));
+  await db.query(readFileSync(join(import.meta.dir,'../schema/075-ops-alert.surql'),'utf8'));
   await db.query(readFileSync(join(import.meta.dir,'../schema/076-trial-retention.surql'),'utf8'));
+  await db.query(readFileSync(join(import.meta.dir,'../schema/077-feedback-triage-alert.surql'),'utf8'));
   for(const access of ['owner','gateway','runner','automation'])await db.query(`DEFINE ACCESS ${access} ON DATABASE TYPE JWT ALGORITHM HS512 KEY '${secret}';`);
   store=new Requirements(db);
 },20000);
@@ -168,6 +170,14 @@ run('多个接收者并发重放同一反馈只落一条；整理失败有上限
   expect(rows[0]?.state).toBe('failed');expect(rows[0]?.attempts).toBe(3);
   expect(rows[0]?.diagnostic).toMatchObject({stage:'model',code:'unexpected_error'});
   expect(JSON.stringify(rows[0]?.diagnostic)).not.toContain('upstream failure');
+  const [alerts]=await db.query<[Array<{source:string;key:string;severity:string;title:string;detail:Record<string,unknown>}>]>(
+    'SELECT * FROM ops_alert WHERE key=$key;',{key:`feedback-failed-${String(rows[0]!.id.id)}`});
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]).toMatchObject({source:'company-owner-end',severity:'warning'});
+  expect(alerts[0]!.title).toContain('sample.example');
+  expect(alerts[0]!.title).not.toContain('@');
+  expect(alerts[0]!.title.startsWith('[P0]')).toBe(false);
+  expect(alerts[0]!.detail).toMatchObject({attempts:3,retryable:true});
   await retryFeedback(db,String(rows[0]!.id.id),'owner');
   const [retried]=await db.query<[Array<{diagnostic?:unknown}>]>('SELECT diagnostic FROM product_feedback WHERE request_key=$key;',{key:input.requestKey});
   expect(retried[0]?.diagnostic).toBeUndefined();
@@ -444,11 +454,12 @@ run('官网申请接收、运营查看和回执兼容：首次时间固定，迁
   expect(firstReceived).toEqual(initial[0]!.created_at);
   expect((await send({ ...body, text: body.text + '已修改' })).status).toBe(409);
 
-  const triaged = await triageFeedback(automation, async input => {
-    expect(input.feedback).toEqual({ text: '官网试用申请，语言 zh，来源页 /zh/trial/' });
-    return { disposition: 'dismiss', reason: '合成申请', category: 'question' };
+  const triaged = await triageFeedback(automation, async () => {
+    throw new Error('官网申请整理不得调用模型');
   });
-  expect(triaged.dismissed).toBe(1);
+  expect(triaged.linked).toBe(1);
+  expect((await db.select(new RecordId('product_requirement', `feedback-${receipt.result.id}`))) as Record<string, unknown>)
+    .toMatchObject({ title: '官网申请待处理', state: 'pending' });
   expect((await feedbackList(db, TRIAL_PROJECT))[0]?.body).toEqual(body);
 
   await denied(db.query('UPDATE $id SET created_at += 7d;', { id }), 'readonly');
@@ -473,7 +484,7 @@ run('官网申请接收、运营查看和回执兼容：首次时间固定，迁
   expect(await feedbackList(db, TRIAL_PROJECT)).toEqual([]);
 });
 
-run('两类官网申请发给 Magpie 的 HTTP 正文只含通用说明，衍生草稿保留通用内容', async () => {
+run('两类官网申请不调用模型直接生成草稿，衍生草稿保留通用内容', async () => {
   const { feedbackList } = await import('../src/iteration/inspection.ts');
   const { triageFeedback } = await import('../src/iteration/triage.ts');
   await db.query('UPSERT project:surreal_ck SET name = "官网测试产品";');
@@ -497,12 +508,7 @@ run('两类官网申请发给 Magpie 的 HTTP 正文只含通用说明，衍生�
     };
   }));
   expect((await triageFeedback(await sessionFor('automation'), classify)).linked).toBe(2);
-  expect(requests.filter(message => message.role === 'user').map(message => JSON.parse(message.content)))
-    .toEqual(expect.arrayContaining([
-      { feedback: { text: '官网试用申请，语言 zh，来源页 /zh/trial/' }, candidates: [] },
-      { feedback: { text: '官网早期体验申请，语言 en，来源页 /early-access/' }, candidates: [] },
-    ]));
-  expect(requests).toHaveLength(4);
+  expect(requests).toHaveLength(0);
   const inbox = await feedbackList(db, TRIAL_PROJECT);
   for (const [index, receipt] of receipts.entries()) {
     const draft = await store.get(`feedback-${receipt.id}`);

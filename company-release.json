@@ -1,8 +1,13 @@
 {
-  "version": "0.13.96",
-  "title": "通过公司 MCP 读取主机脱敏回执",
-  "changes": ["新增租约约束的源站备份、发布和巡检摘要，只返回固定字段。"],
-  "impact": ["已有定时器与凭证不变。源站采集器仍需由负责人按安装清单更新。"],
-  "migration": "沿用 schema 076，无数据库变更。",
-  "rollback": "按 docs/company-upgrades.md 回退；源站恢复旧采集器并移除专用 sudoers 文件。"
+  "version": "0.13.97",
+  "title": "官网申请整理跳过模型依赖并接入失败告警",
+  "changes": [
+    "两类官网申请按固定文案直接生成需求草稿，不再调用分类模型，译文/分类上游不可达不再阻塞申请入库。",
+    "反馈整理重试耗尽进入 failed 时投递 ops_alert 一般任务（非 P0），标题含来源页路径、语言与时间，不含个人信息；人工重试后再次失败按既有聚合重新计数。"
+  ],
+  "impact": [
+    "普通反馈的模型整理流程不变。ops_alert 来源枚举新增 company-owner-end。"
+  ],
+  "migration": "schema 077：仅放宽 ops_alert.source 枚举，幂等可重复执行，无数据变更。",
+  "rollback": "按 docs/company-upgrades.md 回退；source 枚举还原不影响存量告警行。"
 }

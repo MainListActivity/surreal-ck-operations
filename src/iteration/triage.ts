@@ -38,9 +38,41 @@ export function feedbackDecision(value:unknown,candidates:readonly string[]):Fee
 }
 
 /** 使用现有云端唤醒。每条反馈通过有期限的认领处理，有限重试；模型没有工具，也不能确认需求。 */
+/** 反馈整理最终失败时投递 ops_alert（一般任务路由，非 P0）。键按反馈去重：人工重试后再次失败会重新计数，
+ * 任务关闭后的新投递另开任务，即重发语义。标题只含来源页路径、语言与时间，不含个人信息；告警失败不影响整理本身。 */
+async function alertFeedbackFailed(db:Surreal,feedbackId:RecordId,meta:{page?:string;lang?:string},attempts:number,elapsedMs?:number):Promise<void>{
+  try{
+    const time=new Date().toISOString().slice(0,16)+'Z';
+    const place=meta.page?`${meta.lang??'未知语言'} · ${meta.page}`:'来源页未知';
+    const detail:Record<string,unknown>={attempts,retryable:true};
+    if(typeof elapsedMs==='number'&&Number.isSafeInteger(elapsedMs)&&elapsedMs>=0)detail.durationMs=elapsedMs;
+    await db.query(`CREATE $id CONTENT { source:'company-owner-end', key:$key, severity:'warning', title:$title,
+      detail:$detail, occurred_at:time::now(), received_at:time::now(), count:1 };`,{
+      id:new RecordId('ops_alert',crypto.randomUUID()),
+      key:`feedback-failed-${String(feedbackId.id)}`,
+      title:stringSlice(`官网申请与反馈整理失败（${place} · ${time}）`),
+      detail,
+    });
+  }catch{/* 告警通道自身失败不放大为整理失败 */}
+}
+function stringSlice(value:string):string{return value.slice(0,200);}
+/** 从反馈正文提取来源页路径与语言；不含联系方式等个人信息。 */
+function feedbackPlace(body:string|undefined):{page?:string;lang?:string}{
+  if(!body)return{};
+  try{
+    const parsed=JSON.parse(body) as {page?:unknown};
+    if(typeof parsed.page!=='string')return{};
+    let url:URL;
+    try{url=new URL(parsed.page);}catch{return{};}
+    return{page:`${url.host}${url.pathname}`,lang:url.pathname.startsWith('/zh')?'zh':'en'};
+  }catch{return{};}
+}
+
 export async function triageFeedback(db:Surreal,classify:ClassifyFeedback,now=Date.now()):Promise<{linked:number;dismissed:number;failed:number}>{
   const result={linked:0,dismissed:0,failed:0};
-  await db.query(`UPDATE product_feedback SET state='failed', last_error='整理重试次数已用尽，请人工检查或重试', updated_at=time::now() WHERE state='processing' AND lease_until < $now AND attempts >= 3;`,{now});
+  const [swept]=await db.query<[Array<{id:RecordId;project:string;body:string;attempts:number}>]>(
+    `UPDATE product_feedback SET state='failed', last_error='整理重试次数已用尽，请人工检查或重试', updated_at=time::now() WHERE state='processing' AND lease_until < $now AND attempts >= 3 RETURN AFTER;`,{now});
+  for(const row of swept??[])await alertFeedbackFailed(db,row.id,feedbackPlace(row.body),row.attempts);
   const [pending]=await db.query<[Array<{id:RecordId;project:string;body:string}>]>(
     `SELECT * FROM product_feedback WHERE project IN (SELECT VALUE project FROM product_iteration WHERE enabled=true) AND (state = 'new' OR (state = 'processing' AND lease_until < $now)) AND attempts < 3 ORDER BY created_at LIMIT 3;`,{now});
   for(const feedback of pending){
@@ -62,10 +94,14 @@ export async function triageFeedback(db:Surreal,classify:ClassifyFeedback,now=Da
         .filter(r => !['rejected', 'merged'].includes(r.state)).slice(0, 30)
         .map(r => ({ id: r.id, title: r.title, problem: r.problem.slice(0, 600) }));
       const input = trial ? { text: trial } : { ...original, contact: '' };
+      // 两类官网申请本来就按固定文案生成草稿，模型分类不影响结果：跳过模型调用，
+      // 译文/分类上游不可达不再阻塞申请入库，模型整理只服务于普通反馈。
       stage='model';
-      const classified=await classify({feedback:input,candidates});
+      const classified=trial?undefined:await classify({feedback:input,candidates});
       stage='validate';
-      const answer=feedbackDecision(classified,candidates.map(r=>r.id));
+      const answer:FeedbackDecision=trial
+        ?{disposition:'new',category:'question',reason:trial}
+        :feedbackDecision(classified,candidates.map(r=>r.id));
       const id=answer.disposition==='new'?`feedback-${String(feedback.id.id)}`:answer.requirementId;
       const draft = trial
         ? { title: '官网申请待处理', problem: trial, acceptance: '运营在反馈收件箱核对并处理申请。' }
@@ -88,8 +124,12 @@ export async function triageFeedback(db:Surreal,classify:ClassifyFeedback,now=Da
     }catch(error){
       // 不把原始反馈或上游响应写进日志；错误可重试最多三次，老板可以手动恢复。
       const diagnostic={stage,elapsedMs:Date.now()-started,code:error instanceof CompanyError?error.code:error instanceof SyntaxError?'invalid_json':'unexpected_error',reason:error instanceof CompanyError?error.message:undefined};
-      await db.query(`UPDATE $id SET state=IF attempts >= 3 THEN 'failed' ELSE 'new' END, last_error='反馈整理未完成，请重试或人工整理', diagnostic=$diagnostic, updated_at=time::now()
-        WHERE state='processing' AND worker=$claimToken;`,{id:feedback.id,claimToken,diagnostic});
+      const [finalized]=await db.query<[Array<{state:string;attempts:number}>]>(`UPDATE $id SET state=IF attempts >= 3 THEN 'failed' ELSE 'new' END, last_error='反馈整理未完成，请重试或人工整理', diagnostic=$diagnostic, updated_at=time::now()
+        WHERE state='processing' AND worker=$claimToken RETURN AFTER;`,{id:feedback.id,claimToken,diagnostic});
+      if(finalized?.[0]?.state==='failed'){
+        const place=feedbackPlace(feedback.body);
+        await alertFeedbackFailed(db,feedback.id,place,finalized[0].attempts,diagnostic.elapsedMs);
+      }
       result.failed++;
     }
   }
