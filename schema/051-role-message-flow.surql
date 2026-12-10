@@ -25,8 +25,7 @@ UPDATE employee_def SET enabled = false, disabled_reason = 'gm 岗位撤销', di
 UPDATE task SET blocked_to = 'owner' WHERE state = 'blocked' AND blocked_to = 'gm';
 UPDATE task SET reviewer_role = 'product' WHERE reviewer_role = 'gm' AND executor_role = 'qa' AND state NOT IN ['done', 'void'];
 UPDATE task SET reviewer_role = 'qa' WHERE reviewer_role = 'gm' AND state NOT IN ['done', 'void'];
-LET $gm_tasks = SELECT id, version, reviewer_role, state, blocked_to FROM task WHERE executor_role = 'gm' AND state NOT IN ['done', 'void'];
-FOR $t IN $gm_tasks {
+FOR $t IN (SELECT id, version, reviewer_role, state, blocked_to FROM task WHERE executor_role = 'gm' AND state NOT IN ['done', 'void']) {
   IF $t.reviewer_role != 'owner' {
     IF NOT ($t.state = 'blocked' AND $t.blocked_to = NONE) {
       UPDATE ONLY $t.id SET

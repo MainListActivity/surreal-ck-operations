@@ -1,0 +1,30 @@
+name: Company migration on pinned TiKV
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/company-migration-tikv.yml'
+      - 'scripts/ci/company-migration-tikv*'
+      - 'src/schema-migration.ts'
+      - 'src/database.ts'
+      - 'scripts/company-migrate.ts'
+      - 'schema/**'
+permissions:
+  contents: read
+jobs:
+  safe-index-replay:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify existing indexes produce no index DDL on the production-matched fork
+        run: bash scripts/ci/company-migration-tikv.sh

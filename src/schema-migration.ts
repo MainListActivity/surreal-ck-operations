@@ -1,0 +1,253 @@
+import { performance } from 'node:perf_hooks';
+
+/** Only repository-owned schema text is accepted. Never print SQL, INFO values, or driver errors. */
+export type MigrationQuery = (sql: string, vars?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+export const MIGRATION_STATEMENT_MS = 45_000;
+export interface MigrationOptions {
+  /** Internal plan labels/policies are supplied only for a verified current cloud marker. */
+  phase?: 'preflight';
+  statementOffset?: number;
+  indexAction?: (index: number) => 'must_exist' | 'skip_retired' | 'skip_removal' | undefined;
+  log?: (line: string) => void;
+  timeoutMs?: number;
+  vars?: Record<string, unknown>;
+}
+
+class MigrationFault extends Error {}
+const fail = (code: string): never => { throw new MigrationFault(code); };
+
+/** Split our schema dialect only at top-level semicolons. Retain quoted and regex literals verbatim;
+ * comments become whitespace. Do not silently separate transaction/session-scoped declarations. */
+export function migrationStatements(source: string): string[] {
+  const statements: string[] = [];
+  let buf = '', quote = '', bracket = false, block = 0, line = false;
+  const stack: string[] = [];
+  const flush = () => {
+    const sql = buf.trim();
+    if (sql) {
+      if (/^(?:LET|BEGIN|COMMIT|CANCEL|USE|OPTION)\b/i.test(sql)) fail('unsupported_session_scoped_statement');
+      statements.push(sql);
+    }
+    buf = '';
+  };
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i], n = source[i + 1];
+    if (line) { if (c === '\n' || c === '\r') { line = false; buf += ' '; } continue; }
+    if (block) {
+      if (c === '/' && n === '*') { block++; i++; }
+      else if (c === '*' && n === '/') { block--; i++; }
+      continue;
+    }
+    if (quote) {
+      buf += c;
+      if (c === '\\' && i + 1 < source.length) { buf += source[++i]; continue; }
+      if (quote === '/') {
+        if (c === '[') bracket = true;
+        if (c === ']') bracket = false;
+      }
+      if (c === quote && !bracket) quote = '';
+      continue;
+    }
+    if ((c === '-' && n === '-') || (c === '/' && n === '/') || c === '#') {
+      line = true; buf += ' '; if (c !== '#') i++; continue;
+    }
+    if (c === '/' && n === '*') { block = 1; buf += ' '; i++; continue; }
+    if (c === '/') {
+      // No ambiguous division/regexp syntax in the governed schema corpus.
+      if (!/[=~(,]\s*$/.test(buf)) fail('unsupported_slash_expression');
+      quote = '/'; bracket = false;
+    } else if (c === "'" || c === '"' || c === '`' || c === '⟨') quote = c === '⟨' ? '⟩' : c;
+    else if (c === '(' || c === '[' || c === '{') stack.push(c === '(' ? ')' : c === '[' ? ']' : '}');
+    else if (c === ')' || c === ']' || c === '}') { if (stack.pop() !== c) fail('unbalanced_schema'); }
+    else if (c === ';' && !stack.length) { flush(); continue; }
+    buf += c;
+  }
+  if (stack.length || quote || block) fail('unbalanced_schema');
+  flush();
+  return statements;
+}
+
+type IndexSpec = { name: string; table: string; fields: string[]; unique: boolean };
+const ident = '[A-Za-z_][A-Za-z0-9_]*';
+const field = ident + '(?:\\s*\\.\\s*' + ident + ')*';
+const indexPattern = new RegExp('^DEFINE\\s+INDEX\\s+(?:(?:IF\\s+NOT\\s+EXISTS|OVERWRITE)\\s+)?(' + ident
+  + ')\\s+ON\\s+(?:TABLE\\s+)?(' + ident + ')\\s+(?:FIELDS|COLUMNS)\\s+(' + field
+  + '(?:\\s*,\\s*' + field + ')*)(?:\\s+(UNIQUE))?\\s*;?$', 'i');
+function indexSpec(sql: string): IndexSpec | undefined {
+  const match = indexPattern.exec(sql.trim());
+  return match ? { name: match[1], table: match[2], fields: match[3].split(',').map(f => f.replace(/\s/g, '')), unique: !!match[4] } : undefined;
+}
+function compareIndex(want: IndexSpec, actual: unknown): void {
+  // Untrusted metadata can include comments/expressions containing sensitive strings. Report
+  // positions and only field names from the checked-in expectation, never text from metadata.
+  const got = typeof actual === 'string' && indexSpec(actual);
+  if (!got) return fail('index_drift difference=unsupported_definition');
+  if (got.name !== want.name || got.table !== want.table) fail('index_drift difference=identity');
+  const diffs: string[] = [];
+  if (got.unique !== want.unique) diffs.push('unique:' + Number(want.unique) + '->' + Number(got.unique));
+  if (got.fields.length !== want.fields.length) diffs.push('field_count:' + want.fields.length + '->' + got.fields.length);
+  for (const [i, f] of want.fields.entries()) if (got.fields[i] !== f) diffs.push('field_' + (i + 1) + ':expected_' + f);
+  if (diffs.length) fail('index_drift difference=' + diffs.join(','));
+}
+function errorClass(err: unknown): string {
+  if (err instanceof MigrationFault) return err.message;
+  // Keep the original error and URLs out of all logs/child errors, even driver syntax excerpts.
+  const msg = err instanceof Error ? err.message : '';
+  if (/connection.*(?:closed|lost)|disconnect/i.test(msg)) return 'connection_lost_outcome_unknown';
+  if (/time[ -]?out|timed out|deadline/i.test(msg)) return 'timeout_outcome_unknown';
+  if (/transaction conflict|transaction can be retried/i.test(msg)) return 'transaction_conflict';
+  return 'query_failed';
+}
+
+/** Per-file and per-statement monotonic timing. An uncertain response is terminal. No replay,
+ * no proceeding to the next file and no asynchronous follow-up dispatch after a deadline. */
+export async function runMigrationFile(file: string, sql: string, query: MigrationQuery, options: MigrationOptions = {}): Promise<void> {
+  const log = options.log ?? (() => {});
+  if (!/^(?:[0-9]{3}-[a-z0-9-]+\.surql|inline-[0-9]+)$/.test(file)) fail('invalid_schema_label');
+  const timeout = options.timeoutMs ?? MIGRATION_STATEMENT_MS;
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 300_000) fail('invalid_statement_deadline');
+  const fileAt = performance.now(), prefix = 'migration file=' + file + (options.phase ? ' phase=' + options.phase : '');
+  const elapsed = (since: number) => Math.round(performance.now() - since);
+  log(prefix + ' status=start');
+  try {
+    for (const [idx, stmt] of migrationStatements(sql).entries()) {
+      const start = performance.now(), end = start + timeout;
+      const label = prefix + ' statement=' + (idx + 1 + (options.statementOffset ?? 0));
+      const isIndex = /^DEFINE\s+INDEX\b/i.test(stmt);
+      const spec = isIndex ? indexSpec(stmt) : undefined;
+      const identity = spec ? ' table=' + spec.table + ' index=' + spec.name : '';
+      const tag = label + identity;
+      log(tag + ' status=start');
+      // A database call that loses its answer may still finish on the server. Abort waiting,
+      // never infer rollback and never dispatch any more SQL in this migration.
+      const send = async (s: string, vars?: Record<string, unknown>): Promise<unknown> => {
+        const remaining = Math.floor(end - performance.now());
+        if (remaining < 1) return fail('timeout_outcome_unknown');
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            new Promise<never>((_, reject) => { timer = setTimeout(() => {
+              reject(new MigrationFault('timeout_outcome_unknown')); controller.abort();
+            }, remaining); }),
+            query(s, vars, controller.signal),
+          ]);
+        } finally { clearTimeout(timer); }
+      };
+      try {
+        let outcome = 'ok';
+        const action = options.indexAction?.(idx);
+        if (action === 'skip_retired' || action === 'skip_removal') {
+          outcome = action;
+        } else if (isIndex) {
+          if (!spec) throw new MigrationFault('unsupported_expected_index');
+          const read = async (): Promise<{ found: boolean; definition: unknown }> => {
+            const raw = await send('RETURN (INFO FOR TABLE ' + spec.table + ').indexes;');
+            const map: unknown = Array.isArray(raw) && raw.length === 1 ? raw[0] : null;
+            if (!map || typeof map !== 'object' || Array.isArray(map)
+              || ![null, Object.prototype].includes(Object.getPrototypeOf(map))) return fail('index_metadata_unavailable');
+            return { found: Object.hasOwn(map, spec.name), definition: (map as Record<string, unknown>)[spec.name] };
+          };
+          const before = await read();
+          if (before.found) { compareIndex(spec, before.definition); outcome = 'skip_match'; }
+          else {
+            if (action === 'must_exist') fail('historical_index_missing_manual_plan');
+            // Non-overwriting create even if another installer creates the name after INFO.
+            await send('DEFINE INDEX IF NOT EXISTS ' + spec.name + ' ON ' + spec.table
+              + ' FIELDS ' + spec.fields.join(', ') + (spec.unique ? ' UNIQUE;' : ';'));
+            const after = await read();
+            if (!after.found) fail('index_create_unverified');
+            compareIndex(spec, after.definition);
+            outcome = 'create_verified';
+          }
+        } else {
+          await send(stmt + ';', options.vars);
+        }
+        log(tag + ' status=' + outcome + ' ms=' + elapsed(start));
+      } catch (e) {
+        const reason = errorClass(e);
+        log(tag + ' status=failed ms=' + elapsed(start) + ' reason=' + reason);
+        throw new MigrationFault(tag + ' ' + reason);
+      }
+    }
+    log(prefix + ' status=ok ms=' + elapsed(fileAt));
+  } catch (e) {
+    log(prefix + ' status=failed ms=' + elapsed(fileAt));
+    throw e;
+  }
+}
+
+export interface MigrationStep { file: string; sql: string; vars?: Record<string, unknown> }
+
+/** Build the effective catalog from the same ordered steps we actually execute. Index identities
+ * include their table. A later REMOVE TABLE erases all its earlier definitions, even if the
+ * table name is later reused; later definitions supersede earlier ones strictly by position. */
+function currentIndexPlan(steps: MigrationStep[]) {
+  type Ref = { step: number; stmt: number; sql: string };
+  const live = new Map<string, Map<string, Ref>>();
+  const retiredTables = new Set<string>();
+  const removedIndexes: { step: number; stmt: number; table: string; index: string }[] = [];
+  const key = (step: number, stmt: number) => step + ':' + stmt;
+  const actions = new Map<string, 'must_exist' | 'skip_retired' | 'skip_removal'>();
+  for (const [i, step] of steps.entries()) for (const [j, sql] of migrationStatements(step.sql).entries()) {
+    if (/^DEFINE\s+INDEX\b/i.test(sql)) {
+      const ix = indexSpec(sql);
+      if (!ix) return fail('unsupported_expected_index');
+      const table = live.get(ix.table) ?? new Map<string, Ref>();
+      live.set(ix.table, table);
+      table.set(ix.name, { step: i, stmt: j, sql });
+      actions.set(key(i, j), 'skip_retired');
+    } else if (/^REMOVE\s+TABLE\b/i.test(sql)) {
+      const m = /^REMOVE\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)$/i.exec(sql);
+      if (!m) return fail('unsupported_table_removal');
+      live.delete(m[1]); retiredTables.add(m[1]);
+    } else if (/^DEFINE\s+TABLE\b/i.test(sql)) {
+      const m = /^DEFINE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+|OVERWRITE\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/i.exec(sql);
+      if (!m) return fail('unsupported_table_definition');
+      // Replaying the earlier DROP could erase the *current* table's data/active indexes.
+      // Requires an explicit forward-only migration, never patch around the DROP blindly.
+      if (retiredTables.has(m[1])) return fail('historical_table_reintroduced_manual_plan table=' + m[1]);
+    } else if (/^REMOVE\s+INDEX\b/i.test(sql)) {
+      const m = /^REMOVE\s+INDEX\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+ON\s+(?:TABLE\s+)?([A-Za-z_][A-Za-z0-9_]*)$/i.exec(sql);
+      if (!m) return fail('unsupported_index_removal');
+      live.get(m[2])?.delete(m[1]);
+      removedIndexes.push({ step: i, stmt: j, table: m[2], index: m[1] });
+    }
+  }
+  const current = [...live.values()].flatMap(t => [...t.values()]);
+  for (const ref of current) actions.set(key(ref.step, ref.stmt), 'must_exist');
+  for (const r of removedIndexes) {
+    if (live.get(r.table)?.has(r.index)) actions.set(key(r.step, r.stmt), 'skip_removal');
+  }
+  return { current, retiredTables, actions, key };
+}
+
+export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & {
+  /** A verified cloud installation marker already advertises the target schema. */
+  currentSchema?: boolean;
+} = {}): Promise<void> {
+  const plan = options.currentSchema ? currentIndexPlan(steps) : undefined;
+  if (plan) {
+    // Refuse to accidentally drop a retired table reintroduced out of band. Read names only.
+    if (plan.retiredTables.size) {
+      let names: unknown;
+      await runMigrationFile('inline-0', 'RETURN object::keys((INFO FOR DB).tables);', async (s, v, signal) => {
+        const raw = await query(s, v, signal);
+        names = Array.isArray(raw) && raw.length === 1 ? raw[0] : undefined;
+        return raw;
+      }, { ...options, phase: 'preflight' });
+      if (!Array.isArray(names) || names.some(t => typeof t !== 'string')) return fail('table_catalog_unavailable');
+      for (const name of plan.retiredTables) if (names.includes(name)) return fail('retired_table_present_manual_plan table=' + name);
+    }
+    // Every surviving historical index must match *before* the first schema or data mutation.
+    // No healing a missing historical index on a populated table during a release.
+    for (const ref of plan.current) {
+      await runMigrationFile(steps[ref.step].file, ref.sql, query, { ...options, phase: 'preflight',
+        statementOffset: ref.stmt, indexAction: () => 'must_exist' });
+    }
+  }
+  for (const [i, step] of steps.entries()) {
+    await runMigrationFile(step.file, step.sql, query, { ...options, vars: step.vars,
+      indexAction: plan ? j => plan.actions.get(plan.key(i, j)) : undefined });
+  }
+}
