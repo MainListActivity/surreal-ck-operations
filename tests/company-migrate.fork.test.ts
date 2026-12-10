@@ -8,6 +8,7 @@ import type { DatabaseConfig } from '../src/config.ts';
 import { connectDb, useDb, type DbTarget } from '../src/db-connection.ts';
 import { CLOUD_SCHEMA_VERSION, renderCompanyAccess } from '../src/database.ts';
 import { SEED_DEFS } from '../src/seed.ts';
+import { runMigrationFile } from '../src/schema-migration.ts';
 import { runCompanyMigrate } from '../scripts/company-migrate.ts';
 import { runCloudBootstrap } from '../scripts/cloud-bootstrap.ts';
 
@@ -28,6 +29,7 @@ const CLIENT_SECRET = 'cloud-migrate-client-secret-fixture-only';
 const HS_STAND_IN_SECRET = 'cloud-migrate-hs512-standin-fixture-only-0123456789';
 const MIGRATE_NS = 'cloud_migrate_fixture';
 const BOOT_NS = 'cloud_bootstrap_fixture';
+const LEGACY_GM_NS = 'cloud_gm_role_fixture';
 const LEGACY_NS = 'cloud_outbox_drop_fixture';
 const DATABASE = 'main';
 const ACCESS_NAMES = ['owner', 'runner', 'automation', 'gateway', 'migrator', 'viewer'];
@@ -158,7 +160,7 @@ beforeAll(async () => {
   }
 
   // 空的 ns/db 由 root 建好；首次登录前 055 尚未应用，所以先定义同名的 HS512 migrator 访问（测试替身）。
-  for (const namespace of [MIGRATE_NS, BOOT_NS, LEGACY_NS]) {
+  for (const namespace of [MIGRATE_NS, BOOT_NS, LEGACY_NS, LEGACY_GM_NS]) {
     const admin = new Surreal();
     await connectDb(admin, rootTarget(namespace));
     await admin.query(`DEFINE NAMESPACE ${namespace};`);
@@ -208,7 +210,18 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
   const second = await runCompanyMigrate(configFor(MIGRATE_NS), { log: line => secondLines.push(line) });
   expect(second.fresh).toBe(false);
   expect(secondLines.some(line => line.startsWith('阶段 3/3'))).toBe(true);
+  // 至少四个原先 OVERWRITE 的生产索引必须全程零 DDL。
+  for (const index of ['dispatch_attempt_state', 'activity_expiry', 'activity_employee', 'runtime_execution_turn']) {
+    expect(firstLines.some(line => line.includes('index=' + index + ' status=create_verified'))).toBe(true);
+    expect(secondLines.some(line => line.includes('index=' + index + ' status=skip_match'))).toBe(true);
+    expect(secondLines.some(line => line.includes('index=' + index + ' status=create_verified'))).toBe(false);
+  }
   await standInAccesses(MIGRATE_NS);
+
+  // 101 历史 DEFINE 中，052/060/062 之后只剩 62 个当前索引；已退役的 39 个不重建。
+  expect(secondLines.filter(l => l.includes('phase=preflight') && l.includes('status=skip_match'))).toHaveLength(62);
+  expect(secondLines.filter(l => l.includes('status=skip_retired'))).toHaveLength(39);
+  expect(secondLines.some(l => l.includes('status=create_verified'))).toBe(false);
 
   const [after] = await admin.query<[Array<{ owner: string; schema_version: number }>]>(
     'SELECT owner, schema_version FROM company_meta:installation;');
@@ -272,4 +285,44 @@ run('cloud-bootstrap 对空库运行两次：初始编制写入一次，第二�
   expect(second.fresh).toBe(false);
   expect(second.inserted).toEqual([]);
   expect(await countRows(admin)).toEqual(before);
+});
+
+
+run('051 将非终态旧 gm 执行岗逐条迁移，只写一次审计并保留终态记录', async () => {
+  const db = await rootSession(LEGACY_GM_NS);
+  await db.query(`
+    DEFINE TABLE task SCHEMALESS; DEFINE TABLE audit SCHEMALESS;
+    DEFINE TABLE employee_def SCHEMALESS; DEFINE TABLE fault_repair_consumption SCHEMALESS;
+    CREATE task:eligible SET executor_role='gm', reviewer_role='qa', state='doing', version=3;
+    CREATE task:owned SET executor_role='gm', reviewer_role='owner', state='ready', version=1;
+    CREATE task:finished SET executor_role='gm', reviewer_role='qa', state='done', version=2;
+    CREATE task:unrelated SET executor_role='qa', reviewer_role='product', state='doing', version=4;`);
+  const file = '051-role-message-flow.surql', sql = readFileSync(join(import.meta.dir, '../schema', file), 'utf8');
+  for (let n=0; n<2; n++) {
+    await runMigrationFile(file, sql, async (q, v) => db.query(q, v));
+    const [changed, owned, done, unrelated, audit] = await db.query<[object,object,object,object,Array<{task: unknown}>]>(`
+      SELECT * FROM ONLY task:eligible; SELECT * FROM ONLY task:owned; SELECT * FROM ONLY task:finished;
+      SELECT * FROM ONLY task:unrelated; SELECT task FROM audit WHERE action='gm_role_retired';`);
+    expect(changed).toMatchObject({ executor_role:'product', blocked_to:'owner', state:'blocked', version:4 });
+    expect(owned).toMatchObject({ executor_role:'product', reviewer_role:'owner', state:'ready', version:2 });
+    expect(done).toMatchObject({ executor_role:'gm', state:'done', version:2 });
+    expect(unrelated).toMatchObject({ executor_role:'qa', state:'doing', version:4 });
+    expect(audit.map((a: {task: unknown}) => String(a.task)).sort()).toEqual(['task:eligible','task:owned']);
+  }
+});
+
+
+run('已经 076 但真实存活索引丢失，只有只读预检且不自动修复', async () => {
+  scope = { ns: BOOT_NS, db: DATABASE }; // 之前的 cloud-bootstrap 验证已完成。
+  await standInAccesses(BOOT_NS);
+  const admin = await rootSession(BOOT_NS);
+  await admin.query('REMOVE INDEX activity_expiry ON agent_activity;');
+  const logs: string[] = [];
+  await expect(runCompanyMigrate(configFor(BOOT_NS), { log: l => logs.push(l) }))
+    .rejects.toThrow('index=activity_expiry historical_index_missing_manual_plan');
+  const [map] = await admin.query<[Record<string,string>]>('RETURN (INFO FOR TABLE agent_activity).indexes;');
+  expect(map).not.toHaveProperty('activity_expiry');
+  const applied = logs.filter(l => l.startsWith('migration file='));
+  expect(applied.length).toBeGreaterThan(10);
+  expect(applied.every(l => l.includes('phase=preflight'))).toBe(true);
 });

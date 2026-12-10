@@ -31,7 +31,7 @@ export async function migrateCompanySchema(db: CompanyDatabase, log: MigrateLog)
   const fresh = await db.claimDatabase();
   log(fresh ? '  空库：按新装处理' : '  已有公司库：按序补齐 schema');
   log('阶段 3/3：按序应用全部 schema 文件');
-  await db.applySchema(fresh);
+  await db.applySchema(fresh, log);
   return { fresh };
 }
 
