@@ -204,6 +204,9 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
   const [marker] = await admin.query<[Array<{ owner: string; schema_version: number }>]>(
     'SELECT owner, schema_version FROM company_meta:installation;');
   expect(marker?.[0]?.schema_version).toBe(CLOUD_SCHEMA_VERSION);
+  // A legacy table may still hold live data. This release must not even read it or issue DDL/DML.
+  await admin.query("DEFINE TABLE goal SCHEMALESS; CREATE goal:preserve SET value='synthetic-sentinel'; DEFINE INDEX local_goal_idx ON goal FIELDS value;");
+  const [beforeGoalIndexes] = await admin.query<[Record<string,string>]>('RETURN (INFO FOR TABLE goal).indexes;');
   const before = await countRows(admin);
 
   const secondLines: string[] = [];
@@ -220,7 +223,13 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
 
   // 101 历史 DEFINE 中，052/060/062 之后只剩 62 个当前索引；已退役的 39 个不重建。
   expect(secondLines.filter(l => l.includes('phase=preflight') && l.includes('status=skip_match'))).toHaveLength(62);
-  expect(secondLines.filter(l => l.includes('status=skip_retired'))).toHaveLength(39);
+  expect(secondLines).toContain('migration status=current_schema_verified_readonly verified_indexes=62 required_tables=3 mutation_statements=0');
+  expect(secondLines.filter(l => l.startsWith('migration file=')).every(l => l.includes('phase=preflight'))).toBe(true);
+  const [sentinel, legacyIndexes] = await admin.query<[string,Record<string,string>]>(
+    'SELECT VALUE value FROM ONLY goal:preserve; RETURN (INFO FOR TABLE goal).indexes;');
+  expect(sentinel).toBe('synthetic-sentinel');
+  expect(Object.hasOwn(beforeGoalIndexes, 'local_goal_idx')).toBe(true);
+  expect(legacyIndexes).toEqual(beforeGoalIndexes);
   expect(secondLines.some(l => l.includes('status=create_verified'))).toBe(false);
 
   const [after] = await admin.query<[Array<{ owner: string; schema_version: number }>]>(
@@ -316,6 +325,11 @@ run('已经 076 但真实存活索引丢失，只有只读预检且不自动修�
   scope = { ns: BOOT_NS, db: DATABASE }; // 之前的 cloud-bootstrap 验证已完成。
   await standInAccesses(BOOT_NS);
   const admin = await rootSession(BOOT_NS);
+  await admin.query("DEFINE TABLE goal SCHEMALESS; CREATE goal:preserve SET payload='legacy-keep';");
+  await admin.query('REMOVE INDEX activity_expiry ON agent_activity; DEFINE INDEX activity_expiry ON agent_activity FIELDS observed_at;');
+  const driftLines: string[] = [];
+  await expect(runCompanyMigrate(configFor(BOOT_NS), { log:l => driftLines.push(l) })).rejects.toThrow('index_drift');
+  expect(driftLines.filter(l => l.startsWith('migration file=')).every(l => l.includes('phase=preflight'))).toBe(true);
   await admin.query('REMOVE INDEX activity_expiry ON agent_activity;');
   const logs: string[] = [];
   await expect(runCompanyMigrate(configFor(BOOT_NS), { log: l => logs.push(l) }))
@@ -325,4 +339,8 @@ run('已经 076 但真实存活索引丢失，只有只读预检且不自动修�
   const applied = logs.filter(l => l.startsWith('migration file='));
   expect(applied.length).toBeGreaterThan(10);
   expect(applied.every(l => l.includes('phase=preflight'))).toBe(true);
+  await admin.query('DEFINE INDEX activity_expiry ON agent_activity FIELDS expires_at; REMOVE TABLE ops_job;');
+  await expect(runCompanyMigrate(configFor(BOOT_NS), { log:() => {} })).rejects.toThrow('release_table_missing table=ops_job');
+  const [value] = await admin.query<[string]>('SELECT VALUE payload FROM ONLY goal:preserve;');
+  expect(value).toBe('legacy-keep');
 });
