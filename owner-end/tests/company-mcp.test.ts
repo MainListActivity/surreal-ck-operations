@@ -254,7 +254,7 @@ describe('公司 MCP 工具', () => {
 
   test('company_ops 白名单扩展：ops_origin_logs、ops_health 与 ops_oci 可入队作业', async () => {
     const token = await mcpToken();
-    for (const tool of ['ops_origin_logs', 'ops_health', 'ops_oci']) {
+    for (const tool of ['ops_origin_logs', 'ops_origin_backup_summary', 'ops_health', 'ops_oci']) {
       const { db, calls } = boundDb();
       const args = tool === 'ops_oci' ? { argv: ['os', 'ns', 'get'] } : {};
       const { body } = await callTool(token, db, 'company_ops', { taskId: 't1', tool, args });

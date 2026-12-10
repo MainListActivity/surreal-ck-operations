@@ -1,0 +1,3 @@
+# Only the already restricted origin agent can read curated backup metadata as its file owner.
+# No wildcard, caller-controlled parameters, root access, shell, journal sudo or credential access.
+sckops ALL=(ubuntu) NOPASSWD: /usr/bin/python3 -I /usr/local/bin/sck-origin-agent --backup-metadata

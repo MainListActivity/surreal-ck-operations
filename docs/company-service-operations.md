@@ -170,7 +170,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.surrealck.vault.plis
 | 账号 | 密钥 | 能做的事 |
 |---|---|---|
 | `scktunnel` | `tunnel-ed25519` | 开反向转发 `127.0.0.1:18778`。无 shell、无本地转发。 |
-| `sckops` | `ops-ed25519` | 运行强制命令 `/usr/local/bin/sck-origin-agent`，只提供 `status`、`health`、`logs` 三个只读操作。无 sudo。 |
+| `sckops` | `ops-ed25519` | 运行强制命令 `/usr/local/bin/sck-origin-agent`，只提供固定只读操作；新增 `backup_summary` 及仅限其元数据收集的非 root sudo 规则，见[部署清单](operations/origin-backup-summary.md)。 |
 
 限制两层叠加：`authorized_keys` 的 `restrict,command=…`/`permitlisten=…`，以及 `sshd_config` 末尾 `# sck-origin begin…end` 的 `Match User` 块（`PermitOpen none`、`ForceCommand`）。
 

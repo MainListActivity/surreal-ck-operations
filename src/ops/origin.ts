@@ -8,6 +8,7 @@ import type { OriginConfig } from './config.ts';
 export type OriginRequest =
   | { op: 'status' }
   | { op: 'health' }
+  | { op: 'backup_summary'; limit: number }
   | { op: 'logs'; service: string; since: string; lines: number; grep?: string; priority?: string };
 export type OriginAgent = (origin: OriginConfig, request: OriginRequest) => Promise<Record<string, unknown>>;
 
@@ -15,6 +16,15 @@ export type OriginAgent = (origin: OriginConfig, request: OriginRequest) => Prom
 export const ORIGIN_SERVICES = ['surreal-ck-hono', 'surrealdb', 'caddy'] as const;
 const PRIORITIES = ['err', 'warning', 'info'];
 const invalid = (message: string) => new CompanyError('invalid', message);
+
+export function originBackupSummaryRequest(args: Record<string, unknown>): OriginRequest {
+  const limit = args.limit === undefined ? 3 : args.limit;
+  if (Object.keys(args).some(key => key !== 'limit') || typeof limit !== 'number' ||
+      !Number.isInteger(limit) || limit < 1 || limit > 10) {
+    throw invalid('limit must be an integer from 1 to 10; no other arguments are accepted');
+  }
+  return { op: 'backup_summary', limit };
+}
 
 export function originLogsRequest(args: Record<string, unknown>): OriginRequest {
   const service = args.service;
