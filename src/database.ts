@@ -9,7 +9,9 @@ import type { SnapshotChannel, SnapshotLink } from './snapshot-store.ts';
 import { IdpClient, type IssuedToken } from './cloud/idp.ts';
 import { readSecretFile } from './cloud/secret.ts';
 
-import { MIGRATION_STATEMENT_MS, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
+import { MIGRATION_STATEMENT_MS, assertCertifiedCurrentPlan, verifyCurrentSchemaReadOnly, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
+
+import { schemaRequirementFor } from './company-release.ts';
 
 const OWNER = 'surreal-ck-operations/issue-23/v1';
 
@@ -25,6 +27,217 @@ export function renderCompanyAccess(schema: string, jwksUrl: string, issuer: str
   if (!/^https?:\/\/[^'"\\\s]+$/.test(jwksUrl)) throw new Error('COMPANY_JWKS_URL 必须是 http(s) 地址，且不含引号、反斜杠或空白');
   if (!/^[^'"\\\s]+$/.test(issuer)) throw new Error('COMPANY_ISSUER 不能含引号、反斜杠或空白');
   return schema.replaceAll('{{COMPANY_JWKS_URL}}', () => jwksUrl).replaceAll('{{COMPANY_ISSUER}}', () => issuer);
+}
+
+// Pure plan builder: the certificate covers the actual ordered entries, not just the schema number.
+export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConfig, 'companyJwksUrl' | 'companyIssuer'>): MigrationStep[] {
+  let inline = 0;
+  const steps: MigrationStep[] = [];
+  const exec = (sql: string, vars?: Record<string, unknown>) => {
+    steps.push({ file: 'inline-' + (++inline), sql, vars });
+  };
+  const file = (name: string, render?: (source: string) => string) => {
+    const source = loadSchema(name);
+    steps.push({ file: name, sql: render ? render(source) : source,
+      ...(name === '055-access.surql' ? { accessTemplate: source,
+        ...(config.companyJwksUrl && config.companyIssuer ? { accessRendering: { jwksUrl: config.companyJwksUrl, issuer: config.companyIssuer } } : {}) } : {}) });
+  };
+  file('001-control.surql');
+  if (fresh) {
+    exec('CREATE company_meta:installation CONTENT { owner: $owner, schema_version: 1 };', { owner: OWNER });
+  }
+  file('003-workforce.surql');
+  file('004-eval.surql');
+  file('005-jev.surql');
+  file('006-flow.surql');
+  file('007-gate.surql');
+  file('008-content-roles.surql');
+  file('009-discipline-tracks.surql');
+  file('010-instruct.surql');
+  file('010-internal-ai-proof.surql');
+  file('011-worktrees.surql');
+  file('012-worktree-lifecycle.surql');
+  file('013-screenwriter-role.surql');
+  file('014-task-project-overlay.surql');
+  file('014-worktree-scene.surql');
+  file('015-screenplay-revisions.surql');
+  file('016-worktree-lane.surql');
+  file('017-code-repo-binding.surql');
+  file('018-pipeline.surql');
+  file('019-story-author-role.surql');
+  file('020-cinematography-role.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 20 WHERE schema_version < 20;');
+  // The SYS01 snapshot schemas follow main's 021 (worktree audit events) and 022 (def quota limits).
+  file('021-worktree-audit-events.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 21 WHERE schema_version < 21;');
+  file('022-def-quota-limited.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 22 WHERE schema_version < 22;');
+  file('023-query-snapshot.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 23 WHERE schema_version < 23;');
+  file('024-snapshot-quota.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 24 WHERE schema_version < 24;');
+// SYS02 验收（本 lane，编号 026）：只新增表与 gate 记录。
+  file('026-acceptance.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 26 WHERE schema_version < 26;');
+  // SYS02 gate record: additive and disabled on install. The release application enables the scope it lists (AC06).
+  exec(`IF (SELECT * FROM ONLY company_meta:acceptance_gate) = NONE {
+      CREATE ONLY company_meta:acceptance_gate CONTENT { version: 1, enabled: false, scope: 'code-deliveries', criteria_version: 1 };
+    };`);
+  // QA 受限只读取证（SYS-DISP 7454fc89）：025/026 由在办 lane 预占，本 lane 取 027；仅新增表。
+  file('027-qa-observation.surql');
+  file('032-model-routing.surql');
+  file('033-four-tier-routing.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 27 WHERE schema_version < 27;');
+  // 独立性策略（SYS-DISP 8c732ae6 IR01）：028 由本线取用（025/026 为在办 lane 预占，027 已被 QA 取证占用）；只新增字段，旧行不动。
+  file('028-independence-policy.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 28 WHERE schema_version < 28;');
+  // 登记身份（SYS-DISP IR02/Q3）：029 由本线取用；只新增表与字段，不改任何已有员工行。
+  file('029-identity-principal.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 29 WHERE schema_version < 29;');
+  // SYS03 经理处置账本（编号 034，随主干合入；030/031 为在办 lane 预占）：只新增表与唯一索引，
+  // 不改写 task/audit/outbox/dispatch 的任何既有字段或行，回滚旧版即忽略这些新状态（RB01）。
+  file('034-disposition.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 34 WHERE schema_version < 34;');
+  // 有效策略层（SYS06 P1）：主干已取用 034（SYS03 处置账本），本线模块合线时重排为 035；只新增表与字段，旧行不动。
+  file('035-effective-policy.surql');
+  exec(`IF (SELECT * FROM ONLY company_meta:policy_epoch) = NONE {
+      CREATE ONLY company_meta:policy_epoch CONTENT { value: 0 };
+    };`);
+  exec('UPDATE company_meta:installation SET schema_version = 35 WHERE schema_version < 35;');
+  // SYS03 第三轮（QA v23 退回，编号 036）：重放围栏与出口占位两个新字段。只新增字段，旧版 release 读到多出来的
+  // 字段会忽略、新版对旧行按 NONE 兜底，所以新旧两版能同时对着同一批行工作（RB01）。
+  file('036-disposition-replay-fence.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 36 WHERE schema_version < 36;');
+  // SYS04 P0：故障归组、持久恢复预算与修复链（编号 037）。只新增表与索引，不改写任何既有表、字段或行：
+  // 旧版 release 读不到这四张表（忽略），也不认识 fault 状态，所以回滚后照旧派工；真正的隔离靠原任务
+  // 进入既有依赖等待语义（defer/waits），那由新版写入 task 的既有字段，不改旧字段（RB01）。
+  file('037-fault-budget.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 37 WHERE schema_version < 37;');
+  file('038-goal-workspaces.surql');
+  file('039-task-recovery.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 39 WHERE schema_version < 39;');
+  // SYS05 P1：时间与外部事件等待状态机（编号 040；039 已由 main 的 task-recovery 占用）。只新增 task_wait /
+  // wait_event 两张表与索引；任务上的 wait_* 是 schemaless 新字段。进入等待时任务置为 blocked（旧版派工
+  // 队列不收），旧版读不到新表即忽略，因此回滚后不会认领或拉起等待中的任务（RB01）。
+  file('040-waits.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 40 WHERE schema_version < 40;');
+  // SYS07 P2：目标成果契约、证据、终验缺口与指标。只新增 goal_outcome / goal_evidence 两张表与 goal 的可选
+  // 新字段；旧版忽略这些字段和表，历史任务、验收与老板决定不被改写（RB01）。
+  file('042-goal-governance.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 42 WHERE schema_version < 42;');
+  // SYS-INT：版本化验收映射的导入标记。只新增 task 可选字段；旧版读不到即按 legacy 处理，不误派不误关（RB01）。
+  file('043-acceptance-mapping.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 43 WHERE schema_version < 43;');
+  // SYS-INT：QA 评审协同的持久事件唤醒（编号 044）。只新增 qa_review_watch / qa_review_signal / qa_review_wake
+  // 三张表与索引；协同任务仍用 040 的 task_wait，事件只解除等待并把任务放回 ready。旧版读不到新表即忽略，
+  // 行为退回固定时间等待（RB01：不误派、不误关）。
+  file('044-review-events.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 44 WHERE schema_version < 44;');
+  // 任务成本（编号 045）：Magpie 逐请求用量按任务汇总的 task_cost 表。只新增表；旧版忽略（RB01）。
+  file('045-task-cost.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 45 WHERE schema_version < 45;');
+  // FV06 窗口绑定（编号 046）：internal_ai_candidate 增加 type/source_path 两个可选字段，标明远端候选来源。
+  // 只新增字段，不改既有行；旧版读不到新字段即按 v2 候选处理（RB01）。
+  file('046-remote-candidate.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 46 WHERE schema_version < 46;');
+  // SYS04 故障修复凭据消耗（编号 047）：一条真实修复完成凭据最多自动解除一次恢复预算。只新增一张表与 fault_repair 的
+  // 两个可选字段；旧版读不到即忽略（RB01）。首次升到 047 时记下凭据起点：之后的 accept / owner_approve 审计才是凭据，
+  // 升级前已完成的修复不是凭据，所以升级本身不解除任何预算。
+  file('047-fault-repair-credential.surql');
+  exec(`UPDATE company_meta:installation SET fault_credential_since = time::now()
+      WHERE schema_version < 47 AND fault_credential_since = NONE;`);
+  exec('UPDATE company_meta:installation SET schema_version = 47 WHERE schema_version < 47;');
+  // 经理验收要求修订（编号 048；047 已由故障修复凭据占用）：holder_notice.kind 白名单新增 acceptance_amended。修订正文
+  // 追加在既有 task.context，不新增任务字段、不改任何既有行；旧版 release 读到未知 kind 按既有通用文本投递一次（RB01）。
+  file('048-acceptance-amend.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 48 WHERE schema_version < 48;');
+  // FV06 恢复取证子租约（编号 049）：只新增 recovery_read_grant / recovery_read_chain / recovery_read_call 三张表。grant 不改变源任务、
+  // 不建预算、不 lift；旧 release 读不到这三张表即忽略（RB01）。
+  file('049-recovery-read-grant.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 49 WHERE schema_version < 49;');
+  // FV06 恢复唤醒可观测性（编号 050）：只给 recovery_read_grant 增补两个可选字段 last_wake_at / last_skip_reason，
+  // 记录 dispatcher 最近一次唤醒尝试与最近一次跳过原因；不改 state 机、限额、既有路径或任何既有行（RB01）。
+  file('050-recovery-read-wake.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 50 WHERE schema_version < 50;');
+  // 051：派工体系重构（待发消息表、任务需求/验收标准字段、owner 岗位撤销迁移）。只新增表与字段，
+  // 迁移是幂等 UPDATE：旧版 release 读不到新表即忽略（RB01）。
+  file('051-role-message-flow.surql');
+  file('052-task-routes.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 52 WHERE schema_version < 52;');
+  // 053：线的笔记。只新增 lane_note 表，不改既有行；旧 release 读不到新表即忽略（RB01）。
+  file('053-lane-notes.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 53 WHERE schema_version < 53;');
+  // 054：线的笔记整理（合并、清理与可撤销的整理记录）。只新增 note_consolidation 表与 lane_note 的两个可选字段；
+  // 旧 release 读不到即忽略（RB01）。
+  file('054-note-consolidation.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 54 WHERE schema_version < 54;');
+  // 公司库访问方式（编号 055）：只在 COMPANY_JWKS_URL 与 COMPANY_ISSUER 都配置时应用，否则跳过并留一行日志（本机模式）。
+  // 055 只新增访问方式与事件、不新增表，所以不推进 schema_version。
+  const { companyJwksUrl, companyIssuer } = config;
+  if (companyJwksUrl && companyIssuer) {
+    file('055-access.surql', source => renderCompanyAccess(source, companyJwksUrl, companyIssuer));
+  } else {
+    file('055-access.surql', () => ''); // Unrendered template is still part of the release certificate.
+    console.log('跳过公司库访问方式（055）：未同时配置 COMPANY_JWKS_URL 与 COMPANY_ISSUER，保持本机访问');
+  }
+  // 老板保护与员工策略（编号 056）：protected_command / agent_policy / ops_audit 三张新表与写入事件，本机与公司库都应用。
+  file('056-command-guard.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 56 WHERE schema_version < 56;');
+  // 057：老板看板的执行端心跳（编号 057，054-056 未用）。只新增 runner_heartbeat 表；旧 release 读不到即忽略（RB01）。
+  file('057-runner-heartbeat.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 57 WHERE schema_version < 57;');
+  // 058：老板端共享核心（编号 058）。只新增 ops_job、agent_identity 与译文、员工语言、审计摘要字段；旧 release 读不到即忽略（RB01）。
+  file('058-owner-end.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 58 WHERE schema_version < 58;');
+  // 059：移除 runner / automation 字段守卫（老板定：员工有任务即可执行老板端全部操作）。
+  file('059-drop-runner-field-guards.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 59 WHERE schema_version < 59;');
+  // 060：删除模型评分、排序与本地网关的账本；员工会话绑定任务（session_task）。
+  file('060-drop-scoring-gateway.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 60 WHERE schema_version < 60;');
+  // 061：节点记录与升级回退记录（每台执行端一行 node_release；node_rollback 追加写）。只新增表与索引，不改任何既有行；旧 release 读不到即忽略（RB01）。
+  file('061-node-release.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 61 WHERE schema_version < 61;');
+  // 062：删除 outbox 事件表、序号索引与计数器（0.7.1）。0.7.0 起核心不再写 outbox；前提是所有执行端已是 0.7.0 或更新。
+  file('062-drop-outbox.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 62 WHERE schema_version < 62;');
+  file('063-product-iteration.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 63 WHERE schema_version < 63;');
+  file('064-runner-lifecycle.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 64 WHERE schema_version < 64;');
+  file('065-dispatch-attempt.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 65 WHERE schema_version < 65;');
+  file('066-agent-activity.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 66 WHERE schema_version < 66;');
+  // 067：员工回报（提交、退回、受阻说明）译成老板常用语言的译文表。
+  file('067-reply-translation.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 67 WHERE schema_version < 67;');
+  // 068：运行端在建会话前拒绝的 spawn 结案为 rejected，屏障可在不记投递的情况下解除。
+  file('068-dispatch-attempt-rejected.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 68 WHERE schema_version < 68;');
+  // 069：任务卡的“可以用什么”（task.resources），派工正文第二段的来源。
+  file('069-task-resources.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 69 WHERE schema_version < 69;');
+  // 070：完工分析表（turn_analysis），只记录与展示。
+  file('070-turn-analysis.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 70 WHERE schema_version < 70;');
+  // 071：完工分析的失败诊断字段。
+  file('071-turn-analysis-diagnostic.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 71 WHERE schema_version < 71;');
+  // 072：消息链预排——老板提前给流水线后续步骤的消息做的安排（planned_message）。
+  file('072-planned-message.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 72 WHERE schema_version < 72;');
+  // 073：老板风格记忆（owner-style-memory）。
+  file('073-owner-style-memory.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 73 WHERE schema_version < 73;');
+  // 074：事件恢复授权（fault_recovery_grant），只记授权，窗口在首次真实尝试时才开始。
+  file('074-fault-recovery-grant.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 74 WHERE schema_version < 74;');
+  file('075-ops-alert.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 75 WHERE schema_version < 75;');
+  file('076-trial-retention.surql');
+  exec('UPDATE company_meta:installation SET schema_version = 76 WHERE schema_version < 76;');
+  return steps;
 }
 
 /** Snapshot-build connections open at once across the process (SYS01 AC-D). A build that gets none within BUILD_QUEUE_MS is refused. */
@@ -479,7 +692,6 @@ export class CompanyDatabase {
    */
   async applySchema(fresh: boolean, log?: (line: string) => void): Promise<void> {
     this.requireMigrator('应用公司库结构');
-    let inline = 0;
     const query: MigrationQuery = async (sql, vars, signal) => {
       const client = this.session;
       const pending = this.migrationRequests.get(client) ?? new Set<Promise<void>>();
@@ -490,209 +702,8 @@ export class CompanyDatabase {
       try { return await client.query(sql, vars).retry(false).signal(signal); }
       finally { pending.delete(finished); done(); }
     };
-    const steps: MigrationStep[] = [];
-    const exec = (sql: string, vars?: Record<string, unknown>) => {
-      steps.push({ file: 'inline-' + (++inline), sql, vars });
-    };
-    const file = (name: string, render?: (source: string) => string) => {
-      const source = loadSchema(name);
-      steps.push({ file: name, sql: render ? render(source) : source });
-    };
-    file('001-control.surql');
-    if (fresh) {
-      exec('CREATE company_meta:installation CONTENT { owner: $owner, schema_version: 1 };', { owner: OWNER });
-    }
-    file('003-workforce.surql');
-    file('004-eval.surql');
-    file('005-jev.surql');
-    file('006-flow.surql');
-    file('007-gate.surql');
-    file('008-content-roles.surql');
-    file('009-discipline-tracks.surql');
-    file('010-instruct.surql');
-    file('010-internal-ai-proof.surql');
-    file('011-worktrees.surql');
-    file('012-worktree-lifecycle.surql');
-    file('013-screenwriter-role.surql');
-    file('014-task-project-overlay.surql');
-    file('014-worktree-scene.surql');
-    file('015-screenplay-revisions.surql');
-    file('016-worktree-lane.surql');
-    file('017-code-repo-binding.surql');
-    file('018-pipeline.surql');
-    file('019-story-author-role.surql');
-    file('020-cinematography-role.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 20 WHERE schema_version < 20;');
-    // The SYS01 snapshot schemas follow main's 021 (worktree audit events) and 022 (def quota limits).
-    file('021-worktree-audit-events.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 21 WHERE schema_version < 21;');
-    file('022-def-quota-limited.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 22 WHERE schema_version < 22;');
-    file('023-query-snapshot.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 23 WHERE schema_version < 23;');
-    file('024-snapshot-quota.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 24 WHERE schema_version < 24;');
-// SYS02 验收（本 lane，编号 026）：只新增表与 gate 记录。
-    file('026-acceptance.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 26 WHERE schema_version < 26;');
-    // SYS02 gate record: additive and disabled on install. The release application enables the scope it lists (AC06).
-    exec(`IF (SELECT * FROM ONLY company_meta:acceptance_gate) = NONE {
-      CREATE ONLY company_meta:acceptance_gate CONTENT { version: 1, enabled: false, scope: 'code-deliveries', criteria_version: 1 };
-    };`);
-    // QA 受限只读取证（SYS-DISP 7454fc89）：025/026 由在办 lane 预占，本 lane 取 027；仅新增表。
-    file('027-qa-observation.surql');
-    file('032-model-routing.surql');
-    file('033-four-tier-routing.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 27 WHERE schema_version < 27;');
-    // 独立性策略（SYS-DISP 8c732ae6 IR01）：028 由本线取用（025/026 为在办 lane 预占，027 已被 QA 取证占用）；只新增字段，旧行不动。
-    file('028-independence-policy.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 28 WHERE schema_version < 28;');
-    // 登记身份（SYS-DISP IR02/Q3）：029 由本线取用；只新增表与字段，不改任何已有员工行。
-    file('029-identity-principal.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 29 WHERE schema_version < 29;');
-    // SYS03 经理处置账本（编号 034，随主干合入；030/031 为在办 lane 预占）：只新增表与唯一索引，
-    // 不改写 task/audit/outbox/dispatch 的任何既有字段或行，回滚旧版即忽略这些新状态（RB01）。
-    file('034-disposition.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 34 WHERE schema_version < 34;');
-    // 有效策略层（SYS06 P1）：主干已取用 034（SYS03 处置账本），本线模块合线时重排为 035；只新增表与字段，旧行不动。
-    file('035-effective-policy.surql');
-    exec(`IF (SELECT * FROM ONLY company_meta:policy_epoch) = NONE {
-      CREATE ONLY company_meta:policy_epoch CONTENT { value: 0 };
-    };`);
-    exec('UPDATE company_meta:installation SET schema_version = 35 WHERE schema_version < 35;');
-    // SYS03 第三轮（QA v23 退回，编号 036）：重放围栏与出口占位两个新字段。只新增字段，旧版 release 读到多出来的
-    // 字段会忽略、新版对旧行按 NONE 兜底，所以新旧两版能同时对着同一批行工作（RB01）。
-    file('036-disposition-replay-fence.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 36 WHERE schema_version < 36;');
-    // SYS04 P0：故障归组、持久恢复预算与修复链（编号 037）。只新增表与索引，不改写任何既有表、字段或行：
-    // 旧版 release 读不到这四张表（忽略），也不认识 fault 状态，所以回滚后照旧派工；真正的隔离靠原任务
-    // 进入既有依赖等待语义（defer/waits），那由新版写入 task 的既有字段，不改旧字段（RB01）。
-    file('037-fault-budget.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 37 WHERE schema_version < 37;');
-    file('038-goal-workspaces.surql');
-    file('039-task-recovery.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 39 WHERE schema_version < 39;');
-    // SYS05 P1：时间与外部事件等待状态机（编号 040；039 已由 main 的 task-recovery 占用）。只新增 task_wait /
-    // wait_event 两张表与索引；任务上的 wait_* 是 schemaless 新字段。进入等待时任务置为 blocked（旧版派工
-    // 队列不收），旧版读不到新表即忽略，因此回滚后不会认领或拉起等待中的任务（RB01）。
-    file('040-waits.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 40 WHERE schema_version < 40;');
-    // SYS07 P2：目标成果契约、证据、终验缺口与指标。只新增 goal_outcome / goal_evidence 两张表与 goal 的可选
-    // 新字段；旧版忽略这些字段和表，历史任务、验收与老板决定不被改写（RB01）。
-    file('042-goal-governance.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 42 WHERE schema_version < 42;');
-    // SYS-INT：版本化验收映射的导入标记。只新增 task 可选字段；旧版读不到即按 legacy 处理，不误派不误关（RB01）。
-    file('043-acceptance-mapping.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 43 WHERE schema_version < 43;');
-    // SYS-INT：QA 评审协同的持久事件唤醒（编号 044）。只新增 qa_review_watch / qa_review_signal / qa_review_wake
-    // 三张表与索引；协同任务仍用 040 的 task_wait，事件只解除等待并把任务放回 ready。旧版读不到新表即忽略，
-    // 行为退回固定时间等待（RB01：不误派、不误关）。
-    file('044-review-events.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 44 WHERE schema_version < 44;');
-    // 任务成本（编号 045）：Magpie 逐请求用量按任务汇总的 task_cost 表。只新增表；旧版忽略（RB01）。
-    file('045-task-cost.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 45 WHERE schema_version < 45;');
-    // FV06 窗口绑定（编号 046）：internal_ai_candidate 增加 type/source_path 两个可选字段，标明远端候选来源。
-    // 只新增字段，不改既有行；旧版读不到新字段即按 v2 候选处理（RB01）。
-    file('046-remote-candidate.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 46 WHERE schema_version < 46;');
-    // SYS04 故障修复凭据消耗（编号 047）：一条真实修复完成凭据最多自动解除一次恢复预算。只新增一张表与 fault_repair 的
-    // 两个可选字段；旧版读不到即忽略（RB01）。首次升到 047 时记下凭据起点：之后的 accept / owner_approve 审计才是凭据，
-    // 升级前已完成的修复不是凭据，所以升级本身不解除任何预算。
-    file('047-fault-repair-credential.surql');
-    exec(`UPDATE company_meta:installation SET fault_credential_since = time::now()
-      WHERE schema_version < 47 AND fault_credential_since = NONE;`);
-    exec('UPDATE company_meta:installation SET schema_version = 47 WHERE schema_version < 47;');
-    // 经理验收要求修订（编号 048；047 已由故障修复凭据占用）：holder_notice.kind 白名单新增 acceptance_amended。修订正文
-    // 追加在既有 task.context，不新增任务字段、不改任何既有行；旧版 release 读到未知 kind 按既有通用文本投递一次（RB01）。
-    file('048-acceptance-amend.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 48 WHERE schema_version < 48;');
-    // FV06 恢复取证子租约（编号 049）：只新增 recovery_read_grant / recovery_read_chain / recovery_read_call 三张表。grant 不改变源任务、
-    // 不建预算、不 lift；旧 release 读不到这三张表即忽略（RB01）。
-    file('049-recovery-read-grant.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 49 WHERE schema_version < 49;');
-    // FV06 恢复唤醒可观测性（编号 050）：只给 recovery_read_grant 增补两个可选字段 last_wake_at / last_skip_reason，
-    // 记录 dispatcher 最近一次唤醒尝试与最近一次跳过原因；不改 state 机、限额、既有路径或任何既有行（RB01）。
-    file('050-recovery-read-wake.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 50 WHERE schema_version < 50;');
-    // 051：派工体系重构（待发消息表、任务需求/验收标准字段、owner 岗位撤销迁移）。只新增表与字段，
-    // 迁移是幂等 UPDATE：旧版 release 读不到新表即忽略（RB01）。
-    file('051-role-message-flow.surql');
-    file('052-task-routes.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 52 WHERE schema_version < 52;');
-    // 053：线的笔记。只新增 lane_note 表，不改既有行；旧 release 读不到新表即忽略（RB01）。
-    file('053-lane-notes.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 53 WHERE schema_version < 53;');
-    // 054：线的笔记整理（合并、清理与可撤销的整理记录）。只新增 note_consolidation 表与 lane_note 的两个可选字段；
-    // 旧 release 读不到即忽略（RB01）。
-    file('054-note-consolidation.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 54 WHERE schema_version < 54;');
-    // 公司库访问方式（编号 055）：只在 COMPANY_JWKS_URL 与 COMPANY_ISSUER 都配置时应用，否则跳过并留一行日志（本机模式）。
-    // 055 只新增访问方式与事件、不新增表，所以不推进 schema_version。
-    const { companyJwksUrl, companyIssuer } = this.config;
-    if (companyJwksUrl && companyIssuer) {
-      file('055-access.surql', source => renderCompanyAccess(source, companyJwksUrl, companyIssuer));
-    } else {
-      console.log('跳过公司库访问方式（055）：未同时配置 COMPANY_JWKS_URL 与 COMPANY_ISSUER，保持本机访问');
-    }
-    // 老板保护与员工策略（编号 056）：protected_command / agent_policy / ops_audit 三张新表与写入事件，本机与公司库都应用。
-    file('056-command-guard.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 56 WHERE schema_version < 56;');
-    // 057：老板看板的执行端心跳（编号 057，054-056 未用）。只新增 runner_heartbeat 表；旧 release 读不到即忽略（RB01）。
-    file('057-runner-heartbeat.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 57 WHERE schema_version < 57;');
-    // 058：老板端共享核心（编号 058）。只新增 ops_job、agent_identity 与译文、员工语言、审计摘要字段；旧 release 读不到即忽略（RB01）。
-    file('058-owner-end.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 58 WHERE schema_version < 58;');
-    // 059：移除 runner / automation 字段守卫（老板定：员工有任务即可执行老板端全部操作）。
-    file('059-drop-runner-field-guards.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 59 WHERE schema_version < 59;');
-    // 060：删除模型评分、排序与本地网关的账本；员工会话绑定任务（session_task）。
-    file('060-drop-scoring-gateway.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 60 WHERE schema_version < 60;');
-    // 061：节点记录与升级回退记录（每台执行端一行 node_release；node_rollback 追加写）。只新增表与索引，不改任何既有行；旧 release 读不到即忽略（RB01）。
-    file('061-node-release.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 61 WHERE schema_version < 61;');
-    // 062：删除 outbox 事件表、序号索引与计数器（0.7.1）。0.7.0 起核心不再写 outbox；前提是所有执行端已是 0.7.0 或更新。
-    file('062-drop-outbox.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 62 WHERE schema_version < 62;');
-    file('063-product-iteration.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 63 WHERE schema_version < 63;');
-    file('064-runner-lifecycle.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 64 WHERE schema_version < 64;');
-    file('065-dispatch-attempt.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 65 WHERE schema_version < 65;');
-    file('066-agent-activity.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 66 WHERE schema_version < 66;');
-    // 067：员工回报（提交、退回、受阻说明）译成老板常用语言的译文表。
-    file('067-reply-translation.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 67 WHERE schema_version < 67;');
-    // 068：运行端在建会话前拒绝的 spawn 结案为 rejected，屏障可在不记投递的情况下解除。
-    file('068-dispatch-attempt-rejected.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 68 WHERE schema_version < 68;');
-    // 069：任务卡的“可以用什么”（task.resources），派工正文第二段的来源。
-    file('069-task-resources.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 69 WHERE schema_version < 69;');
-    // 070：完工分析表（turn_analysis），只记录与展示。
-    file('070-turn-analysis.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 70 WHERE schema_version < 70;');
-    // 071：完工分析的失败诊断字段。
-    file('071-turn-analysis-diagnostic.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 71 WHERE schema_version < 71;');
-    // 072：消息链预排——老板提前给流水线后续步骤的消息做的安排（planned_message）。
-    file('072-planned-message.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 72 WHERE schema_version < 72;');
-    // 073：老板风格记忆（owner-style-memory）。
-    file('073-owner-style-memory.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 73 WHERE schema_version < 73;');
-    // 074：事件恢复授权（fault_recovery_grant），只记授权，窗口在首次真实尝试时才开始。
-    file('074-fault-recovery-grant.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 74 WHERE schema_version < 74;');
-    file('075-ops-alert.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 75 WHERE schema_version < 75;');
-    file('076-trial-retention.surql');
-    exec('UPDATE company_meta:installation SET schema_version = 76 WHERE schema_version < 76;');
-    let currentSchema = false;
+    const steps = buildCompanySchemaPlan(fresh, this.config);
+    let installedOlderSchema: number | undefined;
     if (!fresh && this.config.cloud) {
       let version: unknown;
       await runMigrationFile('inline-0', 'SELECT schema_version FROM company_meta:installation;',
@@ -705,9 +716,19 @@ export class CompanyDatabase {
       if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1 || version > CLOUD_SCHEMA_VERSION) {
         throw new Error('invalid_or_newer_installation_schema');
       }
-      currentSchema = version === CLOUD_SCHEMA_VERSION;
+      const release = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8')).version;
+      if (typeof release !== 'string') throw new Error('invalid_migration_release');
+      const requirement = schemaRequirementFor(release);
+      if (requirement.schema !== CLOUD_SCHEMA_VERSION) throw new Error('release_schema_contract_mismatch');
+      if (version === CLOUD_SCHEMA_VERSION) {
+        assertCertifiedCurrentPlan(steps, release, version, CLOUD_SCHEMA_VERSION);
+        await verifyCurrentSchemaReadOnly(steps, query, requirement.tables, { log });
+        return; // Critically, do not replay any historical DDL or data migrations.
+      }
+      installedOlderSchema = version;
     }
-    await runMigrationPlan(steps, query, { log, currentSchema });
+    await runMigrationPlan(steps, query, installedOlderSchema !== undefined ? { log, mode:'upgrade', installedOlderSchema }
+      : { log, mode: this.config.cloud ? 'fresh' : 'local' });
   }
 
   /** Selects the configured namespace/database without touching schema (runtimes that only query). */

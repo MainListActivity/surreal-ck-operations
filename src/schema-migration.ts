@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
 /** Only repository-owned schema text is accepted. Never print SQL, INFO values, or driver errors. */
@@ -7,7 +8,7 @@ export interface MigrationOptions {
   /** Internal plan labels/policies are supplied only for a verified current cloud marker. */
   phase?: 'preflight';
   statementOffset?: number;
-  indexAction?: (index: number) => 'must_exist' | 'skip_retired' | 'skip_removal' | undefined;
+  indexAction?: (index: number) => 'must_exist' | undefined;
   log?: (line: string) => void;
   timeoutMs?: number;
   vars?: Record<string, unknown>;
@@ -137,9 +138,7 @@ export async function runMigrationFile(file: string, sql: string, query: Migrati
       try {
         let outcome = 'ok';
         const action = options.indexAction?.(idx);
-        if (action === 'skip_retired' || action === 'skip_removal') {
-          outcome = action;
-        } else if (isIndex) {
+        if (isIndex) {
           if (!spec) throw new MigrationFault('unsupported_expected_index');
           const read = async (): Promise<{ found: boolean; definition: unknown }> => {
             const raw = await send('RETURN (INFO FOR TABLE ' + spec.table + ').indexes;');
@@ -177,7 +176,35 @@ export async function runMigrationFile(file: string, sql: string, query: Migrati
   }
 }
 
-export interface MigrationStep { file: string; sql: string; vars?: Record<string, unknown> }
+export interface MigrationStep {
+  file: string;
+  sql: string;
+  vars?: Record<string, unknown>;
+  /** 055 has configuration substitutions; attest the checked-in template, never hash/log any credentials. */
+  accessTemplate?: string;
+  accessRendering?: { jwksUrl: string; issuer: string };
+}
+
+// Independently derived from the EXISTING, ordered nonfresh plan at 2450311a:
+// 73 checked-in .surql files (including the unrendered 055 template), 51 inline statements.
+// A release or plan change requires a newly reviewed upgrade policy, not an automatic re-pin.
+export const CERTIFIED_01396_PLAN_SHA256 = '3af8bfbb3c310fa0d15f73588d6599254be01272a661fd7190f9eec2e5dd926b';
+export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
+  if (release !== '0.13.96' || installed !== 76 || target !== 76) fail('current_schema_release_not_certified');
+  const body = steps.map(s => {
+    if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
+    if (!s.accessTemplate) return fail('current_schema_plan_not_certified');
+    // Dynamic IdP substitutions are not logged or hashed. Check that the actual SQL differs ONLY
+    // by those authorized substitutions. When disabled, 055 must contain no submitted statement.
+    const actual055 = s.accessRendering ? s.accessTemplate
+      .replaceAll('{{COMPANY_JWKS_URL}}', () => s.accessRendering!.jwksUrl)
+      .replaceAll('{{COMPANY_ISSUER}}', () => s.accessRendering!.issuer) : '';
+    if (s.sql !== actual055) return fail('current_schema_plan_not_certified');
+    return [s.file, s.accessTemplate, s.vars ?? null];
+  });
+  const hash = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+  if (hash !== CERTIFIED_01396_PLAN_SHA256) fail('current_schema_plan_not_certified');
+}
 
 /** Build the effective catalog from the same ordered steps we actually execute. Index identities
  * include their table. A later REMOVE TABLE erases all its earlier definitions, even if the
@@ -186,9 +213,6 @@ function currentIndexPlan(steps: MigrationStep[]) {
   type Ref = { step: number; stmt: number; sql: string };
   const live = new Map<string, Map<string, Ref>>();
   const retiredTables = new Set<string>();
-  const removedIndexes: { step: number; stmt: number; table: string; index: string }[] = [];
-  const key = (step: number, stmt: number) => step + ':' + stmt;
-  const actions = new Map<string, 'must_exist' | 'skip_retired' | 'skip_removal'>();
   for (const [i, step] of steps.entries()) for (const [j, sql] of migrationStatements(step.sql).entries()) {
     if (/^DEFINE\s+INDEX\b/i.test(sql)) {
       const ix = indexSpec(sql);
@@ -196,7 +220,7 @@ function currentIndexPlan(steps: MigrationStep[]) {
       const table = live.get(ix.table) ?? new Map<string, Ref>();
       live.set(ix.table, table);
       table.set(ix.name, { step: i, stmt: j, sql });
-      actions.set(key(i, j), 'skip_retired');
+
     } else if (/^REMOVE\s+TABLE\b/i.test(sql)) {
       const m = /^REMOVE\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)$/i.exec(sql);
       if (!m) return fail('unsupported_table_removal');
@@ -211,43 +235,62 @@ function currentIndexPlan(steps: MigrationStep[]) {
       const m = /^REMOVE\s+INDEX\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+ON\s+(?:TABLE\s+)?([A-Za-z_][A-Za-z0-9_]*)$/i.exec(sql);
       if (!m) return fail('unsupported_index_removal');
       live.get(m[2])?.delete(m[1]);
-      removedIndexes.push({ step: i, stmt: j, table: m[2], index: m[1] });
+
     }
   }
   const current = [...live.values()].flatMap(t => [...t.values()]);
-  for (const ref of current) actions.set(key(ref.step, ref.stmt), 'must_exist');
-  for (const r of removedIndexes) {
-    if (live.get(r.table)?.has(r.index)) actions.set(key(r.step, r.stmt), 'skip_removal');
-  }
-  return { current, retiredTables, actions, key };
+  return { current, retiredTables };
 }
 
-export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & {
-  /** A verified cloud installation marker already advertises the target schema. */
-  currentSchema?: boolean;
-} = {}): Promise<void> {
-  const plan = options.currentSchema ? currentIndexPlan(steps) : undefined;
-  if (plan) {
-    // Refuse to accidentally drop a retired table reintroduced out of band. Read names only.
-    if (plan.retiredTables.size) {
-      let names: unknown;
-      await runMigrationFile('inline-0', 'RETURN object::keys((INFO FOR DB).tables);', async (s, v, signal) => {
-        const raw = await query(s, v, signal);
-        names = Array.isArray(raw) && raw.length === 1 ? raw[0] : undefined;
-        return raw;
-      }, { ...options, phase: 'preflight' });
-      if (!Array.isArray(names) || names.some(t => typeof t !== 'string')) return fail('table_catalog_unavailable');
-      for (const name of plan.retiredTables) if (names.includes(name)) return fail('retired_table_present_manual_plan table=' + name);
+async function tableNames(query: MigrationQuery, options: MigrationOptions): Promise<string[]> {
+  let names: unknown;
+  await runMigrationFile('inline-0', 'RETURN object::keys((INFO FOR DB).tables);', async (s, v, signal) => {
+    const raw = await query(s, v, signal);
+    names = Array.isArray(raw) && raw.length === 1 ? raw[0] : undefined;
+    return raw;
+  }, { ...options, phase: 'preflight' });
+  if (!Array.isArray(names) || names.some(t => typeof t !== 'string')) return fail('table_catalog_unavailable');
+  return names;
+}
+
+/** Read-only by construction; read only catalog metadata for the current release, then return.
+ * Extra tables (including legacy goal) are not read, removed, recreated or considered required.
+ * Only checked-in current index names and release-table names may appear in diagnostics. */
+export async function verifyCurrentSchemaReadOnly(steps: MigrationStep[], query: MigrationQuery,
+  requiredTables: readonly string[], options: MigrationOptions = {}): Promise<void> {
+  const plan = currentIndexPlan(steps);
+  const names = await tableNames(query, options);
+  for (const name of requiredTables) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) return fail('invalid_release_table_name');
+    if (!names.includes(name)) return fail('release_table_missing table=' + name);
+  }
+  for (const ref of plan.current) {
+    await runMigrationFile(steps[ref.step].file, ref.sql, query, { ...options, phase:'preflight',
+      statementOffset: ref.stmt, indexAction: () => 'must_exist' });
+  }
+  options.log?.('migration status=current_schema_verified_readonly verified_indexes=' + plan.current.length
+    + ' required_tables=' + requiredTables.length + ' mutation_statements=0');
+}
+
+export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & (
+  { mode: 'local' | 'fresh' } | { mode: 'upgrade'; installedOlderSchema: number }
+)): Promise<void> {
+  if (!options || !['local','fresh','upgrade'].includes(options.mode)) return fail('missing_explicit_migration_mode');
+  if (options.mode === 'upgrade') {
+    if (!Number.isSafeInteger(options.installedOlderSchema) || options.installedOlderSchema < 1) return fail('invalid_upgrade_marker');
+    const removedBefore = new Set<string>();
+    for (const step of steps) {
+      const fileVersion = /^([0-9]{3})-/.exec(step.file)?.[1];
+      if (!fileVersion || Number(fileVersion) > options.installedOlderSchema) continue;
+      for (const stmt of migrationStatements(step.sql)) {
+        const m = /^REMOVE\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*)$/i.exec(stmt);
+        if (m) removedBefore.add(m[1]);
+      }
     }
-    // Every surviving historical index must match *before* the first schema or data mutation.
-    // No healing a missing historical index on a populated table during a release.
-    for (const ref of plan.current) {
-      await runMigrationFile(steps[ref.step].file, ref.sql, query, { ...options, phase: 'preflight',
-        statementOffset: ref.stmt, indexAction: () => 'must_exist' });
+    if (removedBefore.size) {
+      const names = await tableNames(query, options);
+      for (const name of removedBefore) if (names.includes(name)) fail('previously_retired_table_manual_plan table=' + name);
     }
   }
-  for (const [i, step] of steps.entries()) {
-    await runMigrationFile(step.file, step.sql, query, { ...options, vars: step.vars,
-      indexAction: plan ? j => plan.actions.get(plan.key(i, j)) : undefined });
-  }
+  for (const step of steps) await runMigrationFile(step.file, step.sql, query, { ...options, vars: step.vars });
 }

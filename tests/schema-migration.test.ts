@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { migrationStatements, runMigrationFile, runMigrationPlan } from '../src/schema-migration.ts';
+import { assertCertifiedCurrentPlan, verifyCurrentSchemaReadOnly, migrationStatements, runMigrationFile, runMigrationPlan } from '../src/schema-migration.ts';
+
+import { buildCompanySchemaPlan } from '../src/database.ts';
 
 const file = '066-agent-activity.surql';
 const wanted = 'DEFINE INDEX OVERWRITE runtime_execution_turn ON task FIELDS runtime_execution.agent, runtime_execution.turn;';
@@ -120,40 +122,63 @@ test('扫描所有当前 schema，全部索引均经匹配路径，保守拒绝�
 });
 
 
-test('当前库：删除后同名索引按最后定义验证，绝不先 REMOVE/重建；落在退休表的旧索引不创建', async () => {
+test('同版只读：旧表可以存在，仅检查最终存活定义并返回，无历史 DDL/DML', async () => {
   const calls: string[] = [], lines: string[] = [];
-  await runMigrationPlan([
-    { file:'001-test.surql', sql:'DEFINE INDEX ix ON active FIELDS old; DEFINE INDEX historic ON gone FIELDS f;' },
-    { file:'002-test.surql', sql:'REMOVE INDEX IF EXISTS ix ON active; REMOVE TABLE IF EXISTS gone;' },
+  await verifyCurrentSchemaReadOnly([
+    { file:'001-test.surql', sql:'UPDATE active SET n=1; DEFINE INDEX ix ON active FIELDS old; DEFINE INDEX historic ON goal FIELDS f;' },
+    { file:'002-test.surql', sql:'REMOVE INDEX IF EXISTS ix ON active; REMOVE TABLE IF EXISTS goal;' },
     { file:'003-test.surql', sql:'DEFINE INDEX ix ON active FIELDS final;' },
   ], async s => {
     calls.push(s);
-    if (s === 'RETURN object::keys((INFO FOR DB).tables);') return [['active']];
+    if (s === 'RETURN object::keys((INFO FOR DB).tables);') return [['active','goal']];
     if (s === 'RETURN (INFO FOR TABLE active).indexes;') return [{ ix:'DEFINE INDEX ix ON active FIELDS final' }];
-    if (s === 'REMOVE TABLE IF EXISTS gone;') return [null];
     throw new Error('unexpected call');
-  }, { currentSchema:true, log:l => lines.push(l) });
-  expect(calls.some(s => /^(?:DEFINE|REMOVE) INDEX/.test(s))).toBe(false);
-  expect(lines.filter(s => s.includes('status=skip_retired'))).toHaveLength(2);
-  expect(lines.filter(s => s.includes('status=skip_removal'))).toHaveLength(1);
-  expect(lines.filter(s => s.includes('status=skip_match'))).toHaveLength(2);
+  }, ['active'], { log:l => lines.push(l) });
+  expect(calls).toEqual(['RETURN object::keys((INFO FOR DB).tables);','RETURN (INFO FOR TABLE active).indexes;']);
+  expect(lines.filter(s => s.includes('status=skip_match'))).toHaveLength(1);
+  expect(lines.at(-1)).toContain('mutation_statements=0');
 });
 
-test('当前库任一存活索引缺失、漂移、或历史删表后来重新引入：不发任何修改，需人工方案', async () => {
-  for (const state of ['absent', 'drift', 'table_reintroduced', 'retired_table_present']) {
+test('有旧表时不能掩盖存活索引缺失、漂移、发布所需表缺失或计划歧义', async () => {
+  for (const state of ['absent', 'drift', 'table_reintroduced', 'required_table_absent']) {
     const steps = [
       { file:'001-one.surql', sql:'UPDATE task SET n=1; DEFINE TABLE alive SCHEMALESS; DEFINE INDEX ix ON alive FIELDS f;' },
-      { file:'002-two.surql', sql:'REMOVE TABLE IF EXISTS gone;' },
-      ...(state === 'table_reintroduced' ? [{ file:'003-back.surql', sql:'DEFINE TABLE gone SCHEMALESS; DEFINE INDEX ix ON gone FIELDS f;' }] : []),
+      { file:'002-two.surql', sql:'REMOVE TABLE IF EXISTS goal;' },
+      ...(state === 'table_reintroduced' ? [{ file:'003-back.surql', sql:'DEFINE TABLE goal SCHEMALESS; DEFINE INDEX ix ON goal FIELDS f;' }] : []),
     ];
     const calls: string[] = [];
-    const run = runMigrationPlan(steps, async s => {
+    const run = verifyCurrentSchemaReadOnly(steps, async s => {
       calls.push(s);
-      if (s === 'RETURN object::keys((INFO FOR DB).tables);') return [state === 'retired_table_present' ? ['alive','gone'] : ['alive']];
+      if (s === 'RETURN object::keys((INFO FOR DB).tables);') return [state === 'required_table_absent' ? ['goal'] : ['goal','alive']];
       return state === 'absent' ? [{}] : [{ ix:'DEFINE INDEX ix ON alive FIELDS wrong' }];
-    }, { currentSchema:true });
+    }, ['alive']);
     await expect(run).rejects.toThrow({ absent:'historical_index_missing_manual_plan', drift:'index_drift',
-      table_reintroduced:'historical_table_reintroduced_manual_plan', retired_table_present:'retired_table_present_manual_plan' }[state]);
+      table_reintroduced:'historical_table_reintroduced_manual_plan', required_table_absent:'release_table_missing table=alive' }[state]);
     expect(calls.every(s => s.startsWith('RETURN '))).toBe(true);
   }
+});
+
+test('0.13.96 的固定 076 证书覆盖真实 124 个有序条目，不是动态自签；任何文件或 inline DML 更改须新裁决', () => {
+  const configured = buildCompanySchemaPlan(false, {companyJwksUrl:'https://fixture.invalid/jwks', companyIssuer:'fixture-issuer'});
+  const unconfigured = buildCompanySchemaPlan(false, {});
+  expect(configured).toHaveLength(124);
+  expect(() => assertCertifiedCurrentPlan(configured, '0.13.96', 76, 76)).not.toThrow();
+  expect(() => assertCertifiedCurrentPlan(unconfigured, '0.13.96', 76, 76)).not.toThrow();
+  const altered = (name: string) => configured.map(s => s.file === name ? {...s,sql:s.sql+'; UPDATE task SET n=0;'} : s);
+  for (const modified of [altered('066-agent-activity.surql'), altered('inline-1'), [...configured].reverse(),
+    configured.filter(s => s.file!=='055-access.surql'), altered('055-access.surql'),
+    configured.map(s => s.file==='055-access.surql' ? {...s, accessTemplate:'different trusted template'} : s)]) {
+    expect(() => assertCertifiedCurrentPlan(modified, '0.13.96', 76, 76)).toThrow('current_schema_plan_not_certified');
+  }
+  for (const [version, installed, target] of [['0.13.97',76,76],['0.13.96',75,76],['0.13.96',76,77]] as const) {
+    expect(() => assertCertifiedCurrentPlan(configured,version,installed,target)).toThrow('current_schema_release_not_certified');
+  }
+});
+
+test('旧版升级：marker 已越过 DROP 时意外仍存的表必须人工处置，不能清理其数据', async () => {
+  const calls: string[] = [];
+  const plan = [{file:'051-test.surql', sql:'UPDATE task SET n=9;'}, {file:'052-test.surql',sql:'REMOVE TABLE IF EXISTS goal;'}];
+  await expect(runMigrationPlan(plan, async s => { calls.push(s); return [['task','goal']]; }, {mode:'upgrade', installedOlderSchema:61}))
+    .rejects.toThrow('previously_retired_table_manual_plan table=goal');
+  expect(calls).toEqual(['RETURN object::keys((INFO FOR DB).tables);']);
 });
