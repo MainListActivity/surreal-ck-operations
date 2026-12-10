@@ -37,6 +37,8 @@ export interface Env {
   TRIAL_RETENTION_DELETE?: string;
   /** 完工分析用的模型；缺省为公司的 haiku 档路由组。分析要读懂任务卡与结果，和译文不是同一档活。 */
   MAGPIE_ANALYSIS_MODEL?: string;
+  MAGPIE_FAST_MODEL?: string;
+  MAGPIE_FAST_REASONING_EFFORT?: string;
   /** 仅本地开发（.dev.vars）：用 root 连本机 SurrealDB；readConfig 只在库地址为本机时接受。生产配置里不存在这两项。 */
   DEV_DB_ROOT_USER?: string;
   DEV_DB_ROOT_PASS?: string;
@@ -79,8 +81,11 @@ export interface Config {
   /** ma_hono 管理 API（服务主体令牌）。tenantId 为空时只能访问不依赖租户的接口。 */
   admin?: { adminBase: string; adminToken: string; tenantId: string };
   cf?: { accountId: string; token: string };
-  /** 译文服务（magpie，OpenAI 兼容 chat completions）。 */
-  magpie?: { baseUrl: string; model: string; apiKey: string };
+  /** 译文服务（magpie，OpenAI 兼容 chat completions）。
+   * fastModel：翻译、笔记整理、反馈分类等短任务用的模型（MAGPIE_FAST_MODEL，缺省跟 MAGPIE_MODEL）；
+   * fastReasoningEffort：短任务请求透传的 reasoning_effort 档位（MAGPIE_FAST_REASONING_EFFORT），
+   * 用于在推理模型上关闭或压低推理；网关不支持该参数时不要配置。 */
+  magpie?: { baseUrl: string; model: string; apiKey: string; fastModel?: string; fastReasoningEffort?: string };
   deleteExpiredTrials?: boolean;
   /** 完工分析用的模型（MAGPIE_ANALYSIS_MODEL，缺省跟 MAGPIE_MODEL）。 */
   analysisModel?: string;
@@ -158,10 +163,16 @@ export function readConfig(env: Env): Config {
     config.cf = { accountId: text(env.CF_ACCOUNT_ID), token: text(env.CF_API_TOKEN) };
   }
   if (text(env.MAGPIE_BASE_URL) && text(env.MAGPIE_MODEL) && text(env.MAGPIE_API_KEY)) {
+    const effort = text(env.MAGPIE_FAST_REASONING_EFFORT);
+    if (effort && !['none', 'low', 'medium', 'high'].includes(effort)) {
+      throw new CompanyError('not_configured', 'MAGPIE_FAST_REASONING_EFFORT 须为 none/low/medium/high');
+    }
     config.magpie = {
       baseUrl: endpoint(text(env.MAGPIE_BASE_URL), 'MAGPIE_BASE_URL'),
       model: text(env.MAGPIE_MODEL),
       apiKey: text(env.MAGPIE_API_KEY),
+      fastModel: text(env.MAGPIE_FAST_MODEL) || undefined,
+      fastReasoningEffort: effort || undefined,
     };
   }
   if (text(env.MAGPIE_ANALYSIS_MODEL)) config.analysisModel = text(env.MAGPIE_ANALYSIS_MODEL);
