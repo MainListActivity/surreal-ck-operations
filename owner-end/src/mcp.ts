@@ -19,6 +19,7 @@ import { COMPANY_LANDSCAPE } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
+import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
 import { auditSummary } from './audit.ts';
 import { ALGORITHMS, jwksFor } from './auth/jwt.ts';
 import type { Sessions } from './db.ts';
@@ -186,6 +187,8 @@ async function bindTask(
   const employee = await db.select<{ provider?: unknown }>(new RecordId('employee', holder));
   const provider = typeof employee?.provider === 'string' ? employee.provider : '';
   if (!principal.providers.includes(provider)) throw new McpToolRefusal('forbidden', '这不是本身份的任务', holder, taskId);
+  if (provider === DOT_PROVIDER && (keyOfRecord((employee as Record<string,unknown>).def) !== DOT_DEF ||
+    !dotOffer(task, nowSeconds) || !await dotEnabled(db))) throw forbidden('没有本轮已授权的任务');
   return { task, employee: holder };
 }
 
@@ -200,8 +203,13 @@ async function boundAndDecided(
   principal: McpPrincipal,
   taskId: string,
   command: string,
+  handle?: unknown,
 ): Promise<{ task: TaskRow; employee: string }> {
   const { task, employee } = await bindTask(ctx.db, principal, taskId, ctx.nowSeconds);
+  if (principal.providers.includes(DOT_PROVIDER)) {
+    if (![DOT_TOOL, 'mcp_tool.task_submit', 'mcp_tool.task_block', 'mcp_tool.task_context'].includes(command)) throw forbidden('此工具不在一期范围');
+    checkRound(task, principal.sub, handle, ctx.nowSeconds);
+  }
   const decision = await decide(ctx.db, {
     actorKind: 'agent', actor: employee, task: taskId, command, now: ctx.nowSeconds,
   });
@@ -230,6 +238,21 @@ async function recordMcpOutcome(
 ): Promise<void> {
   const facts = leaseFacts(task);
   if (!facts) throw new McpToolRefusal('forbidden', '任务租约信息不完整', employee, taskId);
+  if (isRecord(task.dot_accept) && task.dot_accept.sub === ctx.token.sub && task.dot_accept.delivery === facts.delivery && task.dot_accept.fence === facts.fence) {
+    const v = varsFor(task,taskId,ctx.token.sub,ctx.nowSeconds);
+    const o = {kind:outcome.kind,text:outcome.text,employee,delivery:facts.delivery,fence:facts.fence,sub:ctx.token.sub};
+    const [written] = await ctx.db.query<[TaskRow[]]>(`UPDATE $task SET mcp_outcome = $o, mcp_outcome.at = time::now()
+      WHERE ${LIVE} AND ${ACCEPTED} AND (mcp_outcome = NONE OR mcp_outcome.delivery != $delivery OR mcp_outcome.fence != $fence) RETURN AFTER;`,
+      {...v, handle:task.dot_accept.handle,o});
+    if (written?.length) return;
+    // Lost response or a racing retry: acknowledge only identical, still-current terminal evidence.
+    const latest = await ctx.db.select<TaskRow>(v.task);
+    if (latest) {
+      checkRound(latest,ctx.token.sub,task.dot_accept.handle,ctx.nowSeconds);
+      if (isRecord(latest.mcp_outcome) && Object.entries(o).every(([k,val])=>latest.mcp_outcome && (latest.mcp_outcome as Record<string,unknown>)[k]===val)) return;
+    }
+    throw forbidden('本轮已收尾或已变化');
+  }
   const [rows] = await ctx.db.query<[TaskRow[]]>(
     `UPDATE $task SET mcp_outcome = $o, mcp_outcome.at = time::now()
      WHERE current_employee = $emp AND delivery_id = $delivery AND fence = $fence AND lease_expires_at > $now
@@ -326,8 +349,10 @@ interface ToolContext {
 
 /** 登记主体：未登记或 enabled=false 即拒绝（令牌有效，工具禁用）；每次调用重读，停用立即生效。 */
 async function principalOf(ctx: ToolContext): Promise<McpPrincipal> {
-  const principal = (await mcpPrincipalsOf(ctx.db)).find((item) => item.sub === ctx.token.sub);
+  const principals = await mcpPrincipalsOf(ctx.db);
+  const principal = principals.find((item) => item.sub === ctx.token.sub);
   if (!principal || !principal.enabled) throw forbidden('该主体没有登记或已停用');
+  if (principal.providers.includes(DOT_PROVIDER) && (principal.providers.length !== 1 || principals.filter(p=>p.enabled && p.providers.includes(DOT_PROVIDER)).length !== 1)) throw forbidden('Dot 须使用专属主体');
   return principal;
 }
 
@@ -336,16 +361,17 @@ async function auditCall(
   ctx: ToolContext,
   entry: { actor: string; task?: string; command: string; args: unknown; outcome: 'ok' | 'denied' | 'error'; reason?: string; result?: unknown },
 ): Promise<void> {
+  const safeArgs = isRecord(entry.args) ? Object.fromEntries(Object.entries(entry.args).filter(([k])=>k !== 'offer' && k !== 'roundHandle')) : {};
   await audit(ctx.db, {
     actorKind: 'agent',
     actor: entry.actor,
     ...(entry.task ? { task: entry.task } : {}),
     command: entry.command,
-    args: entry.args,
+    args: safeArgs,
     outcome: entry.outcome,
     ...(entry.reason ? { reason: `mcp:${entry.reason}` } : {}),
-    ...(entry.result !== undefined ? { result: entry.result } : {}),
-    summary: auditSummary(entry.command, isRecord(entry.args) ? entry.args : {}),
+    ...(entry.result !== undefined && !['mcp.task_accept','mcp.task_current'].includes(entry.command) ? { result: entry.result } : {}),
+    summary: auditSummary(entry.command, safeArgs),
   }).catch(() => undefined);
 }
 
@@ -475,7 +501,8 @@ function buildServer(ctx: ToolContext): McpServer {
       inputSchema: z.object({ host: z.string().optional(), repo: z.string().optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.company_landscape', async (args) => {
-      await principalOf(ctx);
+      const principal = await principalOf(ctx);
+      if (principal.providers.includes(DOT_PROVIDER)) throw forbidden('此工具不在一期范围');
       const value = await runOwnerApi(ctx.db, 'landscape.get', args, 'mcp');
       return { actor: `mcp:${ctx.token.sub}`, value };
     }),
@@ -490,28 +517,34 @@ function buildServer(ctx: ToolContext): McpServer {
     },
     guard<Record<string, unknown>>(ctx, 'mcp.task_current', async () => {
       const principal = await principalOf(ctx);
-      const [tasks] = await ctx.db.query<[TaskRow[]]>(
-        'SELECT id, title, state, project, current_employee, lease_expires_at FROM task WHERE current_employee != NONE AND lease_expires_at > $now ORDER BY lease_expires_at ASC LIMIT 100;',
-        { now: ctx.nowSeconds });
-      const holders = [...new Set((tasks ?? []).map((t) => t.current_employee).filter((h): h is string => typeof h === 'string' && h.length > 0))];
+      // Apply the provider boundary before LIMIT: unrelated tenants must neither crowd out
+      // eligible work nor have their task titles loaded into this request.
+      const dot = principal.providers.includes(DOT_PROVIDER);
+      if (dot && !await dotEnabled(ctx.db)) return { actor: 'mcp:' + ctx.token.sub, value: {tasks: []} };
       const [employees] = await ctx.db.query<[Array<{ id: unknown; provider?: unknown }>]>(
-        'SELECT id, provider FROM employee WHERE id IN $ids;',
-        { ids: holders.map((holder) => new RecordId('employee', holder)) });
+        'SELECT id, provider FROM employee WHERE provider IN $providers' +
+          (principal.providers.includes(DOT_PROVIDER) ? ' AND def = $def' : '') + ';',
+        { providers: principal.providers, def: new RecordId('employee_def', DOT_DEF) });
       const providers = new Map<string, string>();
       for (const row of employees ?? []) {
         const id = keyOfRecord(row.id) ?? keyOfRecord(row);
         if (id && typeof row.provider === 'string') providers.set(id, row.provider);
       }
+      const [tasks] = await ctx.db.query<[TaskRow[]]>(
+        'SELECT id, title, state, project, current_employee, lease_expires_at, type, delivery_id, fence, dot_offer FROM task WHERE current_employee IN $holders AND lease_expires_at > $now' +
+          (dot ? " AND state = 'doing' AND type = 'ops-origin-backup-summary' AND project = $project AND dot_offer.expires_at > $now AND dot_offer.delivery = delivery_id AND dot_offer.fence = fence" : '') +
+          ' ORDER BY lease_expires_at ASC LIMIT 20;',
+        { project: new RecordId('project','surreal_ck'), holders: [...providers.keys()], now: ctx.nowSeconds });
       const value = {
         tasks: (tasks ?? [])
           .filter((task) => {
             const provider = providers.get(String(task.current_employee));
-            return provider !== undefined && principal.providers.includes(provider);
+            return provider !== undefined && principal.providers.includes(provider) && (!dot || !!dotOffer(task, ctx.nowSeconds));
           })
           .slice(0, 20)
           .map((task) => ({
             taskId: keyOfRecord(task.id) ?? String(task.id ?? ''),
-            title: task.title,
+            ...(dot ? {offer: dotOffer(task, ctx.nowSeconds)} : {title: task.title}),
             state: task.state,
             project: keyOfRecord(task.project),
             leaseExpiresAt: task.lease_expires_at,
@@ -521,21 +554,31 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
+  server.registerTool('task_accept', {
+    title: '接受本轮派单', description: 'Dot 专用；仅接受当前轮次，返回该轮工作句柄。',
+    inputSchema: z.object({taskId: z.string(), offer: z.string().uuid()}),
+  }, guard<Record<string,unknown>>(ctx, 'mcp.task_accept', async args => {
+    const principal = await principalOf(ctx);
+    if (!principal.providers.includes(DOT_PROVIDER)) throw forbidden('此工具不对本身份开放');
+    const taskId = taskKeyOf(args.taskId);
+    const {task, employee} = await bindTask(ctx.db, principal, taskId, ctx.nowSeconds);
+    const policy = await decide(ctx.db, {actorKind:'agent', actor:employee, task:taskId, command:'mcp_tool.task_accept',now:ctx.nowSeconds});
+    if (!policy.allow) throw forbidden('本轮接单未获准');
+    const roundHandle = await acceptOffer(ctx.db, task, taskId, principal.sub, args.offer, ctx.nowSeconds);
+    return {actor:employee, task:taskId, value:{accepted:true,roundHandle}};
+  }));
   server.registerTool(
     'task_context',
     {
       title: '任务上下文',
       description: '任务投影：需求、验收、分支、项目档案（不含本机路径与密钥）、最近一次退回与提交证据。需任务绑定。',
-      inputSchema: z.object({ taskId: z.string() }),
+      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.task_context', async (args) => {
       const principal = await principalOf(ctx);
       const taskId = taskKeyOf(args.taskId);
-      const { task, employee } = await bindTask(ctx.db, principal, taskId, ctx.nowSeconds);
-      const decision = await decide(ctx.db, {
-        actorKind: 'agent', actor: employee, task: taskId, command: 'mcp_tool.task_context', now: ctx.nowSeconds,
-      });
-      if (!decision.allow) throw new McpToolRefusal('forbidden', decision.reason, employee, taskId);
+      const {task, employee} = await boundAndDecided(ctx, principal, taskId, 'mcp_tool.task_context',args.roundHandle);
+      if (principal.providers.includes(DOT_PROVIDER)) return {actor:employee,task:taskId,value:{taskId,project:'surreal_ck',tool:DOT_TOOL,environment:'production',state:'doing'}};
       return { actor: employee, task: taskId, value: await taskContextValue(ctx, task, taskId) };
     }),
   );
@@ -545,23 +588,32 @@ function buildServer(ctx: ToolContext): McpServer {
     {
       title: '公司运维命令',
       description: `把白名单内的受控运维命令排队为执行端作业（${MCP_OPS_ALLOW.join('、')}）。需任务绑定。`,
-      inputSchema: z.object({ taskId: z.string(), tool: z.string(), args: z.record(z.string(), z.unknown()).optional() }),
+      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string(), tool: z.string(), args: z.record(z.string(), z.unknown()).optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.company_ops', async (args) => {
       const principal = await principalOf(ctx);
       const taskId = taskKeyOf(args.taskId);
       const tool = typeof args.tool === 'string' ? args.tool : '';
       if (!(MCP_OPS_ALLOW as readonly string[]).includes(tool)) throw forbidden('该工具不在公司 MCP 白名单内');
-      const { task, employee } = await boundAndDecided(ctx, principal, taskId, tool);
+      const { task, employee } = await boundAndDecided(ctx, principal, taskId, tool,args.roundHandle);
       const facts = leaseFacts(task);
       if (!facts) throw new McpToolRefusal('forbidden', '任务租约信息不完整', employee, taskId);
       // 服务端次数预算：入队前扣次（条件 UPDATE 防并发），达上限不入队。
-      await spendOpsBudget(ctx, task, taskId, employee, facts.delivery, tool);
       const input = isRecord(args.args) ? args.args : {};
-      const jobId = await enqueueJob(ctx.db, {
-        command: tool, input, actorKind: 'agent', actor: employee, task: taskId,
-      }, ctx.deps.now?.());
+      const dot = principal.providers.includes(DOT_PROVIDER);
+      let jobId: string;
+      if (dot) {
+        const counts=opsCountsOf(task,facts.delivery);
+        jobId=await queueDotJob(ctx.db,task,taskId,principal.sub,args.roundHandle,ctx.nowSeconds,input,opsBudgetOf(task,tool),counts[tool]??0,counts);
+      } else {
+        await spendOpsBudget(ctx, task, taskId, employee, facts.delivery, tool);
+        jobId = await enqueueJob(ctx.db, {command:tool,input,actorKind:'agent',actor:employee,task:taskId},ctx.deps.now?.());
+      }
       const outcome = await waitForJob(ctx.db, jobId, ctx.deps.waitMs);
+      if (dot) {
+        const fresh=await bindTask(ctx.db,principal,taskId,Math.floor((ctx.deps.now?.() ?? new Date()).getTime()/1000));
+        checkRound(fresh.task,principal.sub,args.roundHandle,Math.floor((ctx.deps.now?.() ?? new Date()).getTime()/1000));
+      }
       if (outcome.state === 'error') {
         const failure = jobFailure(outcome);
         throw new McpToolRefusal(failure.code, failure.message, employee, taskId);
@@ -575,14 +627,22 @@ function buildServer(ctx: ToolContext): McpServer {
     {
       title: '执行端作业详情',
       description: '查本身份（作业 actor 的 provider 在你主体 providers 内）发起的执行端作业。',
-      inputSchema: z.object({ jobId: z.string() }),
+      inputSchema: z.object({ jobId: z.string(), taskId:z.string().optional(), roundHandle:z.string().uuid().optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.company_job', async (args) => {
       const principal = await principalOf(ctx);
+      const dot=principal.providers.includes(DOT_PROVIDER);
+      if (dot) {
+        const taskId=taskKeyOf(args.taskId);
+        const {task}=await boundAndDecided(ctx,principal,taskId,DOT_TOOL,args.roundHandle);
+        if (!isRecord(task.dot_accept) || !Array.isArray(task.dot_accept.jobs) || !task.dot_accept.jobs.includes(args.jobId))
+          throw forbidden('仅允许本轮的备份回执作业');
+      }
       const jobId = typeof args.jobId === 'string' ? args.jobId : '';
       if (!jobId || jobId.length > 200) throw invalid('jobId invalid');
       const job: JobRecord | undefined = await readJob(ctx.db, jobId);
       if (!job) throw forbidden('查不到该作业');
+      if (dot && (job.command!==DOT_TOOL || keyOfRecord((job as unknown as Record<string,unknown>).task)!==taskKeyOf(args.taskId))) throw forbidden('没有本轮已授权的任务');
       const holder = typeof job.actor === 'string' ? job.actor : '';
       let allowed = false;
       if (job.actor_kind === 'agent' && holder) {
@@ -610,12 +670,13 @@ function buildServer(ctx: ToolContext): McpServer {
     {
       title: '任务交卷（执行阶段）',
       description: '执行阶段（state=doing）交卷：把结构化结论写到任务上，由持租约的执行端按原收尾流程推进。需任务绑定。summary 20..8000 字符。',
-      inputSchema: z.object({ taskId: z.string(), summary: z.string(), pr: z.string().optional(), sha: z.string().optional() }),
+      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string(), summary: z.string(), pr: z.string().optional(), sha: z.string().optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.task_submit', async (args) => {
       const principal = await principalOf(ctx);
       const taskId = taskKeyOf(args.taskId);
       const summary = outcomeText(args.summary, 20, 8000, 'summary');
+      if (principal.providers.includes(DOT_PROVIDER) && (args.pr !== undefined || args.sha !== undefined)) throw forbidden('Dot 只交只读摘要');
       const pr = args.pr === undefined ? undefined : (() => {
         const value = String(args.pr);
         if (!MCP_PR_RE.test(value)) throw invalid('pr 必须是 GitHub PR 链接（https://github.com/<owner>/<repo>/pull/<n>）');
@@ -626,7 +687,7 @@ function buildServer(ctx: ToolContext): McpServer {
         if (!MCP_SHA_RE.test(value)) throw invalid('sha 必须是 7..40 位十六进制');
         return value;
       })();
-      const { task, employee } = await boundAndDecided(ctx, principal, taskId, 'mcp_tool.task_submit');
+      const { task, employee } = await boundAndDecided(ctx, principal, taskId, 'mcp_tool.task_submit',args.roundHandle);
       if (task.state !== 'doing') throw new McpToolRefusal('invalid', '复核阶段请用 task_review', employee, taskId);
       await recordMcpOutcome(ctx, task, taskId, employee, { kind: 'submit', text: summary, pr, sha });
       return { actor: employee, task: taskId, value: { recorded: true, kind: 'submit' } };
@@ -638,7 +699,7 @@ function buildServer(ctx: ToolContext): McpServer {
     {
       title: '任务复核结论（复核阶段）',
       description: '复核阶段（state=review）提交复核结论：verdict pass/return + findings（20..8000 字符）。需任务绑定。',
-      inputSchema: z.object({ taskId: z.string(), verdict: z.enum(['pass', 'return']), findings: z.string() }),
+      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string(), verdict: z.enum(['pass', 'return']), findings: z.string() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.task_review', async (args) => {
       const principal = await principalOf(ctx);
@@ -658,13 +719,13 @@ function buildServer(ctx: ToolContext): McpServer {
     {
       title: '任务受阻（执行/复核阶段）',
       description: '执行或复核阶段声明受阻：reason 20..4000 字符，执行端按受阻收尾。需任务绑定。',
-      inputSchema: z.object({ taskId: z.string(), reason: z.string() }),
+      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string(), reason: z.string() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.task_block', async (args) => {
       const principal = await principalOf(ctx);
       const taskId = taskKeyOf(args.taskId);
       const reason = outcomeText(args.reason, 20, 4000, 'reason');
-      const { task, employee } = await boundAndDecided(ctx, principal, taskId, 'mcp_tool.task_block');
+      const { task, employee } = await boundAndDecided(ctx, principal, taskId, 'mcp_tool.task_block',args.roundHandle);
       if (task.state !== 'doing' && task.state !== 'review') {
         throw new McpToolRefusal('invalid', '只有执行中或复核中的任务可以声明受阻', employee, taskId);
       }

@@ -7,7 +7,7 @@
 // 通道桥接进程（bun main.ts 启动）：云端三家 + warp 本地 agent + grok-bot / muse-web 网页 agent，事件形状相同（system → lane_status → result）。
 /** 网页聊天员工通道（src/runner/grok-bot）：同一个桥接进程，按站点区分。 */
 export const WEB_CHAT_PROVIDERS = ['grok-bot', 'muse-web', 'chatgpt-web', 'gemini-web'] as const;
-export const LANE_PROVIDERS = ['codex-cloud', 'devin-cloud', 'jules', 'warp', ...WEB_CHAT_PROVIDERS] as const;
+export const LANE_PROVIDERS = ['codex-cloud', 'devin-cloud','chatgpt-dot', 'jules', 'warp', ...WEB_CHAT_PROVIDERS] as const;
 export type LaneProvider = (typeof LANE_PROVIDERS)[number];
 export const isLaneProvider = (provider: string): provider is LaneProvider =>
   (LANE_PROVIDERS as readonly string[]).includes(provider);
@@ -61,7 +61,7 @@ export function nativeArgs(s: { provider: NativeProvider; nativeSessionId?: stri
 
 /** 原生 CLI 的可执行文件名（执行端配置里是绝对路径，经员工沙箱脚本启动）。 */
 const NATIVE_BINARY: Record<NativeProvider, string> = { claude: 'claude', 'factory-droid': 'droid', codex: 'codex',
-  'codex-cloud': 'bun', 'devin-cloud': 'bun', jules: 'bun', warp: 'bun', 'grok-bot': 'bun', 'muse-web': 'bun', 'chatgpt-web': 'bun', 'gemini-web': 'bun' };
+  'codex-cloud': 'bun', 'devin-cloud': 'bun', 'chatgpt-dot': 'bun', jules: 'bun', warp: 'bun', 'grok-bot': 'bun', 'muse-web': 'bun', 'chatgpt-web': 'bun', 'gemini-web': 'bun' };
 
 export interface LaunchPreview {
   /** native：执行端经员工沙箱直接启动这条命令；paseo：交给 Paseo 按 provider 启动，没有可预览的命令行。 */

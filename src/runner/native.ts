@@ -34,7 +34,7 @@ export interface NativeOptions {
   companyMcp?: { command: string };
 }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
-const supported = (provider: string): provider is NativeProvider => ['factory-droid', 'claude', 'codex', 'codex-cloud', 'devin-cloud', 'jules', 'warp', 'grok-bot', 'muse-web', 'chatgpt-web', 'gemini-web'].includes(provider);
+const supported = (provider: string): provider is NativeProvider => ['factory-droid', 'claude', 'codex', 'codex-cloud', 'devin-cloud','chatgpt-dot', 'jules', 'warp', 'grok-bot', 'muse-web', 'chatgpt-web', 'gemini-web'].includes(provider);
 
 const SECRET_REDACTION_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/Bearer\s+\S+/gi, 'Bearer [REDACTED]'],

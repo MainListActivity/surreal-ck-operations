@@ -551,7 +551,7 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
         maxInstances: count(input.maxInstances, 'maxInstances') ?? existing?.max_instances,
         priority: count(input.priority, 'priority') ?? existing?.priority,
         weight: count(input.weight, 'weight') ?? existing?.weight,
-        enabled: typeof input.enabled === 'boolean' ? input.enabled : existing ? existing.enabled !== false : true,
+        enabled: typeof input.enabled === 'boolean' ? input.enabled : existing ? existing.enabled !== false : provider !== 'chatgpt-dot',
         tracks, quotaLimited: input.quotaLimited as boolean | undefined, workHours });
       return { ok: true, id: defId, role, provider, model };
     }

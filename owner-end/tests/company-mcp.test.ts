@@ -30,6 +30,7 @@ const PRINCIPAL = { sub: SUB, providers: ['devin-cloud'], label: 'Devin Cloud', 
 interface DbShape {
   principals?: unknown[];
   task?: Record<string, unknown> | null;
+  definition?: Record<string, unknown>;
   employee?: Record<string, unknown> | null;
   /** query 响应：按 SQL 文本特征匹配。 */
   responses?: Array<[match: string, rows: unknown[]]>;
@@ -38,13 +39,18 @@ interface DbShape {
 function mcpDb(shape: DbShape) {
   const { db, calls } = fakeDb((sql, vars) => {
     if (sql.includes('FROM $record') && sql.includes('principals')) return [{ principals: shape.principals ?? [] }];
+    if (sql.includes('SET dot_accept = $accept')) {
+      if (!shape.task || shape.task.dot_accept) return [];
+      shape.task = {...shape.task,dot_accept:vars.accept};
+      return [shape.task];
+    }
     if (sql.includes('FROM $task')) {
       const t = shape.task;
       return t ? [{ current_employee: t.current_employee ?? null, lease_expires_at: t.lease_expires_at ?? null }] : [];
     }
     if (sql.includes('FROM protected_command')) return [];
     if (sql.includes('FROM agent_policy')) return [];
-    if (sql.includes('FROM employee WHERE id IN')) return shape.employee ? [{ id: { id: EMPLOYEE }, provider: shape.employee.provider }] : [];
+    if (sql.includes('FROM employee WHERE provider IN')) return shape.employee ? [{ id: { id: EMPLOYEE }, provider: shape.employee.provider }] : [];
     if (sql.includes('FROM task WHERE')) return shape.responses?.find(([m]) => sql.includes(m))?.[1] ?? [];
     if (sql.includes('FROM $job')) return shape.responses?.find(([m]) => sql.includes('FROM $job'))?.[1] ?? [];
     // 预算扣次与写结论的条件 UPDATE：默认视作命中（返回任务行并回写计数/结论）；用例可用
@@ -56,6 +62,7 @@ function mcpDb(shape: DbShape) {
       return hit;
     }
     if (sql.includes('SET mcp_outcome')) {
+      if (sql.includes('dot_accept.handle') && shape.task?.mcp_outcome) return [];
       const hit = shape.responses?.find(([m]) => sql.includes(m))?.[1] ?? [{ ok: true }];
       if (hit.length && shape.task) shape.task = { ...shape.task, mcp_outcome: vars.o };
       return hit;
@@ -65,6 +72,7 @@ function mcpDb(shape: DbShape) {
   });
   (db as { select?: unknown }).select = async (id: RecordId) => {
     const tb = String(id).split(':', 1)[0];
+    if (tb === 'employee_def') return shape.definition ?? null;
     if (tb === 'task') return shape.task ?? null;
     if (tb === 'employee') return shape.employee ?? null;
     return null;
@@ -182,14 +190,14 @@ describe('公司 MCP 工具', () => {
     ...overrides,
   });
 
-  test('tools/list 恰好 8 个工具', async () => {
+  test('tools/list 公开工具清单（含仅 Dot 可调用的 task_accept）', async () => {
     const token = await mcpToken();
     const { db } = boundDb();
     const response = await handleCompanyMcp(authed(rpc('tools/list'), token), deps(db));
     expect(response.status).toBe(200);
     const body = await response.json() as { result?: { tools?: Array<{ name: string }> } };
     expect(body.result?.tools?.map((tool) => tool.name).sort()).toEqual(
-      ['company_job', 'company_landscape', 'company_ops', 'task_block', 'task_context', 'task_current', 'task_review', 'task_submit'].sort());
+      ['company_job', 'company_landscape', 'company_ops', 'task_accept', 'task_block', 'task_context', 'task_current', 'task_review', 'task_submit'].sort());
   });
 
   test('task_context 返回投影：分支/仓库/需求，不含本机路径与 secrets', async () => {
@@ -553,5 +561,63 @@ describe('公司 MCP 工具', () => {
       }
       expect(HARD_OWNER_ONLY.some((pattern) => matchesCommand(pattern, 'mcp_tool.task_submit'))).toBe(false);
     });
+  });
+});
+
+describe('D64 专属主体与接单屏障',()=>{
+  const prov='chatgpt-dot', type='ops-origin-backup-summary', offer=crypto.randomUUID();
+  const principal={...PRINCIPAL,providers:[prov]};
+  const definition={provider:prov,enabled:true,max_instances:1};
+  const employee={provider:prov,def:{id:'chatgpt-dot-backup-summary'}};
+  const task={...LEASED_TASK,project:{id:'surreal_ck'},type,dot_offer:{nonce:offer,employee:EMPLOYEE,delivery:'del-1',fence:3,expires_at:LEASE}};
+  const summary='核对本轮生产备份回执并记录原文，未经任何更改。';
+  test('未接单无上下文、作业、交卷；跨 provider 双向拒；混合主体与重复登记拒',async()=>{
+    const token=await mcpToken();
+    for (const shape of [
+      {principals:[principal],employee}, {principals:[principal],employee:{provider:'devin-cloud'}},
+      {principals:[PRINCIPAL],employee}, {principals:[{...principal,providers:[prov,'devin-cloud']}],employee},
+      {principals:[principal,{...principal,sub:'another-machine'}],employee},
+    ]) {
+      const {db,calls}=mcpDb({...shape,definition,task});
+      const res=await callTool(token,db,'task_context',{taskId:'t1'});
+      expect(resultOf(res.body)?.isError).toBe(true);
+      expect(calls.some(c=>c.sql.includes('FROM audit WHERE'))).toBe(false);
+    }
+    const {db,calls}=mcpDb({principals:[principal],employee,definition,task});
+    for (const [tool,args] of [['company_ops',{taskId:'t1',tool:'ops_origin_backup_summary'}],['task_submit',{taskId:'t1',summary}],['company_landscape',{}],['company_job',{taskId:'t1',jobId:'unrelated'}]] as const) {
+      expect(resultOf((await callTool(token,db,tool,args)).body)?.isError).toBe(true);
+    }
+    expect(calls.some(c=>c.sql.includes('CREATE $job') || c.sql.includes('SET mcp_outcome'))).toBe(false);
+  });
+  test('默认关闭无单；开启后只展示 offer；同轮接单重试、旧轮拒、交卷不重复写，不泄漏句柄到审计',async()=>{
+    const token=await mcpToken();
+    const shape:DbShape={principals:[principal],employee,definition:{...definition,enabled:false},task:{...task},
+      responses:[['FROM task WHERE',[{...task,id:{id:'t1'}}]]]};
+    const {db,calls}=mcpDb(shape);
+    const tool=async(name:string,args:Record<string,unknown>={})=>resultOf((await callTool(token,db,name,args)).body);
+    expect((await tool('task_current'))?.structuredContent?.tasks).toEqual([]);
+    shape.definition=definition;
+    const list=(await tool('task_current'))?.structuredContent?.tasks as Array<Record<string,unknown>>;
+    expect(list[0]?.offer).toBe(offer);
+    expect(list[0]?.title).toBeUndefined();
+    const accept=async()=> (await tool('task_accept',{taskId:'t1',offer}))?.structuredContent;
+    const ack=await accept();
+    expect(ack?.accepted).toBe(true); expect(await accept()).toEqual(ack);
+    const roundHandle=ack!.roundHandle;
+    expect((await tool('task_context',{taskId:'t1',roundHandle}))?.structuredContent?.tool).toBe('ops_origin_backup_summary');
+    for(const [name,args] of [['company_ops',{tool:'ops_origin_logs'}],['task_review',{verdict:'pass',findings:summary}]] as const){
+      expect((await tool(name,{taskId:'t1',roundHandle,...args}))?.isError).toBe(true);
+    }
+    const submit=()=>tool('task_submit',{taskId:'t1',roundHandle,summary});
+    const first=await submit();expect(first?.structuredContent?.recorded).toBe(true);
+    const terminal=shape.task?.mcp_outcome;
+    expect((await submit())?.structuredContent).toEqual(first?.structuredContent);
+    expect(shape.task?.mcp_outcome).toBe(terminal);
+    expect((await tool('task_block',{taskId:'t1',roundHandle,reason:summary}))?.isError).toBe(true);
+    shape.task={...task,delivery_id:'new-delivery',fence:4,dot_offer:{...task.dot_offer,nonce:crypto.randomUUID(),delivery:'new-delivery',fence:4}};
+    expect((await submit())?.isError).toBe(true);
+    expect((await tool('task_accept',{taskId:'t1',offer}))?.isError).toBe(true);
+    const audits=JSON.stringify(calls.filter(c=>c.sql.includes('CREATE ops_audit')));
+    expect(audits).not.toContain(offer);expect(audits).not.toContain(String(roundHandle));
   });
 });

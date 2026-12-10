@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Surreal } from 'surrealdb';
+import { RecordId, Surreal } from 'surrealdb';
 import { connectDb, openDb, type DbTarget } from '../src/db-connection.ts';
 import { OpsJobRunner, type OpsJobDeps } from '../src/cloud/ops-jobs.ts';
 
@@ -77,7 +77,7 @@ async function readJob(key: string): Promise<{ state: string; runner?: string; r
   try {
     await openDb(reader, serverTarget());
     const [rows] = await reader.query<[Array<{ state: string; runner?: string; result?: string; error?: string }>]>(
-      `SELECT state, runner, result, error FROM ops_job:${key};`,
+      `SELECT state, runner, result, error FROM $job;`, {job:new RecordId('ops_job',key)},
     );
     return rows[0];
   } finally {
@@ -149,4 +149,30 @@ run('host.exec 路由的返回值写入 result；非法 timeoutSec 得到 invali
   } finally {
     await runner.db.close();
   }
+});
+
+run('D64 真实库：同轮只接一次、只生成本轮取证作业；重派同一员工后的旧作业不执行',async()=>{
+  const {acceptOffer,queueDotJob} = await import('../owner-end/src/dot-round.ts');
+  const now=Math.floor(Date.now()/1000), offer=crypto.randomUUID(), changed=crypto.randomUUID();
+  let reads=0;
+  const {db,runner}=await runnerDeps('d64-fixture',{
+    opsCall:async({tool,args})=>{expect(tool).toBe('ops_origin_backup_summary');expect(args).toEqual({limit:3});reads++;return {fixture:true};}
+  });
+  try{
+    const taskId='d64fixture', actor='dotfixture', sub='dot-fixture-sub';
+    const task=new RecordId('task',taskId), emp=new RecordId('employee',actor), def=new RecordId('employee_def','chatgpt-dot-backup-summary');
+    await db.query("DEFINE TABLE IF NOT EXISTS task SCHEMALESS; DEFINE TABLE IF NOT EXISTS employee SCHEMALESS; DEFINE TABLE IF NOT EXISTS employee_def SCHEMALESS;");
+    await db.query("CREATE $def SET provider='chatgpt-dot',enabled=true,max_instances=1,dot_seat=$task; CREATE $emp SET def=$def,provider='chatgpt-dot';",{def,emp,task});
+    await db.query("CREATE $task SET state='doing',type='ops-origin-backup-summary',project=$project,current_employee=$actor,lease_expires_at=$end,delivery_id='d1',fence=1,dot_offer=$o;",
+      {task,actor,project:new RecordId('project','surreal_ck'),end:now+600,o:{employee:actor,delivery:'d1',fence:1,nonce:offer,expires_at:now+600}});
+    const read=async()=> (await db.select<Record<string,unknown>>(task))!;
+    const handle=await acceptOffer(db,await read(),taskId,sub,offer,now);
+    expect(await acceptOffer(db,await read(),taskId,sub,offer,now)).toBe(handle);
+    const first=await queueDotJob(db,await read(),taskId,sub,handle,now,{},3,0,{});
+    await runner.drain();expect((await readJob(first)).state).toBe('done');expect(reads).toBe(1);
+    const stale=await queueDotJob(db,await read(),taskId,sub,handle,now,{},3,1,{ops_origin_backup_summary:1});
+    await db.query("UPDATE $task SET delivery_id='d2',fence=2,dot_offer.nonce=$changed,dot_offer.delivery='d2',dot_offer.fence=2,dot_accept=NONE;",{task,changed});
+    await expect(acceptOffer(db,await read(),taskId,sub,offer,now)).rejects.toThrow();
+    await runner.drain();expect((await readJob(stale)).state).toBe('error');expect(reads).toBe(1);
+  }finally{await db.close();}
 });

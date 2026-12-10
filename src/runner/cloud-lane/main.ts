@@ -6,6 +6,7 @@
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { unlinkSync } from 'node:fs';
+import { waitDotRound, type DotRound } from './dot.ts';
 import { runLane, type LaneConfig, type LaneDeps } from './lane.ts';
 import { laneExecFile } from './exec.ts';
 import { egoBrowse } from '../grok-bot/main.ts';
@@ -106,6 +107,24 @@ async function main(): Promise<number> {
   if (!commDir) {
     emit({ type: 'system', session_id: sessionStart });
     emit({ type: 'result', subtype: 'error', is_error: true, session_id: sessionStart, result: '缺少 SCK_COMM_DIR 环境变量' });
+    return 0;
+  }
+  if (provider === 'chatgpt-dot') {
+    // This transport does not instantiate a browser, vendor client or git workspace.
+    const sessionId = resumeId ?? sessionStart;
+    emit({type:'system', session_id:sessionId});
+    const key = process.env.SCK_COMM_KEY?.trim();
+    const claim = readJsonFile<{task:{id:string}; deliveryId:string; fence:number}>(join(commDir,"claim.json"));
+    const proof = {taskId:claim?.task?.id,deliveryId:claim?.deliveryId,fence:claim?.fence};
+    const result = await waitDotRound({now:Date.now, sleep:ms=>new Promise(r=>setTimeout(r,ms)),
+      progress:(status,phase)=>emit({type:'lane_status',status,phase}),
+      round:async op=>{
+        if (!key || !proof.taskId || !proof.deliveryId || !Number.isSafeInteger(proof.fence)) return undefined;
+        const r = await commCall(commDir,key,'lane_dot_'+op,proof,'dot-round',15_000).catch(()=>undefined);
+        const data = r?.data as DotRound|undefined;
+        return r?.ok && typeof data?.accepted === 'boolean' ? data : undefined;
+      }});
+    emit({type:'result',subtype:result.status,is_error:result.status==='error',result:result.text,session_id:sessionId});
     return 0;
   }
   let config: LaneConfig = {};

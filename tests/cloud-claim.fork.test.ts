@@ -111,3 +111,46 @@ run('运维作业认领：两个执行端并发 drain 同一 queued 作业，ops
   expect(rows[0]!.state).toBe('done');
   expect(rows[0]!.runner).toBe(calls[0]);
 });
+
+// D64: two independent DB connections, a dedicated synthetic definition, no remote identity.
+run('D64: disabled existing task cannot claim; one seat, stable offer, current acceptance, deadline and closeout fencing', async()=>{
+  const {ProjectStore}= await import('../src/projects.ts');
+  const {DOT_DEF,DOT_PROVIDER,DOT_TYPE}=await import('../src/dot-lane.ts');
+  await new ProjectStore(dbA.db).upsert({id:'surreal_ck',name:'fixture',repoPath:dir,release:'fixture',envs:[]});
+  await saveRoute(dbA.db,{type:DOT_TYPE,label:'fixture',executor_role:'engineering',reviewer_role:'owner',code:false,hold:false,enabled:true},'fixture');
+  const admin=new LocalEnrollmentAdmin(dbA);
+  const employee='dot-fixture-a',employee2='dot-fixture-b', dot=await admin.enroll(employee,'engineering',['execute']),dot2=await admin.enroll(employee2,'engineering',['execute']);
+  const def=new RecordId('employee_def',DOT_DEF);
+  await dbA.db.query("CREATE $def SET role='engineering',provider=$p,model='default',enabled=false,max_instances=1; UPDATE $employees SET def=$def,provider=$p;",{def,p:DOT_PROVIDER,employees:[employee,employee2].map(id=>new RecordId('employee',id))});
+  const make=()=>coreA.createTask(gm,{title:'fixture backup summary',context:'isolated',executorRole:'engineering',reviewerRole:'owner',type:DOT_TYPE,project:'surreal_ck',idempotencyKey:key()});
+  const [a,b]=await Promise.all([make(),make()]);
+  await expect(coreA.claim(dot,a.id)).rejects.toMatchObject({code:'forbidden'});
+  await expect(coreA.claim(engA,a.id)).rejects.toMatchObject({code:'forbidden'});
+  await dbA.db.query('UPDATE $def SET enabled=true',{def});
+  const claim=await coreA.claim(dot,a.id);
+  await expect(coreB.claim(dot2,b.id)).rejects.toMatchObject({code:'already_claimed'});
+  const proof={taskId:a.id,deliveryId:claim.deliveryId,fence:claim.fence,expectedVersion:claim.task.version};
+  expect(await coreA.dotRound(dot,proof,'open')).toEqual({accepted:false,outcome:null});
+  const task=new RecordId('task',a.id);
+  const [before]=await dbA.db.query<[{nonce:string;deadline:number}]>('RETURN {nonce:$t.dot_offer.nonce,deadline:$t.dot_deadline}',{t:task});
+  const bound={employee,delivery:claim.deliveryId,fence:claim.fence,sub:'machine-fixture'};
+  await dbA.db.query('UPDATE $t SET mcp_outcome=$outcome;', {t:task,outcome:{...bound,kind:'submit',text:'isolated-receipt'}});
+  expect(await coreA.dotRound(dot,proof,'read')).toEqual({accepted:false,outcome:null});
+  await dbA.db.query('UPDATE $t SET dot_accept=$accept', {t:task,accept:{...bound,handle:'fixture'}});
+  expect((await coreA.dotRound(dot,proof,'open')).outcome?.text).toBe('isolated-receipt');
+  expect((await dbA.db.query('RETURN $t.dot_offer.nonce',{t:task}))[0]).toBe(before.nonce);
+  const heartbeat=await coreA.heartbeat(dot,proof);
+  expect(Date.parse(heartbeat.leaseExpiresAt)).toBeLessThanOrEqual(before.deadline*1000);
+  await expect(coreA.dotRound(dot,{...proof,fence:proof.fence+1},'read')).rejects.toThrow();
+  await dbA.db.query('UPDATE $t SET dot_deadline=time::unix(time::now())-1', {t:task});
+  await expect(coreA.heartbeat(dot,{...proof,expectedVersion:heartbeat.task.version})).rejects.toMatchObject({code:'lease_expired'});
+  // Test the real shared business transition twice: idem returns the same version, not a second audit.
+  await dbA.db.query('UPDATE $t SET lease_expires_at=time::unix(time::now())-1',{t:task});
+  const next=await coreA.claim(dot2,b.id),proof2={taskId:b.id,deliveryId:next.deliveryId,fence:next.fence,expectedVersion:next.task.version};
+  const evidence={text:'Synthetic backup receipt accepted in the isolated fixture.',idempotencyKey:'dot-retry-'+next.deliveryId};
+  const once=await coreA.submit(dot2,proof2,evidence);
+  const twice=await coreA.submit(dot2,proof2,evidence);
+  expect(twice.version).toBe(once.version);
+  expect((await dbA.db.query<[unknown[]]>("SELECT id FROM audit WHERE task=$t AND action='submit'",{t:new RecordId('task',b.id)}))[0]).toHaveLength(1);
+
+});

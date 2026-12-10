@@ -1,3 +1,4 @@
+import { dotLaneAdmits } from '../dot-lane.ts';
 import { inWorkHours, workHoursText } from '../work-hours.ts';
 import { providerRetryBlock, unavailableProviderMessage } from './provider-failover.ts';
 
@@ -273,6 +274,8 @@ export function domainReuseAllowed(p: Pick<StaffingInput, 'role' | 'task' | 'exc
  * owner page always previews the same numbers dispatch would use.
  */
 export function staffingPool(p: StaffingInput): StaffingEntry[] {
+  const dotAllowed = (provider: string | undefined, def: EmployeeDef | undefined) =>
+    dotLaneAdmits(provider, def, p.task?.row?.type, p.task?.row?.project?.id?.toString(), !!p.excludeSubmitter);
   const resolveSlot = (def: EmployeeDef): string | undefined =>
     (def.model ?? '').startsWith('auto:') ? p.slots.get(`${def.provider}:${(def.model ?? '').slice(5)}`) : (def.model || undefined);
   const ready = (inst: EmployeeInst) =>
@@ -343,7 +346,7 @@ export function staffingPool(p: StaffingInput): StaffingEntry[] {
   };
   const entries: StaffingEntry[] = [];
   for (const inst of p.insts) {
-    if (inst.role !== p.role) continue;
+    if (inst.role !== p.role || !dotAllowed(inst.provider, p.defs.find(d => d.id === inst.def))) continue;
     if ((inst.repoHome ?? inst.cwd ?? p.opsRepo) !== p.home) continue;
     if (!inWorkspace(inst)) continue;
     // A session serves one task, except an explicit same-project/same-domain continuation
@@ -374,7 +377,7 @@ export function staffingPool(p: StaffingInput): StaffingEntry[] {
       note: priorHand ? '经手过本任务（未写码），降权兜底' : (domainReused ? '同项目同域复用上一任务的空闲会话' : undefined) });
   }
   for (const def of p.defs) {
-    if (def.role !== p.role) continue;
+    if (def.role !== p.role || !dotAllowed(def.provider, def)) continue;
     const resolved = resolveSlot(def);
     // A session waiting between turns is not using a seat: counting it would stall a role with few seats while its finished
     // sessions wait for review. maxRunning still bounds what actually runs on the host.
