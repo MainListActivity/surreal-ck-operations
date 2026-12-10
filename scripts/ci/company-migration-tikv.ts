@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Surreal } from 'surrealdb';
 import { connectDb, type DbTarget } from '../../src/db-connection.ts';
-import { runMigrationFile, runMigrationPlan, type MigrationStep } from '../../src/schema-migration.ts';
+import { runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
 
 const ip = process.env.FIXTURE_CONTAINER_IP;
 assert(process.env.GITHUB_ACTIONS === 'true' && ip === '127.0.0.1', 'only run in disposable CI via the companion script');
@@ -115,7 +115,7 @@ try {
   assert.deepEqual(goalBefore.rows, [{ state: 'legacy', n: 41 }]);
   const beforeMarker = await marker();
   assert.deepEqual(beforeMarker, [{ schema_version: 76 }]);
-  const runCurrent = async (mode: 'match' | 'drift' | 'missing') => {
+  const runCurrent = async (mode: 'match' | 'drift' | 'missing' | 'table_missing') => {
     const steps: MigrationStep[] = [
       { file: '003-workforce.surql', sql: 'DEFINE TABLE IF NOT EXISTS goal SCHEMALESS; DEFINE TABLE IF NOT EXISTS task SCHEMALESS;' },
       { file: '006-flow.surql', sql: "DEFINE INDEX IF NOT EXISTS goal_state ON goal FIELDS state; UPDATE goal SET n = 999;" },
@@ -134,12 +134,14 @@ try {
       }
       return await db.query(sql, vars);
     };
-    const run = runMigrationPlan(steps, onlyMetadata, {
-      currentSchema: beforeMarker[0].schema_version === 76, timeoutMs: 10_000,
-    });
+    // Real post-certificate verifier; fixture does not mint a release certificate for this tiny plan.
+    assert.equal(beforeMarker[0].schema_version, 76);
+    const required = mode === 'table_missing' ? ['task', 'ci_absent_table'] : ['task'];
+    const run = verifyCurrentSchemaReadOnly(steps, onlyMetadata, required, { timeoutMs: 10_000 });
     if (mode === 'match') await run;
-    else await assert.rejects(run, mode === 'missing' ? /historical_index_missing_manual_plan/ : /index_drift/);
-    assert(taskIndexReads > 0, 'must read active index metadata, not merely return');
+    else await assert.rejects(run, mode === 'missing' ? /historical_index_missing_manual_plan/
+      : mode === 'table_missing' ? /release_table_missing table=ci_absent_table/ : /index_drift/);
+    if (mode !== 'table_missing') assert(taskIndexReads > 0, 'must read active index metadata, not merely return');
     assert.equal(rejectedAttempts, 0, 'current plan must not even attempt historical DDL or DML');
     assert.deepEqual({ rows: await goalRows(), indexes: await goalIndexes() }, goalBefore, 'legacy goal row and index survived');
     assert.deepEqual(await marker(), beforeMarker, 'current marker unchanged');
@@ -148,8 +150,9 @@ try {
   await runCurrent('match');
   await runCurrent('drift');
   await runCurrent('missing');
+  await runCurrent('table_missing');
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
-    currentPlan: { legacyGoalPreserved: true, activeMatch: true, driftBlocked: true, missingBlocked: true, mutationAttempts: 0 },
+    currentPlan: { legacyGoalPreserved: true, activeMatch: true, driftBlocked: true, missingBlocked: true, requiredTableMissingBlocked: true, mutationAttempts: 0 },
     rowCounts: tables, freshCreates, matchingSkipped: 4, driftBlocked: true, indexDdlsDuringReplay: 0, metadataReads: reads,
     scope: 'safe migration on existing indexes only; not a reproduction of the old stall' }));
 } finally {
