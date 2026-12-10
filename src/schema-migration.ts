@@ -188,9 +188,11 @@ export interface MigrationStep {
 // Independently derived from the EXISTING, ordered nonfresh plan at 2450311a:
 // 73 checked-in .surql files (including the unrendered 055 template), 51 inline statements.
 // A release or plan change requires a newly reviewed upgrade policy, not an automatic re-pin.
-export const CERTIFIED_01396_PLAN_SHA256 = '3af8bfbb3c310fa0d15f73588d6599254be01272a661fd7190f9eec2e5dd926b';
+// 0.13.97 裁决：新增 077-feedback-triage-alert.surql（仅放宽 ops_alert.source 枚举）与其 schema_version 77
+// inline 登记，计划 126 个有序条目；哈希按与 0.13.96 相同的算法对完整有序计划独立复算后登记。
+export const CERTIFIED_01397_PLAN_SHA256 = '9e03db0993af5537e128ee00ab89830eb09621f8c8d692c0f63ef718de8e97e9';
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
-  if (release !== '0.13.96' || installed !== 76 || target !== 76) fail('current_schema_release_not_certified');
+  if (release !== '0.13.97' || installed !== 77 || target !== 77) fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
     if (!s.accessTemplate) return fail('current_schema_plan_not_certified');
@@ -203,7 +205,7 @@ export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: stri
     return [s.file, s.accessTemplate, s.vars ?? null];
   });
   const hash = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-  if (hash !== CERTIFIED_01396_PLAN_SHA256) fail('current_schema_plan_not_certified');
+  if (hash !== CERTIFIED_01397_PLAN_SHA256) fail('current_schema_plan_not_certified');
 }
 
 /** Build the effective catalog from the same ordered steps we actually execute. Index identities
