@@ -1,5 +1,5 @@
 import type { AnalyzeTurn } from '../../src/turn-analysis.ts';
-import { chatText, type Magpie } from './translate.ts';
+import { chatTextWithFallback, type Magpie } from './translate.ts';
 import { modelJson } from './model-json.ts';
 
 const SYSTEM = `你是派工复盘 agent。老板把一项任务派给了一名员工，员工交回了一次结果。读任务卡（做什么、可以用什么、如何验证）和这次结果，判断完成情况和员工接下来缺什么，并替老板起草下一条消息的开头一段。
@@ -19,5 +19,9 @@ export const ANALYSIS_TIMEOUT_MS = 40_000;
  * 缺省跟老板端的 MAGPIE_MODEL（与规划、补译同一个模型）；MAGPIE_ANALYSIS_MODEL 可单独指定。
  * 2026-11-15 实测同一条退回：auto/deepseek-v4.1-flash 4 次 2 到 9 秒全成，group/sck-haiku 4 次里 3 次超过 40 秒。
  */
-export const analyzeTurnWith = (config: Magpie, fetchImpl: typeof fetch = fetch, model: string = config.model): AnalyzeTurn => async input =>
-  modelJson(await chatText({ ...config, model }, [{ role: 'system', content: SYSTEM }, { role: 'user', content: JSON.stringify(input) }], fetchImpl, ANALYSIS_TIMEOUT_MS));
+export const analyzeTurnWith = (config: Magpie, fetchImpl: typeof fetch = fetch, model: string = config.model): AnalyzeTurn => async input => {
+  const response = await chatTextWithFallback({ ...config, model }, [{ role: 'system', content: SYSTEM }, { role: 'user', content: JSON.stringify(input) }], fetchImpl, ANALYSIS_TIMEOUT_MS);
+  const output = modelJson(response.text);
+  if (output && typeof output === 'object' && !Array.isArray(output)) (output as { fallbackUsed?: boolean }).fallbackUsed = response.fallback;
+  return output;
+};

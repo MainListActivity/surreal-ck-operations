@@ -1,13 +1,14 @@
 {
-  "version": "0.13.99",
-  "title": "magpie 推理模型适配：短任务快通道与截断失败识别",
+  "version": "0.13.100",
+  "title": "magpie 主模型超时回退：规划与完工分析自动回退一次并记录诊断",
   "changes": [
-    "翻译、笔记整理、反馈分类走快通道：MAGPIE_FAST_MODEL 可指定非推理模型，MAGPIE_FAST_REASONING_EFFORT 可透传推理档位，两者只作用短任务。",
-    "推理模型长度截断 content 为 null 时视为失败；需求规划超时 20s 升至 40s 与完工分析对齐。"
+    "规划与完工分析在主模型超时后自动回退到 MAGPIE_FALLBACK_MODEL 一次（可选，缺省不回退），非超时失败不回退。",
+    "需求行 planning_fallback 与 turn_analysis.fallback 记录是否走了回退，失败诊断含回退标记，供按真实回退率决策主模型方向。",
+    "译文服务超时与不可达在诊断中区分。"
   ],
   "impact": [
-    "MAGPIE_FAST_MODEL/MAGPIE_FAST_REASONING_EFFORT 缺省时行为与现状一致；规划与完工分析仍用主模型。"
+    "未配置 MAGPIE_FALLBACK_MODEL 时行为与现状一致；快通道（翻译/分类/笔记）不受影响。"
   ],
   "migration": "沿用 schema 077，无数据库变更。",
-  "rollback": "按 docs/company-upgrades.md 回退。"
+  "rollback": "按 docs/company-upgrades.md 回退；新增字段为 schemaless 附加字段，回退不影响存量行。"
 }

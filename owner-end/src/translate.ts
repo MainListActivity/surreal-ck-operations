@@ -36,8 +36,12 @@ export async function chatText(
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-  } catch {
-    throw new CompanyError('upstream_error', '译文服务不可达');
+  } catch (error) {
+    // 超时与其它网络失败分开：推理模型的挂起是超时，回退只针对它（见 chatTextWithFallback）。
+    const timedOut = error instanceof Error && error.name === 'TimeoutError';
+    const failure = new CompanyError('upstream_error', timedOut ? '译文服务超时' : '译文服务不可达');
+    if (timedOut) (failure as { timedOut?: boolean }).timedOut = true;
+    throw failure;
   }
   if (!response.ok) throw new CompanyError('upstream_error', `译文服务返回 ${response.status}`);
   let body: { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> };
@@ -56,6 +60,29 @@ export async function chatText(
     throw new CompanyError('upstream_error', '译文服务没有返回可用的译文');
   }
   return content.trim();
+}
+
+/** 主模型超时后回退一次（MAGPIE_FALLBACK_MODEL，可选）：只针对超时——间歇性挂起的推理模型
+ * 由非推理模型兜底；非超时失败（拒绝、限流、解析错误）语义不同，不回退。返回是否走了回退，
+ * 调用方把它写进诊断，之后按真实回退率决定主模型方向。回退自身失败时错误照常抛出并标记 fallbackAttempted。 */
+export async function chatTextWithFallback(
+  cfg: Magpie & { reasoningEffort?: string },
+  messages: Array<{ role: 'system' | 'user'; content: string }>,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 20_000,
+): Promise<{ text: string; fallback: boolean }> {
+  try {
+    return { text: await chatText(cfg, messages, fetchImpl, timeoutMs), fallback: false };
+  } catch (error) {
+    const timedOut = error instanceof CompanyError && (error as { timedOut?: boolean }).timedOut === true;
+    if (!timedOut || !cfg.fallbackModel || cfg.fallbackModel === cfg.model) throw error;
+    try {
+      return { text: await chatText({ ...cfg, model: cfg.fallbackModel }, messages, fetchImpl, timeoutMs), fallback: true };
+    } catch (fallbackError) {
+      if (fallbackError instanceof CompanyError) (fallbackError as { fallbackAttempted?: boolean }).fallbackAttempted = true;
+      throw fallbackError;
+    }
+  }
 }
 
 /** 把消息正文译成目标语言。文件名、路径、命令、代码与标识符保持原样。 */
