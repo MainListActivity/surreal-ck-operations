@@ -186,6 +186,11 @@ afterAll(async () => {
 
 run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；再次运行结果不变（幂等）', async () => {
   scope = { ns: MIGRATE_NS, db: DATABASE };
+  const pre = await rootSession(MIGRATE_NS);
+  await pre.query("DEFINE ACCESS unrelated ON DATABASE TYPE JWT ALGORITHM HS512 KEY 'fixture-only';");
+  await expect(runCompanyMigrate(configFor(MIGRATE_NS), {log:()=>{}})).rejects.toThrow('resources but no ownership marker');
+  expect((await pre.query('RETURN object::keys((INFO FOR DB).tables);'))[0]).toEqual([]);
+  await pre.query('REMOVE ACCESS unrelated ON DATABASE;');
   const firstLines: string[] = [];
   const first = await runCompanyMigrate(configFor(MIGRATE_NS), { log: line => firstLines.push(line) });
   expect(first.fresh).toBe(true);
@@ -257,7 +262,7 @@ run('055 渲染后：owner、runner、automation、gateway、migrator、viewer �
   for (const name of ACCESS_NAMES) expect(accesses[name]).toBeDefined();
 });
 
-run('0.7.0 遗留的 outbox 表与计数器：迁移到 062 后删除；再次迁移无错且行数不变', async () => {
+run('0.7.0 遗留的 outbox 表与计数器：没有注册前向迁移，保留数据并拒绝', async () => {
   scope = { ns: LEGACY_NS, db: DATABASE };
   await runCompanyMigrate(configFor(LEGACY_NS), { log: () => {} });
   await standInAccesses(LEGACY_NS);
@@ -270,22 +275,11 @@ run('0.7.0 遗留的 outbox 表与计数器：迁移到 062 后删除；再次�
     UPSERT company_meta:outbox_counter CONTENT { value: 1 };
     UPDATE company_meta:installation SET schema_version = 61;`);
 
-  const migrated = await runCompanyMigrate(configFor(LEGACY_NS), { log: () => {} });
-  expect(migrated.fresh).toBe(false);
-  await standInAccesses(LEGACY_NS);
-  const [info] = await admin.query<[Record<string, unknown>]>('INFO FOR DB;');
-  expect(Object.keys((info.tables ?? {}) as Record<string, unknown>)).not.toContain('outbox');
-  const [counter] = await admin.query<[unknown]>('SELECT * FROM ONLY company_meta:outbox_counter;');
-  expect(counter).toBeFalsy();
-  const [marker] = await admin.query<[Array<{ schema_version: number }>]>(
-    'SELECT schema_version FROM company_meta:installation;');
-  expect(marker?.[0]?.schema_version).toBe(CLOUD_SCHEMA_VERSION);
-  const before = await countRows(admin);
-
-  const again = await runCompanyMigrate(configFor(LEGACY_NS), { log: () => {} });
-  expect(again.fresh).toBe(false);
-  await standInAccesses(LEGACY_NS);
-  expect(await countRows(admin)).toEqual(before);
+  await expect(runCompanyMigrate(configFor(LEGACY_NS), {log:()=>{}})).rejects.toThrow('unmapped_schema_upgrade_manual_plan installed=61');
+  const [count,marker] = await admin.query('SELECT VALUE count() FROM outbox GROUP ALL; SELECT VALUE schema_version FROM ONLY company_meta:installation;');
+  expect(count).toEqual([1]); expect(marker).toBe(61);
+  await admin.query('DELETE company_meta:installation');
+  await expect(runCompanyMigrate(configFor(LEGACY_NS), {log:()=>{}})).rejects.toThrow('ownership marker mismatch');
 });
 
 run('cloud-bootstrap 对空库运行两次：初始编制写入一次，第二次行数不变', async () => {

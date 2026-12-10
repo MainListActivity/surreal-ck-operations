@@ -1,3 +1,4 @@
+import { isRetryableConflict } from 'surrealdb';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
@@ -223,8 +224,8 @@ export async function certified077(steps: MigrationStep[], query: MigrationQuery
     const out = await query(sql,v,s); field = Array.isArray(out) && out.length === 1 ? out[0] : undefined; return out;
   }, {...options, phase:'preflight'});
   if (field !== SOURCE_077 && (installed !== 76 || field !== SOURCE_075)) fail('ops_alert_source_definition_drift');
-  if (installed === 77) return;
-  // One implicit transaction; recheck both inputs inside the write to avoid a preflight race.
+  if (installed === 77) { options.log?.('migration status=current_marker_verified_readonly schema_version=77'); return; }
+  // One explicit transaction in one pinned request; neither its body nor COMMIT travels separately.
   const ddl = migrationStatements(steps[steps.length-2]!.sql)[0]!;
   const sql = `IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 76 {
     IF (INFO FOR TABLE ops_alert).fields.source = $old { ${ddl}; };
@@ -232,7 +233,26 @@ export async function certified077(steps: MigrationStep[], query: MigrationQuery
     UPDATE company_meta:installation SET schema_version = 77 WHERE schema_version = 76;
     IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) != 77 { THROW 'marker_drift'; };
   } ELSE { THROW 'marker_drift'; };`;
-  await runMigrationFile('077-feedback-triage-alert.surql', sql, query, {...options, vars:{old:SOURCE_075,next:SOURCE_077}});
+  const submit: MigrationQuery = async (statement, vars, signal) => {
+    for (let attempt=0;;attempt++) {
+      signal?.throwIfAborted();
+      try { return await query('BEGIN TRANSACTION;\n'+statement+'\nCOMMIT TRANSACTION;', vars, signal); }
+      catch (err) {
+        if (attempt >= 2 || !isRetryableConflict(err) || signal?.aborted) throw err;
+        options.log?.('migration delta=076_to_077 retry=definitive_transaction_conflict attempt='+(attempt+2));
+        await new Promise(r => setTimeout(r, [50,150][attempt]));
+      }
+    }
+  };
+  await runMigrationFile('077-feedback-triage-alert.surql', sql, submit, {...options, vars:{old:SOURCE_075,next:SOURCE_077}});
+  for (const [statement, expected] of [[FIELD_INFO,SOURCE_077], ['SELECT VALUE schema_version FROM ONLY company_meta:installation;',77]] as const) {
+    await runMigrationFile('inline-0', statement, async (q,v,s) => {
+      const raw = await query(q,v,s);
+      if (!Array.isArray(raw) || raw.length !== 1 || raw[0] !== expected) fail('committed_state_readback_mismatch');
+      return raw;
+    }, {...options,phase:'preflight'});
+  }
+  options.log?.('migration delta=076_to_077 status=verified schema_version=77');
 }
 
 /** Build the effective catalog from the same ordered steps we actually execute. Index identities
@@ -301,25 +321,7 @@ export async function verifyCurrentSchemaReadOnly(steps: MigrationStep[], query:
     + ' required_tables=' + requiredTables.length + ' mutation_statements=0');
 }
 
-export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & (
-  { mode: 'local' | 'fresh' } | { mode: 'upgrade'; installedOlderSchema: number }
-)): Promise<void> {
-  if (!options || !['local','fresh','upgrade'].includes(options.mode)) return fail('missing_explicit_migration_mode');
-  if (options.mode === 'upgrade') {
-    if (!Number.isSafeInteger(options.installedOlderSchema) || options.installedOlderSchema < 1) return fail('invalid_upgrade_marker');
-    const removedBefore = new Set<string>();
-    for (const step of steps) {
-      const fileVersion = /^([0-9]{3})-/.exec(step.file)?.[1];
-      if (!fileVersion || Number(fileVersion) > options.installedOlderSchema) continue;
-      for (const stmt of migrationStatements(step.sql)) {
-        const m = /^REMOVE\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*)$/i.exec(stmt);
-        if (m) removedBefore.add(m[1]);
-      }
-    }
-    if (removedBefore.size) {
-      const names = await tableNames(query, options);
-      for (const name of removedBefore) if (names.includes(name)) fail('previously_retired_table_manual_plan table=' + name);
-    }
-  }
+export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & { mode:'fresh' }): Promise<void> {
+  if (options?.mode !== 'fresh') return fail('bootstrap_requires_pristine_database');
   for (const step of steps) await runMigrationFile(step.file, step.sql, query, { ...options, vars: step.vars });
 }
