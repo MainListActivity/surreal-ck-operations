@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Surreal } from 'surrealdb';
 import { connectDb, type DbTarget } from '../../src/db-connection.ts';
-import { runMigrationFile } from '../../src/schema-migration.ts';
+import { runMigrationFile, runMigrationPlan, type MigrationStep } from '../../src/schema-migration.ts';
 
 const ip = process.env.FIXTURE_CONTAINER_IP;
 assert(process.env.GITHUB_ACTIONS === 'true' && ip === '127.0.0.1', 'only run in disposable CI via the companion script');
@@ -103,7 +103,53 @@ try {
   );
   assert.equal(rejected, 0, 'drift must fail before trying any index DDL');
   assert.deepEqual(await snapshot(), baseline, 'schema and synthetic row counts unchanged');
+  // Marker is current, but live goal data remains from the retired 003/006 -> 052 history.
+  // These synthetic setup writes, just like the final independent readback, are outside the plan.
+  await db.query('DEFINE TABLE goal SCHEMALESS; DEFINE INDEX goal_state ON goal FIELDS state;');
+  await db.query("CREATE goal:keep SET state = 'legacy', n = 41;");
+  await db.query("DEFINE TABLE company_meta SCHEMALESS; CREATE company_meta:installation SET schema_version = 76;");
+  const marker = async () => (await db.query<[{ schema_version: number }[]]>('SELECT schema_version FROM company_meta:installation;'))[0];
+  const goalRows = async () => (await db.query('SELECT state, n FROM goal ORDER BY n;'))[0];
+  const goalIndexes = async () => (await db.query('RETURN (INFO FOR TABLE goal).indexes;'))[0];
+  const goalBefore = { rows: await goalRows(), indexes: await goalIndexes() };
+  assert.deepEqual(goalBefore.rows, [{ state: 'legacy', n: 41 }]);
+  const beforeMarker = await marker();
+  assert.deepEqual(beforeMarker, [{ schema_version: 76 }]);
+  const runCurrent = async (mode: 'match' | 'drift' | 'missing') => {
+    const steps: MigrationStep[] = [
+      { file: '003-workforce.surql', sql: 'DEFINE TABLE IF NOT EXISTS goal SCHEMALESS; DEFINE TABLE IF NOT EXISTS task SCHEMALESS;' },
+      { file: '006-flow.surql', sql: "DEFINE INDEX IF NOT EXISTS goal_state ON goal FIELDS state; UPDATE goal SET n = 999;" },
+      { file: '052-task-routes.surql', sql: 'REMOVE TABLE IF EXISTS goal;' },
+      { file: '066-agent-activity.surql', sql: mode === 'missing'
+        ? 'DEFINE INDEX IF NOT EXISTS ci_required_missing ON task FIELDS state;'
+        : mode === 'drift' ? 'DEFINE INDEX IF NOT EXISTS runtime_execution_turn ON task FIELDS state;'
+        : drift.sql },
+    ];
+    let taskIndexReads = 0, rejectedAttempts = 0;
+    const onlyMetadata = async (sql: string, vars?: Record<string, unknown>) => {
+      if (sql === 'RETURN (INFO FOR TABLE task).indexes;') ++taskIndexReads;
+      else if (sql !== 'RETURN object::keys((INFO FOR DB).tables);') {
+        ++rejectedAttempts;
+        throw new Error('current-version verification attempted a non-allowlisted statement');
+      }
+      return await db.query(sql, vars);
+    };
+    const run = runMigrationPlan(steps, onlyMetadata, {
+      currentSchema: beforeMarker[0].schema_version === 76, timeoutMs: 10_000,
+    });
+    if (mode === 'match') await run;
+    else await assert.rejects(run, mode === 'missing' ? /historical_index_missing_manual_plan/ : /index_drift/);
+    assert(taskIndexReads > 0, 'must read active index metadata, not merely return');
+    assert.equal(rejectedAttempts, 0, 'current plan must not even attempt historical DDL or DML');
+    assert.deepEqual({ rows: await goalRows(), indexes: await goalIndexes() }, goalBefore, 'legacy goal row and index survived');
+    assert.deepEqual(await marker(), beforeMarker, 'current marker unchanged');
+    assert.deepEqual(await snapshot(), baseline, 'active indexes and row counts unchanged');
+  };
+  await runCurrent('match');
+  await runCurrent('drift');
+  await runCurrent('missing');
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
+    currentPlan: { legacyGoalPreserved: true, activeMatch: true, driftBlocked: true, missingBlocked: true, mutationAttempts: 0 },
     rowCounts: tables, freshCreates, matchingSkipped: 4, driftBlocked: true, indexDdlsDuringReplay: 0, metadataReads: reads,
     scope: 'safe migration on existing indexes only; not a reproduction of the old stall' }));
 } finally {
