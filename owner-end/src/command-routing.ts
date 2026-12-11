@@ -11,6 +11,8 @@ export const BACKEND_OWNER_COMMANDS: ReadonlySet<string> = new Set([
   'guard.list',
   // 译文（magpie）
   'translate.preview', 'translate.message',
+  // Document review needs the scoped service, never browser direct DB access.
+  'docs.list_drafts', 'docs.publish', 'docs.retract',
   // Cloudflare
   'cf.api',
   // 保存或放行前要补译的消息命令

@@ -10,6 +10,7 @@ const READ_ONLY = new Set([
   'idp.status',
   'idp.user.list_agents',
   'cmd.catalog',
+  'docs.list_drafts',
   'requirement.execution',
 ]);
 const READ_SUFFIX = /\.(list|get|detail|preview|plan|consolidations|records)$/;

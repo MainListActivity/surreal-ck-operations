@@ -40,6 +40,7 @@ describe('命令目录的内容', () => {
     const local = [
       'db.read', 'db.write', 'cf.api', 'ops.job.list', 'ops.job.get', 'audit.list', 'cmd.catalog', 'owner.settings.get', 'owner.settings.set',
       'message.edit', 'message.edit_rendered', 'message.release', 'message.send', 'host.exec',
+      'docs.list_drafts', 'docs.publish', 'docs.retract',
     ];
     const known = new Set([
       ...ITERATION_COMMANDS, ...OWNER_API_COMMANDS, ...RUNNER_ONLY_COMMANDS, ...IDENTITY_COMMANDS, ...POLICY_COMMANDS, ...TRANSLATE_COMMANDS, ...local,
@@ -80,7 +81,7 @@ describe('命令目录按身份过滤', () => {
   test('写死仅老板的命令（agent.*、guard.*、def.*、db.write）员工看不到', async () => {
     const names = namesOf(await agentView());
     const hard = COMMAND_CATALOG.map((spec) => spec.command).filter((command) => HARD_OWNER_ONLY.some((pattern) => matchesCommand(pattern, command)));
-    expect(hard).toEqual(expect.arrayContaining(['guard.list', 'agent.policy.set', 'def.ensure', 'db.write']));
+    expect(hard).toEqual(expect.arrayContaining(['guard.list', 'agent.policy.set', 'def.ensure', 'db.write', 'docs.list_drafts', 'docs.publish', 'docs.retract']));
     for (const command of hard) {
       expect(names).not.toContain(command);
     }

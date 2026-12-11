@@ -20,6 +20,11 @@ import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts'
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
+import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
+import { documentAudit, documentAuditName } from './docs-audit.ts';
+import { requireDocsGrant } from '../../src/knowledge/docs-access.ts';
+import { docsCall } from './knowledge/docs-call.ts';
+import type { InternalDocs } from './knowledge/docs-service.ts';
 import { auditSummary } from './audit.ts';
 import { ALGORITHMS, jwksFor } from './auth/jwt.ts';
 import type { Sessions } from './db.ts';
@@ -78,6 +83,7 @@ export async function verifyMcpToken(
 
 export interface McpDeps {
   cfg: Config;
+  docs?: InternalDocs;
   sessions: Sessions;
   keys?: JWTVerifyGetKey;
   now?: () => Date;
@@ -382,6 +388,12 @@ function guard<T extends Record<string, unknown>>(
   run: (args: T) => Promise<{ actor: string; task?: string; value: unknown }>,
 ) {
   return async (args: T) => {
+    if (documentAuditName(name)) {
+      try {
+        return toolSuccess(await documentAudit(name, 'agent', `mcp:${ctx.token.sub}`,
+          row => persistDocsAttemptOrOutcome(ctx.db, row), async () => (await run(args)).value));
+      } catch (error) { return toolError(error); }
+    }
     try {
       const { actor, task, value } = await run(args);
       await auditCall(ctx, { actor, task, command: name, args, outcome: 'ok', result: value });
@@ -733,6 +745,30 @@ function buildServer(ctx: ToolContext): McpServer {
       return { actor: employee, task: taskId, value: { recorded: true, kind: 'block' } };
     }),
   );
+
+  const docs = ctx.deps.docs;
+  if (docs && ctx.deps.cfg.docsGrants?.length) {
+    // Lenient protocol field types keep user data out of generated validation failures;
+    // the audited service applies strict shapes, bounds and fixed errors before any I/O.
+    const tools = [
+      { name: 'docs_search', fields: ['query', 'limit'], description: 'Search current published internal documents by keywords.', run: docs.search.bind(docs) },
+      { name: 'docs_get', fields: ['docId'], description: 'Read a current published document by ID.', run: docs.get.bind(docs) },
+      { name: 'docs_put', fields: ['docId', 'baseVersion', 'ledger', 'title', 'body', 'requestKey'], description: 'Submit an internal decision or dispatch draft for owner review.', run: docs.put.bind(docs) },
+    ] as const;
+    for (const tool of tools) {
+      const shape = Object.fromEntries(tool.fields.map(field => [field, z.unknown().optional()]));
+      server.registerTool(tool.name, {
+        description: tool.description, inputSchema: z.object(shape).passthrough(),
+      }, guard<Record<string, unknown>>(ctx, `mcp.${tool.name}`, async args => {
+        const principal = await principalOf(ctx);
+        const grant = requireDocsGrant(ctx.deps.cfg.docsGrants ?? [], ctx.token.sub, principal);
+        const value = await docsCall<unknown>(() => tool.run({
+          subject: grant.sub, registered: true, allowed: true,
+        }, args));
+        return { actor: `mcp:${grant.sub}`, value };
+      }));
+    }
+  }
 
   return server;
 }

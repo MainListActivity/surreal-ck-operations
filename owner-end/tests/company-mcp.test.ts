@@ -37,7 +37,10 @@ interface DbShape {
 }
 
 function mcpDb(shape: DbShape) {
+  const docsReceipts=new Map<string,unknown>();
   const { db, calls } = fakeDb((sql, vars) => {
+    if(sql.startsWith('CREATE $rid CONTENT $ev')){docsReceipts.set(String(vars.rid),vars.ev);return [];}
+    if(sql.includes('summary, reason FROM $rid'))return docsReceipts.has(String(vars.rid))?[docsReceipts.get(String(vars.rid))]:[];
     if (sql.includes('FROM $record') && sql.includes('principals')) return [{ principals: shape.principals ?? [] }];
     if (sql.includes('SET dot_accept = $accept')) {
       if (!shape.task || shape.task.dot_accept) return [];
@@ -81,7 +84,7 @@ function mcpDb(shape: DbShape) {
 }
 
 function deps(db: Surreal, extra: Partial<McpDeps> = {}): McpDeps {
-  return { cfg, sessions: fakeSessions(db), keys: KEY.keys, now: () => NOW, waitMs: 0, ...extra };
+  return { cfg, sessions: fakeSessions(db), keys: extra.keys ?? KEY.keys, now: () => NOW, waitMs: 0, ...extra };
 }
 
 let KEY: KeyFixture;
@@ -620,4 +623,34 @@ describe('D64 专属主体与接单屏障',()=>{
     const audits=JSON.stringify(calls.filter(c=>c.sql.includes('CREATE ops_audit')));
     expect(audits).not.toContain(offer);expect(audits).not.toContain(String(roundHandle));
   });
+});
+
+test('dormant docs tools require a grant and live subject, not a task lease; private text never reaches audit', async () => {
+  const fixture = await keyFixture();
+  const key = await signToken(fixture, { sub: SUB, ac: 'agent', scope: 'openid company.work' }, { audience: RESOURCE });
+  const { db, calls } = mcpDb({ principals: [PRINCIPAL] });
+  const seen: unknown[] = [];
+  const query = 'synthetic-query-sentinel';
+  const title = 'synthetic-result-sentinel';
+  const docs = {
+    search: async (principal: unknown, args: unknown) => { seen.push([principal, args]); return { hits: [{ title }] }; },
+    get: async () => ({ body: 'synthetic-body-sentinel' }),
+    put: async () => { throw new Error('synthetic-raw-error-sentinel'); },
+  } as unknown as NonNullable<McpDeps['docs']>;
+  const noGrant = resultOf((await callTool(key, db, 'docs_search', { query }, { docs, keys: fixture.keys })).body);
+  expect(noGrant?.isError).toBe(true);
+  expect(seen).toHaveLength(0);
+  const allowed = { ...cfg, docsGrants: [{ sub: SUB, provider: PRINCIPAL.providers[0]! }] };
+  const ok = resultOf((await callTool(key, db, 'docs_search', { query }, { docs, cfg: allowed, keys: fixture.keys })).body);
+  expect(ok?.structuredContent).toEqual({ hits: [{ title }] });
+  expect(seen).toHaveLength(1);
+  const missing = mcpDb({ principals: [] });
+  const denied = resultOf((await callTool(key, missing.db, 'docs_search', { query }, { docs, cfg: allowed, keys: fixture.keys })).body);
+  expect(denied?.structuredContent).toMatchObject({ error: { code: 'forbidden' } });
+  const failed = resultOf((await callTool(key, db, 'docs_put', { body: 'synthetic-draft-sentinel' }, { docs, cfg: allowed, keys: fixture.keys })).body);
+  expect(failed?.structuredContent).toMatchObject({ error: { code: 'unavailable' } });
+  expect(calls.some(c => c.sql.includes('CREATE $rid CONTENT $ev') && String(c.vars.rid).startsWith('ops_audit:'))).toBe(true);
+  for (const marker of [query, title, 'synthetic-draft-sentinel', 'synthetic-raw-error-sentinel', key]) {
+    expect(JSON.stringify([calls, missing.calls])).not.toContain(marker);
+  }
 });
