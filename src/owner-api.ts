@@ -31,7 +31,7 @@ import { hostIOOrUndefined } from './host-io.ts';
 import { planMessage, readMessageChains } from './message-chain.ts';
 import type { AgentAction, AgentActivity } from './agent-activity.ts';
 import { redactSecrets } from './ops/redact.ts';
-import { COMPANY_LANDSCAPE } from './landscape.ts';
+import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { observationRecordId } from './landscape-report.ts';
@@ -372,17 +372,18 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     // 登记表 + 最近一次实机核对（company_meta:⟨landscape_observed:<hostId>⟩）。host 过滤只看该主机的服务与观测。
     case 'landscape.get': {
       const host = optionalText(input.host);
-      if (host && !COMPANY_LANDSCAPE.hosts.some((item) => item.id === host)) {
+      const landscape = deploymentLandscape();
+      if (host && !landscape.hosts.some((item) => item.id === host)) {
         throw new CompanyError('invalid', `host invalid: ${host}`);
       }
       const [rows] = await db.query<[Array<Record<string, unknown>>]>(
         'SELECT * FROM company_meta WHERE id IN $ids;',
-        { ids: COMPANY_LANDSCAPE.hosts.map((item) => observationRecordId(item.id)) });
+        { ids: landscape.hosts.map((item) => observationRecordId(item.id)) });
       const observations = (rows ?? []).filter((row) => !host || row.host === host);
       return {
         landscape: host
-          ? { ...COMPANY_LANDSCAPE, services: COMPANY_LANDSCAPE.services.filter((service) => service.host === host) }
-          : COMPANY_LANDSCAPE,
+          ? { ...landscape, services: landscape.services.filter((service) => service.host === host) }
+          : landscape,
         observations,
       };
     }

@@ -23,6 +23,8 @@ jobs:
           zsh --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - name: Check public release members
+        run: bun scripts/release-package.ts --out "$RUNNER_TEMP/filename-gate"
       - run: pnpm test:bridge
       - run: pnpm test:service
       - run: pnpm install --frozen-lockfile
@@ -80,6 +82,10 @@ jobs:
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: 打包执行端发行资产
+        run: |
+          set -eu
+          bun scripts/release-package.ts --out "$RUNNER_TEMP/dist" --verify-install
       - name: 准备服务目录与迁移凭证
         env:
           MIGRATOR_CLIENT_SECRET: ${{ secrets.MIGRATOR_CLIENT_SECRET }}
@@ -99,10 +105,6 @@ jobs:
         run: |
           set -eu
           bun scripts/company-migrate.ts
-      - name: 打包执行端发行资产
-        run: |
-          set -eu
-          bun scripts/release-package.ts --out "$RUNNER_TEMP/dist" --verify-install
       - name: 发布 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

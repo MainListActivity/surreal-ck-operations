@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { RecordId, type Surreal } from 'surrealdb';
 import { audit, decide } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
-import { COMPANY_LANDSCAPE } from '../../src/landscape.ts';
+import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
@@ -446,7 +446,7 @@ async function taskContextValue(ctx: ToolContext, task: TaskRow, taskId: string)
     latestEvidence(ctx.db, taskId, ['submit', 'owner_submit']),
   ]);
   const projectProfile = projectId ? projectProfileOf(await new ProjectStore(ctx.db).get(projectId)) : undefined;
-  const repo = projectId ? COMPANY_LANDSCAPE.repos.find((item) => item.project === projectId) : undefined;
+  const repo = projectId ? optionalDeploymentLandscape()?.repos.find((item) => item.project === projectId) : undefined;
   const evidenceText = (value: unknown): unknown =>
     typeof value === 'string' ? clip(redactText(value), 4000) : value;
   const value: Record<string, unknown> = {
