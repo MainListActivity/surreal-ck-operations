@@ -64,6 +64,7 @@ function configFor(): DatabaseConfig {
     namespace: NS,
     database: DATABASE,
     companyJwksUrl: `${idpIssuer}/jwks.json`,
+    ownerSubjects: ["owner-1"],
     companyIssuer: idpIssuer,
     cloud: {
       idpIssuer,

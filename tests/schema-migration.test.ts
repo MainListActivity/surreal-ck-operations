@@ -159,7 +159,7 @@ test('有旧表时不能掩盖存活索引缺失、漂移、发布所需表缺�
 });
 
 test('0.13.97 的固定 077 证书覆盖真实 126 个有序条目，不是动态自签；任何文件或 inline DML 更改须新裁决', () => {
-  const configured = buildCompanySchemaPlan(false, {companyJwksUrl:'https://fixture.invalid/jwks', companyIssuer:'fixture-issuer'});
+  const configured = buildCompanySchemaPlan(false, {companyJwksUrl:'https://fixture.invalid/jwks', companyIssuer:'fixture-issuer', ownerSubjects:['fixture-owner']});
   const unconfigured = buildCompanySchemaPlan(false, {});
   expect(configured).toHaveLength(126);
   for (const release of ['0.13.97', '0.13.98', '0.13.99', '0.13.100', '0.13.101', '0.13.102']) {

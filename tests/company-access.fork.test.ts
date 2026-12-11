@@ -88,7 +88,8 @@ beforeAll(async () => {
   // 测试替身：与生产同一份 055，只把 JWKS 地址换成共享密钥（生产里由 bootstrap 用 COMPANY_JWKS_URL 渲染）。
   const access = readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8')
     .replaceAll("URL '{{COMPANY_JWKS_URL}}'", `ALGORITHM HS512 KEY '${SECRET}'`)
-    .replaceAll('{{COMPANY_ISSUER}}', ISS);
+    .replaceAll('{{COMPANY_ISSUER}}', ISS)
+    .replaceAll('{{OWNER_SUBJECTS}}', "['owner-1']");
   await company.db.query(access);
 });
 
@@ -285,7 +286,7 @@ run('bootstrap 本机模式：不应用 055 JWT，仅定义 075 RECORD access，
 run('bootstrap 公司模式应用 055：三种访问方式按 JWKS 地址定义；JWKS 不可达不影响 bootstrap，重放后生效', async () => {
   const jwks = 'http://127.0.0.1:9/.well-known/jwks.json';
   const first = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
-    companyJwksUrl: jwks, companyIssuer: ISS });
+    companyJwksUrl: jwks, companyIssuer: ISS, ownerSubjects: ["owner-1"] });
   await first.connect();
   try {
     await first.bootstrap();
@@ -297,7 +298,7 @@ run('bootstrap 公司模式应用 055：三种访问方式按 JWKS 地址定义�
   }
   const rotated = 'https://ma-next.example.test';
   const second = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
-    companyJwksUrl: jwks, companyIssuer: rotated });
+    companyJwksUrl: jwks, companyIssuer: rotated, ownerSubjects: ["owner-1"] });
   await second.connect();
   try {
     await second.bootstrap();
@@ -306,6 +307,33 @@ run('bootstrap 公司模式应用 055：三种访问方式按 JWKS 地址定义�
   } finally {
     await second.close();
   }
+});
+
+run('owner ACCESS 名单（真实 fork 认证路径）：名单内 sub 放行，名单外同签发方同 ac=owner 也拒', async () => {
+  // 夹具把 {{OWNER_SUBJECTS}} 渲染为 ['owner-1']。这是本 P0 的核心事实：
+  // 误签的 ac=owner 票据（sub 不在名单）即使签发方正确，也不能认证进库当 Owner。
+  const inside = await session(tokenFor('owner', 'owner-1'));
+  expect(await inside.query('RETURN true;')).toBeDefined();
+  await rejects(session(tokenFor('owner', 'service-account')), '老板身份不在部署名单内');
+  await rejects(session(tokenFor('owner', '')), '老板身份不在部署名单内');
+  // 对照：签发方错误仍旧拒（原有约束不被名单改动破坏）
+  const wrongIss = sign({ iss: 'https://evil.example.test', ns: NS, db: DATABASE, ac: 'owner', rl: ['Owner'], sub: 'owner-1',
+    iat: nowSec(), nbf: nowSec(), exp: nowSec() + 600 });
+  await rejects(session(wrongIss), '令牌签发方不属于公司库');
+});
+
+run('owner ACCESS 名单（库内事实）：INFO 回读定义含名单约束且为单行可重放', async () => {
+  const [info] = await company.db.query<[{ accesses: Record<string, string> }]>('INFO FOR DB;');
+  const owner = info.accesses.owner;
+  expect(owner).toContain('NOTINSIDE');
+  expect(owner).toContain("'owner-1'");
+  expect(owner).toContain('老板身份不在部署名单内');
+  // OVERWRITE 重放幂等：同一条语句再次执行不报错（每次 bootstrap 都会重放）
+  const access = readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8')
+    .replaceAll("URL '{{COMPANY_JWKS_URL}}'", `ALGORITHM HS512 KEY '${SECRET}'`)
+    .replaceAll('{{COMPANY_ISSUER}}', ISS)
+    .replaceAll('{{OWNER_SUBJECTS}}', "['owner-1']");
+  await company.db.query(access);
 });
 
 run('命令守卫（库内事实）：老板直接放行；员工凭有效租约放行，租约过期或缺失即拒', async () => {

@@ -12,6 +12,9 @@ export interface DatabaseConfig {
   companyJwksUrl?: string;
   /** 公司库 JWT 访问（055）：令牌 iss 必须等于它。 */
   companyIssuer?: string;
+  /** 老板主体名单（055 owner ACCESS 与老板端共用同一份）：sub 精确匹配。
+   * 公司库访问方式渲染时缺失或为空即拒绝启动（fail-closed）——误签的 ac=owner 票据不能直连当 Owner。 */
+  ownerSubjects?: string[];
   /** 云端执行端：令牌模式登录。生产路径必定有它；只有测试的 root 连接没有。 */
   cloud?: CloudConfig;
 }
@@ -98,6 +101,12 @@ export function loadDatabaseConfig(): DatabaseConfig {
   const fromFile = readProductEnv();
   const company = readCompanyEnv();
   const lookup = (name: string): string | undefined => process.env[name] || company[name] || fromFile[name] || undefined;
+  // OWNER_SUBJECTS：逗号分隔，去空白忽略空项；未设置返回 undefined（与缺失同义，由消费方 fail-closed）。
+  const ownerSubjectsOf = (): string[] | undefined => {
+    const raw = lookup('OWNER_SUBJECTS');
+    if (raw === undefined) return undefined;
+    return raw.split(',').map((item) => item.trim()).filter((item) => item.length > 0);
+  };
   const get = (name: string): string => {
     const value = lookup(name);
     if (!value) throw new Error(`Missing ${name}`);
@@ -133,6 +142,7 @@ export function loadDatabaseConfig(): DatabaseConfig {
       database,
       companyJwksUrl: lookup('COMPANY_JWKS_URL') ?? `${idpIssuer}/jwks.json`,
       companyIssuer: lookup('COMPANY_ISSUER') ?? idpIssuer,
+      ownerSubjects: ownerSubjectsOf(),
       cloud: {
         idpIssuer,
         runnerClientId: lookup('RUNNER_CLIENT_ID'),
@@ -153,6 +163,7 @@ export function loadDatabaseConfig(): DatabaseConfig {
     database,
     companyJwksUrl: lookup('COMPANY_JWKS_URL'),
     companyIssuer: lookup('COMPANY_ISSUER'),
+    ownerSubjects: ownerSubjectsOf(),
   };
 }
 

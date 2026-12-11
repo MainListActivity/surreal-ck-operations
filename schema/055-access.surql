@@ -4,9 +4,9 @@
 -- 令牌约定：必须带 ac=<访问方式名>、ns、db；rl 为数组（如 ["Editor"]）；身份用 sub，不能带 id / ID（fork 会把它当成记录用户并拒绝）。
 -- 系统用户（rl）不受表 PERMISSIONS 约束，所以字段守卫用 EVENT：事件里 $access 可用，THROW 会回滚整条语句。
 
-DEFINE ACCESS OVERWRITE owner ON DATABASE TYPE JWT URL '{{COMPANY_JWKS_URL}}'
-  AUTHENTICATE { IF $token.iss != '{{COMPANY_ISSUER}}' { THROW '令牌签发方不属于公司库' } }
-  DURATION FOR SESSION 15m;
+-- owner 必须是单行：surreal CLI 按行拆语句，多行块会被截断成残缺定义。
+-- {{OWNER_SUBJECTS}} 渲染为 sub 字面量数组；空数组时 NOTINSIDE 恒真、THROW 全拒（fail-closed）。
+DEFINE ACCESS OVERWRITE owner ON DATABASE TYPE JWT URL '{{COMPANY_JWKS_URL}}' AUTHENTICATE { IF $token.iss != '{{COMPANY_ISSUER}}' { THROW '令牌签发方不属于公司库' }; IF $token.sub NOTINSIDE {{OWNER_SUBJECTS}} { THROW '老板身份不在部署名单内' }; } DURATION FOR SESSION 15m;
 
 DEFINE ACCESS OVERWRITE runner ON DATABASE TYPE JWT URL '{{COMPANY_JWKS_URL}}'
   AUTHENTICATE { IF $token.iss != '{{COMPANY_ISSUER}}' { THROW '令牌签发方不属于公司库' } }

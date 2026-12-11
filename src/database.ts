@@ -23,14 +23,22 @@ const loadSchema = (file: string) =>
  * 把 055 的占位符换成公司库的 JWKS 地址与签发方。两个值都不许含引号、反斜杠或空白（JWKS 必须是 http(s)），
  * 免得配置值拼进 SurrealQL 后改写语句；错误信息不回显配置值。
  */
-export function renderCompanyAccess(schema: string, jwksUrl: string, issuer: string): string {
+export function renderCompanyAccess(schema: string, jwksUrl: string, issuer: string, ownerSubjects: readonly string[] | undefined): string {
   if (!/^https?:\/\/[^'"\\\s]+$/.test(jwksUrl)) throw new Error('COMPANY_JWKS_URL 必须是 http(s) 地址，且不含引号、反斜杠或空白');
   if (!/^[^'"\\\s]+$/.test(issuer)) throw new Error('COMPANY_ISSUER 不能含引号、反斜杠或空白');
-  return schema.replaceAll('{{COMPANY_JWKS_URL}}', () => jwksUrl).replaceAll('{{COMPANY_ISSUER}}', () => issuer);
+  // 老板名单缺失或为空 = 拒绝启动（fail-closed），绝不在公司库写出宽松的 owner 访问定义。
+  // 空数组即使被渲染出来，055 的 NOTINSIDE 也恒真全拒——但这是库内双保险，不是放行空配置的理由。
+  if (!ownerSubjects || ownerSubjects.length === 0) throw new Error('OWNER_SUBJECTS 未配置或为空：拒绝应用公司库访问方式（先填名单，再上代码）');
+  const subjects = ownerSubjects.map((sub) => {
+    if (!/^[^'"\\\s,]+$/.test(sub)) throw new Error('OWNER_SUBJECTS 含非法字符（引号、反斜杠或空白）');
+    return `'${sub}'`;
+  });
+  return schema.replaceAll('{{COMPANY_JWKS_URL}}', () => jwksUrl).replaceAll('{{COMPANY_ISSUER}}', () => issuer)
+    .replaceAll('{{OWNER_SUBJECTS}}', () => `[${subjects.join(', ')}]`);
 }
 
 // Pure plan builder: the certificate covers the actual ordered entries, not just the schema number.
-export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConfig, 'companyJwksUrl' | 'companyIssuer'>): MigrationStep[] {
+export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConfig, 'companyJwksUrl' | 'companyIssuer' | 'ownerSubjects'>): MigrationStep[] {
   let inline = 0;
   const steps: MigrationStep[] = [];
   const exec = (sql: string, vars?: Record<string, unknown>) => {
@@ -40,7 +48,7 @@ export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConf
     const source = loadSchema(name);
     steps.push({ file: name, sql: render ? render(source) : source,
       ...(name === '055-access.surql' ? { accessTemplate: source,
-        ...(config.companyJwksUrl && config.companyIssuer ? { accessRendering: { jwksUrl: config.companyJwksUrl, issuer: config.companyIssuer } } : {}) } : {}) });
+        ...(config.companyJwksUrl && config.companyIssuer ? { accessRendering: { jwksUrl: config.companyJwksUrl, issuer: config.companyIssuer, ownerSubjects: config.ownerSubjects } } : {}) } : {}) });
   };
   file('001-control.surql');
   if (fresh) {
@@ -175,7 +183,7 @@ export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConf
   // 055 只新增访问方式与事件、不新增表，所以不推进 schema_version。
   const { companyJwksUrl, companyIssuer } = config;
   if (companyJwksUrl && companyIssuer) {
-    file('055-access.surql', source => renderCompanyAccess(source, companyJwksUrl, companyIssuer));
+    file('055-access.surql', source => renderCompanyAccess(source, companyJwksUrl, companyIssuer, config.ownerSubjects));
   } else {
     file('055-access.surql', () => ''); // Unrendered template is still part of the release certificate.
     console.log('跳过公司库访问方式（055）：未同时配置 COMPANY_JWKS_URL 与 COMPANY_ISSUER，保持本机访问');
@@ -728,6 +736,11 @@ export class CompanyDatabase {
         throw new Error('unmapped_schema_upgrade_manual_plan installed=' + version + ' target=' + CLOUD_SCHEMA_VERSION);
       }
       await route.apply(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
+      // 055 访问方式在每次迁移/ bootstrap 都重放（DEFINE ACCESS OVERWRITE 幂等，不触碰表结构与 schema_version）：
+      // 签发方轮换与老板名单收紧随配置演进生效；核验证书在前，重放只在全部核验通过后执行。
+      // 本机模式 055 渲染为空（无语句），重放自然为空操作。
+      const accessStep = steps.find((step) => step.file === '055-access.surql');
+      if (accessStep?.sql.trim()) await runMigrationFile(accessStep.file, accessStep.sql, query, { log });
       return;
     }
     await runMigrationPlan(steps, query, { log, mode:'fresh' });
