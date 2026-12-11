@@ -283,6 +283,12 @@ run('bootstrap 本机模式：不应用 055 JWT，仅定义 075 RECORD access，
   }
 });
 
+/** 渲染 055 并取 owner 单行（可换名单/签发方做负例）。 */
+function ownerLine(jwks: string, issuer: string, subjects: string[]): string {
+  const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwks, issuer, subjects);
+  return rendered.split('\n').find((line) => line.includes('DEFINE ACCESS OVERWRITE owner'))!;
+}
+
 run('bootstrap 公司模式应用 055；已装机路径只读核验 owner 收紧：一致放行、轮换与宽松残留都拒绝启动', async () => {
   const jwks = 'http://127.0.0.1:9/.well-known/jwks.json';
   const cfg = (issuer: string) => ({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
@@ -327,10 +333,28 @@ run('bootstrap 公司模式应用 055；已装机路径只读核验 owner 收紧
   } finally {
     await lax.close();
   }
+  // 负例：名单多一个主体——即使其余逐项一致也拒绝（子串比对会漏的那种）
+  const fattened = ownerLine(jwks, ISS, ['owner-1', 'intruder']);
+  await admin.query(fattened);
+  const extra = new CompanyDatabase(cfg(ISS));
+  await extra.connect();
+  try {
+    await expect(extra.bootstrap()).rejects.toThrow('owner_access_not_tightened');
+  } finally {
+    await extra.close();
+  }
+  // 负例：签发方字面量被改——名单完全一致也拒绝
+  const tamperedIss = ownerLine(jwks, 'https://ma-evil.example.test', ['owner-1']);
+  await admin.query(tamperedIss);
+  const evil = new CompanyDatabase(cfg(ISS));
+  await evil.connect();
+  try {
+    await expect(evil.bootstrap()).rejects.toThrow('owner_access_not_tightened');
+  } finally {
+    await evil.close();
+  }
   // 单独授权路径只重放 owner 一条（与 055 渲染一致）后恢复放行
-  const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwks, ISS, ['owner-1']);
-  const ownerStatement = rendered.split('\n').find((line) => line.includes('DEFINE ACCESS OVERWRITE owner'))!;
-  await admin.query(ownerStatement);
+  await admin.query(ownerLine(jwks, ISS, ['owner-1']));
   const healed = new CompanyDatabase(cfg(ISS));
   await healed.connect();
   try { await healed.bootstrap(); } finally { await healed.close(); }
