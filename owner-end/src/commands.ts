@@ -17,6 +17,10 @@ import { OutboundMessageStore, type OutboundMessage } from '../../src/outbound-m
 import { ownerApi, RUNNER_ONLY_COMMANDS, type OwnerApiContext } from '../../src/owner-api.ts';
 import { OwnerDesk } from '../../src/owner.ts';
 import { Workforce } from '../../src/workforce.ts';
+import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
+import { documentAudit, documentAuditName } from './docs-audit.ts';
+import { docsCall } from './knowledge/docs-call.ts';
+import type { InternalDocs } from './knowledge/docs-service.ts';
 import { auditSummary, listAudit } from './audit.ts';
 import { commandCatalogOf } from './catalog.ts';
 import type { Caller } from './auth/caller.ts';
@@ -43,6 +47,7 @@ type SystemCaller = Extract<Caller, { kind: 'system' }>;
 /** 分派命令需要的依赖。cfg 缺省表示没有服务端配置（浏览器直连），只能执行不读配置、不调外部服务的命令。 */
 export interface DispatchDeps {
   cfg?: Config;
+  docs?: InternalDocs;
   fetch?: typeof fetch;
   now?: () => Date;
   /** 执行端作业的等待毫秒数；缺省 25 秒。 */
@@ -52,6 +57,7 @@ export interface DispatchDeps {
 /** 命令执行需要的依赖。fetch 与 now 只在测试里替换。 */
 export interface GatewayDeps {
   cfg: Config;
+  docs?: InternalDocs;
   sessions: Sessions;
   fetch?: typeof fetch;
   now?: () => Date;
@@ -170,6 +176,10 @@ async function ownerCall(deps: GatewayDeps, caller: OwnerCaller, command: string
 
 /** 老板命令在给定的老板连接上执行（不关闭连接）。服务端与浏览器直连共用；写命令照常记审计。 */
 export function runOwnerCommandOn(deps: DispatchDeps, db: Surreal, actor: string, command: string, input: Input): Promise<unknown> {
+  if (!deps.cfg && documentAuditName(command)) return Promise.reject(new CompanyError('unavailable', '该命令需要服务端执行'));
+  if (documentAuditName(command)) return documentAudit(command, 'owner', actor, row => persistDocsAttemptOrOutcome(db, row), async () => {
+    return dispatch(deps, db, { actorKind: 'owner', actor, via: 'web' }, command, input);
+  });
   if (!deps.cfg && BACKEND_OWNER_COMMANDS.has(command)) return Promise.reject(new CompanyError('unavailable', '该命令需要服务端执行'));
   const who: Who = { actorKind: 'owner', actor, via: 'web' };
   const run = () => dispatch(deps, db, who, command, input);
@@ -179,6 +189,16 @@ export function runOwnerCommandOn(deps: DispatchDeps, db: Surreal, actor: string
 
 /** 按命令分派。老板与员工共用，差别只在 who：执行端作业的身份与任务、核心写入的标签。 */
 async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: string, input: Input): Promise<unknown> {
+  if (documentAuditName(command)) {
+    if (who.actorKind !== 'owner') throw new CompanyError('forbidden', '文档操作未获授权');
+    if (!deps.cfg?.docsGrants?.length || !deps.docs) throw new CompanyError('unavailable', '文档服务不可用');
+    const docs = deps.docs;
+    const actor = { subject: who.actor, isOwner: true };
+    if (command === 'docs.list_drafts') return docsCall(() => docs.listDrafts(actor, input));
+    if (command === 'docs.publish') return docsCall(() => docs.publish(actor, input));
+    if (command === 'docs.retract') return docsCall(() => docs.retract(actor, input));
+    throw new CompanyError('invalid', '文档请求无效');
+  }
   const cfg = () => configOf(deps);
   if (ITERATION_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden', '需求决策只能由老板执行');
@@ -258,6 +278,8 @@ async function release(deps: DispatchDeps, db: Surreal, command: string, input: 
 async function agentCall(deps: GatewayDeps, caller: AgentCaller, command: string, input: Input): Promise<unknown> {
   const now = deps.now?.() ?? new Date();
   return withSession(await deps.sessions.gateway(), async (db) => {
+    if (documentAuditName(command)) return documentAudit(command, 'agent', caller.sub, row => persistDocsAttemptOrOutcome(db, row),
+      async () => { throw new CompanyError('forbidden', 'owner only'); });
     const employee = await employeeOfIdentity(db, caller.sub);
     const base: AuditBase = { actorKind: 'agent', actor: employee ?? caller.sub, task: caller.task, command, args: input };
     const refuse = async (reason: string): Promise<never> => {
@@ -285,6 +307,9 @@ async function agentCall(deps: GatewayDeps, caller: AgentCaller, command: string
 async function systemCall(deps: GatewayDeps, caller: SystemCaller, command: string, input: Input): Promise<never> {
   if (caller.ac === 'runner' || caller.ac === 'automation') {
     const actorKind = caller.ac === 'runner' ? 'runner' : 'automation';
+    if (documentAuditName(command)) return withSession(await deps.sessions.gateway(), db =>
+      documentAudit(command, actorKind, caller.sub, row => persistDocsAttemptOrOutcome(db, row),
+        async () => { throw new CompanyError('forbidden', 'owner only'); }));
     await withSession(await deps.sessions.gateway(), (db) => audit(db, {
       actorKind, actor: caller.sub, command, args: input, outcome: 'denied', reason: '运行器与定时任务不能调用老板命令',
       summary: auditSummary(command, input),

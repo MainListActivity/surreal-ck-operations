@@ -3,6 +3,7 @@
  * 本文件不读取 process.env，也不含任何密钥。缺少必需配置时抛 CompanyError('not_configured')。
  */
 import { CompanyError } from '../../src/core-errors.ts';
+import { readDocsGrants, type DocsGrant } from '../../src/knowledge/docs-access.ts';
 import { CLIENT_TOKEN_AUDIENCE } from './idp/claims.ts';
 import { lockTargetsOf, type LockTargets } from './owner-locks.ts';
 
@@ -42,6 +43,14 @@ export interface Env {
   MAGPIE_FALLBACK_MODEL?: string;
   /** 仅本地开发（.dev.vars）：用 root 连本机 SurrealDB；readConfig 只在库地址为本机时接受。生产配置里不存在这两项。 */
   DEV_DB_ROOT_USER?: string;
+  /** Optional private deployment bindings. Do not put grants in tracked configuration. */
+  DOCS_ENABLED?: string;
+  DOCS_PRINCIPAL_GRANTS?: string;
+  DOCS_DB_NAMESPACE?: string;
+  DOCS_DB_DATABASE?: string;
+  DOCS_DB_ACCESS?: string;
+  DOCS_CLIENT_ID?: string;
+  DOCS_CLIENT_SECRET?: string;
   DEV_DB_ROOT_PASS?: string;
 }
 
@@ -88,6 +97,8 @@ export interface Config {
    * 用于在推理模型上关闭或压低推理；网关不支持该参数时不要配置。 */
   magpie?: { baseUrl: string; model: string; apiKey: string; fastModel?: string; fastReasoningEffort?: string; fallbackModel?: string };
   deleteExpiredTrials?: boolean;
+  docsGrants?: readonly DocsGrant[];
+  docsRuntime?: { namespace: string; database: string; access: string; client: ClientCredential };
   /** 完工分析用的模型（MAGPIE_ANALYSIS_MODEL，缺省跟 MAGPIE_MODEL）。 */
   analysisModel?: string;
   /** 仅本地开发。 */
@@ -148,6 +159,18 @@ export function readConfig(env: Env): Config {
   };
   const locks = lockTargetsOf(idp.tenantId, listOf(env.PROTECTED_CF_SCRIPTS), listOf(env.PROTECTED_D1_IDS));
   const config: Config = { idp, db, locks, deleteExpiredTrials: env.TRIAL_RETENTION_DELETE === '1' };
+  const docsGrants = readDocsGrants(env.DOCS_ENABLED, env.DOCS_PRINCIPAL_GRANTS);
+  if (docsGrants.length > 0) {
+    const namespace = text(env.DOCS_DB_NAMESPACE), database = text(env.DOCS_DB_DATABASE), access = text(env.DOCS_DB_ACCESS);
+    const clientId = text(env.DOCS_CLIENT_ID), clientSecret = text(env.DOCS_CLIENT_SECRET);
+    const identifier = /^[a-z][a-z0-9_]{0,63}$/;
+    if ([namespace,database,access].every(x => identifier.test(x))
+        && namespace !== db.namespace && ['wss:','ws:'].includes(new URL(db.url).protocol) && clientId && clientSecret
+        && ![env.GATEWAY_CLIENT_ID, env.CRON_CLIENT_ID, env.VIEWER_CLIENT_ID, env.CONSOLE_CLIENT_ID].includes(clientId)) {
+      config.docsGrants = docsGrants;
+      config.docsRuntime = { namespace, database, access, client: { clientId, clientSecret } };
+    }
+  }
   if (text(env.GATEWAY_CLIENT_ID) && text(env.GATEWAY_CLIENT_SECRET)) {
     config.gateway = { clientId: text(env.GATEWAY_CLIENT_ID), clientSecret: text(env.GATEWAY_CLIENT_SECRET) };
   }

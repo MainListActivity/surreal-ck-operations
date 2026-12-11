@@ -16,6 +16,7 @@ import { readConfig, type Env } from './env.ts';
 import { failureOf } from './errors.ts';
 import { runScheduled } from './cron.ts';
 import { handleCompanyMcp, mcpResourceOf } from './mcp.ts';
+import { docsRuntimeOf } from './knowledge/docs-runtime.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
@@ -105,7 +106,7 @@ app.post('/api/cmd', (c) => respond(async () => {
   const cfg = readConfig(c.env);
   const caller: Caller = await authenticate(c.req.raw, cfg);
   const { command, input } = parseCommandBody(await jsonBody(c.req.raw));
-  return runCommand({ cfg, sessions: sessionsOf(cfg) }, caller, command, input);
+  return runCommand({ cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) }, caller, command, input);
 }));
 
 app.on(['POST', 'OPTIONS'], '/api/feedback/:project', c => feedbackEndpoint(c.req.raw, c.env, c.req.param('project')));
@@ -130,7 +131,7 @@ app.get('/api/mcp/.well-known/oauth-protected-resource', (c) => {
 app.all('/api/mcp', async (c) => {
   try {
     const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg) });
+    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
   } catch (error) {
     return failed(error);
   }

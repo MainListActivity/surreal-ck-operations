@@ -200,6 +200,7 @@ export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> 
   '0.13.99': CERTIFIED_01397_PLAN_SHA256,
   '0.13.100': CERTIFIED_01397_PLAN_SHA256,
   '0.13.101': CERTIFIED_01397_PLAN_SHA256,
+  '0.13.102': CERTIFIED_01397_PLAN_SHA256,
 };
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
   const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];

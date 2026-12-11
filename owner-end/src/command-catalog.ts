@@ -39,6 +39,9 @@ const c = (command: string, group: CommandGroup, title: string, params: string, 
   ({ command, group, title, params, ...flags });
 
 export const COMMAND_CATALOG: readonly CommandSpec[] = [
+  c('docs.list_drafts', '数据与审计', '老板查看内部文档草稿', 'draftId? 或 limit?', { readOnly: true }),
+  c('docs.publish', '数据与审计', '老板发布已复核的文档草稿', 'draftId, baseVersion', { risk: 'high' }),
+  c('docs.retract', '数据与审计', '老板撤回当前文档版本', 'docId, version', { risk: 'high' }),
   c('feedback.list', '产品与需求', '查看反馈原文、整理理由与关联需求', 'project, offset?, requirement?', { readOnly: true }),
   c('feedback.retry', '产品与需求', '重新整理失败或已忽略的反馈', 'id'),
   c('requirement.control', '产品与需求', '暂停后续推进、恢复、拒绝或重试规划', 'id, revision, action'),

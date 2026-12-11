@@ -5,6 +5,7 @@ import { sessionsOf } from './db.ts';
 import { readConfig, type Env } from './env.ts';
 import { readServerEnvironment } from './server-env.ts';
 import type { ExecFn } from './landscape-observe.ts';
+import { relayDocsAuditOf } from './knowledge/docs-runtime.ts';
 
 /** 本机命令执行（公司服务全景核对用）：只读命令，非零退出码返回 code 而不是抛错。 */
 const hostExec: ExecFn = (command, args) => new Promise((resolve, reject) => {
@@ -19,7 +20,11 @@ const hostExec: ExecFn = (command, args) => new Promise((resolve, reject) => {
 export async function runServerCron(cron: string, env: Env, run: typeof runScheduled = runScheduled) {
   if (cron !== MINUTE_CRON && cron !== DAILY_CRON) throw Error('仅支持已配置的分钟和每日 cron');
   const config = readConfig(env);
-  return run(config, sessionsOf(config), cron, { exec: hostExec, fetch });
+  const sessions = sessionsOf(config);
+  const result = await run(config, sessions, cron, { exec: hostExec, fetch });
+  if (cron !== MINUTE_CRON) return result;
+  const docsAudit = await relayDocsAuditOf(config, sessions);
+  return docsAudit === 'disabled' ? result : { ...result, docsAudit };
 }
 
 if (import.meta.main) {

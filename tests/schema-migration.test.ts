@@ -162,7 +162,7 @@ test('0.13.97 的固定 077 证书覆盖真实 126 个有序条目，不是动�
   const configured = buildCompanySchemaPlan(false, {companyJwksUrl:'https://fixture.invalid/jwks', companyIssuer:'fixture-issuer'});
   const unconfigured = buildCompanySchemaPlan(false, {});
   expect(configured).toHaveLength(126);
-  for (const release of ['0.13.97', '0.13.98', '0.13.99', '0.13.100', '0.13.101']) {
+  for (const release of ['0.13.97', '0.13.98', '0.13.99', '0.13.100', '0.13.101', '0.13.102']) {
     expect(() => assertCertifiedCurrentPlan(configured, release, 77, 77)).not.toThrow();
     expect(() => assertCertifiedCurrentPlan(unconfigured, release, 77, 77)).not.toThrow();
   }
