@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
-import { CompanyDatabase } from '../src/database.ts';
+import { CompanyDatabase, renderCompanyAccess } from '../src/database.ts';
 import { reconcileOpsAlerts } from '../src/ops-alert.ts';
 import { taskBrief } from '../src/dispatcher/brief.ts';
 import type { ClaimResult } from '../src/contracts.ts';
@@ -88,7 +88,8 @@ beforeAll(async () => {
   // 测试替身：与生产同一份 055，只把 JWKS 地址换成共享密钥（生产里由 bootstrap 用 COMPANY_JWKS_URL 渲染）。
   const access = readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8')
     .replaceAll("URL '{{COMPANY_JWKS_URL}}'", `ALGORITHM HS512 KEY '${SECRET}'`)
-    .replaceAll('{{COMPANY_ISSUER}}', ISS);
+    .replaceAll('{{COMPANY_ISSUER}}', ISS)
+    .replaceAll('{{OWNER_SUBJECTS}}', "['owner-1']");
   await company.db.query(access);
 });
 
@@ -282,30 +283,108 @@ run('bootstrap 本机模式：不应用 055 JWT，仅定义 075 RECORD access，
   }
 });
 
-run('bootstrap 公司模式应用 055：三种访问方式按 JWKS 地址定义；JWKS 不可达不影响 bootstrap，重放后生效', async () => {
+/** 渲染 055 并取 owner 单行（可换名单/签发方做负例）。 */
+function ownerLine(jwks: string, issuer: string, subjects: string[]): string {
+  const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwks, issuer, subjects);
+  return rendered.split('\n').find((line) => line.includes('DEFINE ACCESS OVERWRITE owner'))!;
+}
+
+run('bootstrap 公司模式应用 055；已装机路径只读核验 owner 收紧：一致放行、轮换与宽松残留都拒绝启动', async () => {
   const jwks = 'http://127.0.0.1:9/.well-known/jwks.json';
-  const first = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
-    companyJwksUrl: jwks, companyIssuer: ISS });
+  const cfg = (issuer: string) => ({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
+    companyJwksUrl: jwks, companyIssuer: issuer, ownerSubjects: ['owner-1'] });
+  const first = new CompanyDatabase(cfg(ISS));
   await first.connect();
   try {
     await first.bootstrap();
     const [info] = await first.db.query<[{ accesses: Record<string, string> }]>('INFO FOR DB;');
     for (const name of ['owner', 'runner', 'automation']) expect(info.accesses[name]).toContain(`URL '${jwks}'`);
     expect(info.accesses.owner).toContain(`$token.iss != '${ISS}'`);
+    expect(info.accesses.owner).toContain('NOTINSIDE');
   } finally {
     await first.close();
   }
-  const rotated = 'https://ma-next.example.test';
-  const second = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
-    companyJwksUrl: jwks, companyIssuer: rotated });
-  await second.connect();
+  // 同配置再次 bootstrap（077→077 已装机）：owner ACCESS 与渲染一致，只读核验放行、零写
+  const same = new CompanyDatabase(cfg(ISS));
+  await same.connect();
+  try { await same.bootstrap(); } finally { await same.close(); }
+  // 签发方轮换：存量定义与配置不符即拒绝启动（不自动改写存量——轮换走单独授权）
+  const rotated = new CompanyDatabase({ ...cfg('https://ma-next.example.test') });
+  await rotated.connect();
   try {
-    await second.bootstrap();
-    const [info] = await second.db.query<[{ accesses: Record<string, string> }]>('INFO FOR DB;');
-    expect(info.accesses.runner).toContain(`$token.iss != '${rotated}'`);
+    await expect(rotated.bootstrap()).rejects.toThrow('owner_access_not_tightened');
   } finally {
-    await second.close();
+    await rotated.close();
   }
+  // 宽松残留（未收紧的旧 owner 定义）同样拒绝启动——P0 核心回归
+  // 用独立 root 连接操作库内定义（CompanyDatabase 的 db 在 bootstrap 前未选定命名空间）
+  const admin = new Surreal();
+  await admin.connect(`ws://127.0.0.1:${port}/rpc`);
+  await admin.signin({ username: 'root', password: PASSWORD });
+  await admin.use({ namespace: 'company_access_jwks', database: DATABASE });
+  sessions.push(admin);
+  await admin.query(`DEFINE ACCESS OVERWRITE owner ON DATABASE TYPE JWT URL '${jwks}'
+    AUTHENTICATE { IF $token.iss != '${ISS}' { THROW '令牌签发方不属于公司库' } }
+    DURATION FOR SESSION 15m;`);
+  const lax = new CompanyDatabase(cfg(ISS));
+  await lax.connect();
+  try {
+    await expect(lax.bootstrap()).rejects.toThrow('owner_access_not_tightened');
+  } finally {
+    await lax.close();
+  }
+  // 负例：名单多一个主体——即使其余逐项一致也拒绝（子串比对会漏的那种）
+  const fattened = ownerLine(jwks, ISS, ['owner-1', 'intruder']);
+  await admin.query(fattened);
+  const extra = new CompanyDatabase(cfg(ISS));
+  await extra.connect();
+  try {
+    await expect(extra.bootstrap()).rejects.toThrow('owner_access_not_tightened');
+  } finally {
+    await extra.close();
+  }
+  // 负例：签发方字面量被改——名单完全一致也拒绝
+  const tamperedIss = ownerLine(jwks, 'https://ma-evil.example.test', ['owner-1']);
+  await admin.query(tamperedIss);
+  const evil = new CompanyDatabase(cfg(ISS));
+  await evil.connect();
+  try {
+    await expect(evil.bootstrap()).rejects.toThrow('owner_access_not_tightened');
+  } finally {
+    await evil.close();
+  }
+  // 单独授权路径只重放 owner 一条（与 055 渲染一致）后恢复放行
+  await admin.query(ownerLine(jwks, ISS, ['owner-1']));
+  const healed = new CompanyDatabase(cfg(ISS));
+  await healed.connect();
+  try { await healed.bootstrap(); } finally { await healed.close(); }
+});
+
+run('owner ACCESS 名单（真实 fork 认证路径）：名单内 sub 放行，名单外同签发方同 ac=owner 也拒', async () => {
+  // 夹具把 {{OWNER_SUBJECTS}} 渲染为 ['owner-1']。这是本 P0 的核心事实：
+  // 误签的 ac=owner 票据（sub 不在名单）即使签发方正确，也不能认证进库当 Owner。
+  const inside = await session(tokenFor('owner', 'owner-1'));
+  expect(await inside.query('RETURN true;')).toBeDefined();
+  await rejects(session(tokenFor('owner', 'service-account')), '老板身份不在部署名单内');
+  await rejects(session(tokenFor('owner', '')), '老板身份不在部署名单内');
+  // 对照：签发方错误仍旧拒（原有约束不被名单改动破坏）
+  const wrongIss = sign({ iss: 'https://evil.example.test', ns: NS, db: DATABASE, ac: 'owner', rl: ['Owner'], sub: 'owner-1',
+    iat: nowSec(), nbf: nowSec(), exp: nowSec() + 600 });
+  await rejects(session(wrongIss), '令牌签发方不属于公司库');
+});
+
+run('owner ACCESS 名单（库内事实）：INFO 回读定义含名单约束且为单行可重放', async () => {
+  const [info] = await company.db.query<[{ accesses: Record<string, string> }]>('INFO FOR DB;');
+  const owner = info.accesses.owner;
+  expect(owner).toContain('NOTINSIDE');
+  expect(owner).toContain("'owner-1'");
+  expect(owner).toContain('老板身份不在部署名单内');
+  // OVERWRITE 重放幂等：同一条语句再次执行不报错（每次 bootstrap 都会重放）
+  const access = readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8')
+    .replaceAll("URL '{{COMPANY_JWKS_URL}}'", `ALGORITHM HS512 KEY '${SECRET}'`)
+    .replaceAll('{{COMPANY_ISSUER}}', ISS)
+    .replaceAll('{{OWNER_SUBJECTS}}', "['owner-1']");
+  await company.db.query(access);
 });
 
 run('命令守卫（库内事实）：老板直接放行；员工凭有效租约放行，租约过期或缺失即拒', async () => {

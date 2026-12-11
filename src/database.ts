@@ -23,14 +23,35 @@ const loadSchema = (file: string) =>
  * 把 055 的占位符换成公司库的 JWKS 地址与签发方。两个值都不许含引号、反斜杠或空白（JWKS 必须是 http(s)），
  * 免得配置值拼进 SurrealQL 后改写语句；错误信息不回显配置值。
  */
-export function renderCompanyAccess(schema: string, jwksUrl: string, issuer: string): string {
+/**
+ * owner 访问定义的规范化比对形态：库内 INFO 回读会丢掉 OVERWRITE 与尾部分号、统一空白，
+ * 比对前两侧同法处理；名单数组按项排序——名单是集合语义，顺序不影响收紧效力。
+ * 规范化后逐字符相等 = 名单、签发方约束、JWKS、会话时长与认证块逐项相等，不多不少。
+ */
+export function canonicalOwnerAccessDef(definition: string): string {
+  let canonical = definition.trim().replace(/;\s*$/, '').replace(/\s+/g, ' ');
+  canonical = canonical.replace(/^DEFINE ACCESS(?: OVERWRITE| IF NOT EXISTS)?/, 'DEFINE ACCESS');
+  canonical = canonical.replace(/NOTINSIDE \[([^\]]*)\]/, (_match, inner: string) =>
+    'NOTINSIDE [' + inner.split(',').map((item) => item.trim()).filter((item) => item.length > 0).sort().join(', ') + ']');
+  return canonical;
+}
+
+export function renderCompanyAccess(schema: string, jwksUrl: string, issuer: string, ownerSubjects: readonly string[] | undefined): string {
   if (!/^https?:\/\/[^'"\\\s]+$/.test(jwksUrl)) throw new Error('COMPANY_JWKS_URL 必须是 http(s) 地址，且不含引号、反斜杠或空白');
   if (!/^[^'"\\\s]+$/.test(issuer)) throw new Error('COMPANY_ISSUER 不能含引号、反斜杠或空白');
-  return schema.replaceAll('{{COMPANY_JWKS_URL}}', () => jwksUrl).replaceAll('{{COMPANY_ISSUER}}', () => issuer);
+  // 老板名单缺失或为空 = 拒绝启动（fail-closed），绝不在公司库写出宽松的 owner 访问定义。
+  // 空数组即使被渲染出来，055 的 NOTINSIDE 也恒真全拒——但这是库内双保险，不是放行空配置的理由。
+  if (!ownerSubjects || ownerSubjects.length === 0) throw new Error('OWNER_SUBJECTS 未配置或为空：拒绝应用公司库访问方式（先填名单，再上代码）');
+  const subjects = ownerSubjects.map((sub) => {
+    if (!/^[^'"\\\s,]+$/.test(sub)) throw new Error('OWNER_SUBJECTS 含非法字符（引号、反斜杠或空白）');
+    return `'${sub}'`;
+  });
+  return schema.replaceAll('{{COMPANY_JWKS_URL}}', () => jwksUrl).replaceAll('{{COMPANY_ISSUER}}', () => issuer)
+    .replaceAll('{{OWNER_SUBJECTS}}', () => `[${subjects.join(', ')}]`);
 }
 
 // Pure plan builder: the certificate covers the actual ordered entries, not just the schema number.
-export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConfig, 'companyJwksUrl' | 'companyIssuer'>): MigrationStep[] {
+export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConfig, 'companyJwksUrl' | 'companyIssuer' | 'ownerSubjects'>): MigrationStep[] {
   let inline = 0;
   const steps: MigrationStep[] = [];
   const exec = (sql: string, vars?: Record<string, unknown>) => {
@@ -40,7 +61,7 @@ export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConf
     const source = loadSchema(name);
     steps.push({ file: name, sql: render ? render(source) : source,
       ...(name === '055-access.surql' ? { accessTemplate: source,
-        ...(config.companyJwksUrl && config.companyIssuer ? { accessRendering: { jwksUrl: config.companyJwksUrl, issuer: config.companyIssuer } } : {}) } : {}) });
+        ...(config.companyJwksUrl && config.companyIssuer ? { accessRendering: { jwksUrl: config.companyJwksUrl, issuer: config.companyIssuer, ownerSubjects: config.ownerSubjects } } : {}) } : {}) });
   };
   file('001-control.surql');
   if (fresh) {
@@ -175,7 +196,7 @@ export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConf
   // 055 只新增访问方式与事件、不新增表，所以不推进 schema_version。
   const { companyJwksUrl, companyIssuer } = config;
   if (companyJwksUrl && companyIssuer) {
-    file('055-access.surql', source => renderCompanyAccess(source, companyJwksUrl, companyIssuer));
+    file('055-access.surql', source => renderCompanyAccess(source, companyJwksUrl, companyIssuer, config.ownerSubjects));
   } else {
     file('055-access.surql', () => ''); // Unrendered template is still part of the release certificate.
     console.log('跳过公司库访问方式（055）：未同时配置 COMPANY_JWKS_URL 与 COMPANY_ISSUER，保持本机访问');
@@ -728,6 +749,22 @@ export class CompanyDatabase {
         throw new Error('unmapped_schema_upgrade_manual_plan installed=' + version + ' target=' + CLOUD_SCHEMA_VERSION);
       }
       await route.apply(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
+      // 077→077 只读验证线上 owner ACCESS 已按当前配置收紧（签发方 + sub ∈ 老板名单），不写任何 ACCESS/事件。
+      // 存量漂移即拒绝启动、不自动改写：确需改存量走单独授权、只改 owner 一条（生产 21:01Z 的手工收紧即此路径）。
+      // 本机模式 055 渲染为空（未应用公司库访问方式），无验证对象。fresh/restore 由计划本身固化收紧后的 055。
+      const accessStep = steps.find((step) => step.file === '055-access.surql');
+      if (accessStep?.sql.trim() && accessStep.accessRendering) {
+        // 完整定义精确比对：名单多一个/少一个主体、签发方或 JWKS 被改、会话时长不符、
+        // 认证块任何弱化都是不等即拒——不是子串包含。名单数组在规范化里按集合比对。
+        const expectedLine = accessStep.sql.split('\n').find((line) => line.includes('DEFINE ACCESS OVERWRITE owner')) ?? '';
+        const raw = await query('RETURN (INFO FOR DB).accesses.owner;', undefined, undefined);
+        const installed = Array.isArray(raw) && typeof raw[0] === 'string' ? raw[0] : '';
+        if (canonicalOwnerAccessDef(installed) !== canonicalOwnerAccessDef(expectedLine)) {
+          throw new Error('owner_access_not_tightened：线上 owner ACCESS 与当前渲染的收紧定义不一致'
+            + '。不自动改写存量——请经单独授权只在库上重放 owner 一条 DEFINE ACCESS（与 055 渲染一致）后再启动');
+        }
+        log?.('migration status=owner_access_tightened_verified_readonly');
+      }
       return;
     }
     await runMigrationPlan(steps, query, { log, mode:'fresh' });

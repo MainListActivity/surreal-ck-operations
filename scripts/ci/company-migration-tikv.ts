@@ -16,6 +16,9 @@ assert.equal(capabilities?.build?.git_sha, 'da48181eaad4fd200c621fbf2177a3b65912
 assert.equal(capabilities?.storage?.backend, 'tikv');
 assert.equal(capabilities?.storage?.ready, true);
 
+const releaseVersion: string = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
+assert(/^\d+\.\d+\.\d+$/.test(releaseVersion));
+
 const db = new Surreal({ streaming: false });
 const target: DbTarget = {
   url: `ws://${ip}:8000/rpc`, namespace: 'ci_receipt_index', database: 'synthetic',
@@ -203,7 +206,7 @@ try {
   const state = async () => (await q('SELECT VALUE schema_version FROM ONLY company_meta:installation;'))[0];
 
   const plan = buildCompanySchemaPlan(false, {});
-  const required = schemaRequirementFor('0.13.97').tables;
+  const required = schemaRequirementFor(releaseVersion).tables;
   let writes = 0, attempts = 0, conflictBudget = 0, loseAck = false;
   const instrument = async (sql: string, vars?: Record<string, unknown>) => {
     assert(!/\b(?:goal|scorecard)\b/i.test(sql), 'must never address either retired table');
@@ -225,7 +228,7 @@ try {
     if (loseAck) throw new Error('connection closed after committed synthetic statement');
     return out;
   };
-  const verify = async (v:number) => certified077(plan, instrument, '0.13.97', v, 77, required);
+  const verify = async (v:number) => certified077(plan, instrument, releaseVersion, v, 77, required);
   assert.equal(await field(),oldSig); assert.equal(await state(),76);
   await q('DEFINE FIELD OVERWRITE source ON ops_alert TYPE string;');
   await assert.rejects(verify(76),/ops_alert_source_definition_drift/);

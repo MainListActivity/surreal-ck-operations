@@ -71,6 +71,7 @@ function configFor(namespace: string): DatabaseConfig {
     database: DATABASE,
     companyJwksUrl: jwksUrl,
     companyIssuer: idpIssuer,
+    ownerSubjects: ["owner-1"],
     cloud: {
       idpIssuer,
       runnerClientSecretFile: join(home, 'private/cloud/runner-client-secret'),
@@ -95,7 +96,7 @@ async function rootSession(namespace: string): Promise<Surreal> {
  */
 async function standInAccesses(namespace: string): Promise<void> {
   const admin = await rootSession(namespace);
-  const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwksUrl, idpIssuer)
+  const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwksUrl, idpIssuer, ['owner-1'])
     .replaceAll(`URL '${jwksUrl}'`, `ALGORITHM HS512 KEY '${HS_STAND_IN_SECRET}'`);
   await admin.query(rendered);
 }
