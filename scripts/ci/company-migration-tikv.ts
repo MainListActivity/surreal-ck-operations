@@ -1,5 +1,6 @@
 // Exact-release acceptance, synthetic data only. Exercise the same runMigrationFile
 // and SDK shape as production, not an independent implementation of index matching.
+import { fixtureTiming } from './migration-timing.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Surreal, isRetryableConflict } from 'surrealdb';
@@ -160,7 +161,16 @@ try {
   const q = async (sql: string, vars?: Record<string, unknown>) => await db.query(sql, vars);
   const fresh = buildCompanySchemaPlan(true, {});
   assert.equal(fresh.at(-2)?.file, '077-feedback-triage-alert.surql');
-  await runMigrationPlan(fresh.slice(0,-2), q, {mode:'fresh'});
+  const timing = fixtureTiming(async (sql, vars, signal) => {
+    const req = db.query(sql, vars).retry(false);
+    return await (signal ? req.signal(signal) : req);
+  });
+  try {
+    await runMigrationPlan(fresh.slice(0,-2), timing.query, { mode:'fresh', log: timing.log });
+  } catch (err) {
+    for (const line of timing.diagnostics()) console.error(line);
+    throw err; // Outcome unknown remains fatal; do not replay.
+  }
   for (const legacy of [false,true]) {
   // Only reset the two synthetic 077 outputs; never replay 001–076 for the sentinel case.
   if (legacy) {

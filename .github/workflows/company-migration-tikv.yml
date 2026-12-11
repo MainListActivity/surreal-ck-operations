@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/company-migration-tikv.yml'
       - 'scripts/ci/company-migration-tikv*'
+      - 'scripts/ci/migration-timing*'
       - 'src/schema-migration.ts'
       - 'src/database.ts'
       - 'scripts/company-migrate.ts'
@@ -26,5 +27,7 @@ jobs:
         with:
           bun-version: 1.3.11
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Test bounded diagnostics and fail-closed behavior
+        run: bun test scripts/ci/migration-timing.test.ts
       - name: Verify existing indexes produce no index DDL on the production-matched fork
         run: bash scripts/ci/company-migration-tikv.sh
