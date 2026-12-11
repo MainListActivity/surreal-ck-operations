@@ -1,3 +1,4 @@
+import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { version } from '../../package.json';
@@ -97,6 +98,7 @@ export function createOwnerServer(options: OwnerServerOptions) {
 }
 
 if (import.meta.main) {
+  installPrivateLandscapeReader();
   try {
     const backend = createOwnerServer({
       env: readServerEnvironment(process.env),

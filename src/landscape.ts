@@ -1,6 +1,5 @@
-import rawLandscape from '../landscape/company-landscape.json';
 /**
- * 公司服务全景：landscape/company-landscape.json 是唯一登记处（不新增服务/端口/定时器，新能力放进已登记服务）。
+ * 公司服务全景：只从部署侧受限配置获取登记（不新增服务/端口/定时器，新能力放进已登记服务）。
  * 本模块只做纯解析与比对：实机观测结果（HostObservation）与登记表的差异（Drift）由
  * landscape-report.ts 存库并发老板通知；实机采集在 owner-end 与插件各自的周期循环里。
  */
@@ -156,7 +155,18 @@ export function parseLandscape(raw: unknown): Landscape {
 }
 
 /** 编译后的登记表：启动时校验，不合法直接失败，不把脏登记带进运行时。 */
-export const COMPANY_LANDSCAPE: Landscape = parseLandscape(rawLandscape);
+let readPrivate: (() => unknown) | undefined;
+export function installLandscapeSource(source?: () => unknown): void { readPrivate = source; }
+export function deploymentLandscape(): Landscape {
+  try {
+    const data = parseLandscape(readPrivate?.());
+    if (data.hosts.length && data.services.length && data.repos.length) return data;
+  } catch { /* Never expose parser diagnostics, filesystem errors or input. */ }
+  throw new CompanyError('not_configured', 'landscape_not_configured');
+}
+export function optionalDeploymentLandscape(): Landscape | undefined {
+  try { return deploymentLandscape(); } catch { return undefined; }
+}
 
 /** 采集器注入的外部命令执行器：本机 execFile 的简化契约，测试用假实现。 */
 export interface ExecResult { code: number; stdout: string; stderr: string }

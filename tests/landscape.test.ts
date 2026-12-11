@@ -1,12 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { readPrivateLandscape } from '../src/landscape-private-node.ts';
 import { join } from 'node:path';
 import {
-  baselineMatch, COMPANY_LANDSCAPE, compareObservation, declaredUnits, hostOfService, parseLandscape, servicesForProject,
+  baselineMatch, compareObservation, declaredUnits, hostOfService, parseLandscape, servicesForProject,
   type HostObservation, type Landscape,
 } from '../src/landscape.ts';
 
-const ROOT = join(import.meta.dir, '..');
+
 
 const FIXTURE: Landscape = {
   version: 1,
@@ -33,14 +35,23 @@ const obs = (units: string[] | null, over: Partial<HostObservation> = {}): HostO
   ({ host: 'vps', at: '2026-01-02T00:00:00Z', source: 'owner-cron', units, listen: null, caddyRoutes: null, errors: [], ...over });
 
 describe('登记表解析', () => {
-  test('landscape/company-landscape.json 通过校验', () => {
-    const raw = JSON.parse(readFileSync(join(ROOT, 'landscape', 'company-landscape.json'), 'utf8'));
-    expect(() => parseLandscape(raw)).not.toThrow();
-    expect(COMPANY_LANDSCAPE.services.length).toBeGreaterThan(0);
+  test('deployment file is private, bounded and not followed via symlinks', () => {
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), 'synthetic-'));
+    try {
+      const base = join(dir, 'private'), file = join(base, 'company-landscape.json');
+      mkdirSync(base, { mode: 0o700 });
+      expect(() => readPrivateLandscape(dir)).toThrow('landscape_not_configured');
+      writeFileSync(file, JSON.stringify(FIXTURE), { mode: 0o600 });
+      expect(parseLandscape(readPrivateLandscape(dir)).hosts).toHaveLength(2);
+      chmodSync(file, 0o644);
+      expect(() => readPrivateLandscape(dir)).toThrow('landscape_not_configured');
+      rmSync(file); symlinkSync(join(dir, 'absent'), file);
+      expect(() => readPrivateLandscape(dir)).toThrow('landscape_not_configured');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   test('结构不合法时抛 invalid：枚举、缺字段、id 重复、引用不存在、repo.project 重复', () => {
-    const base = JSON.parse(readFileSync(join(ROOT, 'landscape', 'company-landscape.json'), 'utf8'));
+    const base = FIXTURE;
     const bad = (mutate: (raw: Record<string, unknown>) => void) => {
       const raw = JSON.parse(JSON.stringify(base));
       mutate(raw);
@@ -49,29 +60,9 @@ describe('登记表解析', () => {
     bad(raw => { (raw.services as Array<Record<string, unknown>>)[0]!.kind = 'bogus'; });
     bad(raw => { (raw.services as Array<Record<string, unknown>>)[0]!.repo = 'ghost'; });
     bad(raw => { (raw.services as Array<Record<string, unknown>>)[0]!.host = 'ghost'; });
-    bad(raw => { (raw.hosts as Array<Record<string, unknown>>)[1]!.id = 'vps-data'; });
-    bad(raw => { (raw.repos as Array<Record<string, unknown>>)[1]!.project = 'sck_company'; });
+    bad(raw => { (raw.hosts as Array<Record<string, unknown>>)[1]!.id = 'vps'; });
+    bad(raw => { (raw.repos as Array<Record<string, unknown>>)[1]!.project = 'proj-a'; });
     bad(raw => { delete (raw.services as Array<Record<string, unknown>>)[0]!.deploy; });
-  });
-});
-
-describe('防新增门禁：实机配置必须已登记', () => {
-  test('owner-end/deploy 的每个 .service / .timer 单元都已登记（timer 隐含的 service 算登记）', () => {
-    const declared = declaredUnits(COMPANY_LANDSCAPE, 'vps-data');
-    const files = readdirSync(join(ROOT, 'owner-end', 'deploy')).filter(name => /\.(service|timer)$/.test(name));
-    expect(files.length).toBeGreaterThan(0);
-    for (const file of files) {
-      expect({ file, declared: declared.has(file) }).toEqual({ file, declared: true });
-    }
-  });
-
-  test('owner-end/wrangler.jsonc 的 Worker name 已登记为 worker', () => {
-    const wrangler = readFileSync(join(ROOT, 'owner-end', 'wrangler.jsonc'), 'utf8');
-    const name = /"name"\s*:\s*"([^"]+)"/.exec(wrangler)?.[1];
-    expect(name).toBeTruthy();
-    const service = COMPANY_LANDSCAPE.services.find(item => item.kind === 'worker' && item.unit === name);
-    expect(service).toBeTruthy();
-    expect(service!.host).toBe('cloudflare');
   });
 });
 
@@ -139,6 +130,5 @@ describe('通配与查询辅助', () => {
   test('hostOfService 返回登记主机；未登记为 undefined', () => {
     expect(hostOfService(FIXTURE, 'svc-a')).toBe('vps');
     expect(hostOfService(FIXTURE, 'ghost')).toBeUndefined();
-    expect(hostOfService(COMPANY_LANDSCAPE, 'sck-owner-backend')).toBe('vps-data');
   });
 });

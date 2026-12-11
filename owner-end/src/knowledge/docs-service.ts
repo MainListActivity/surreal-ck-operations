@@ -1,11 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { queryWindows } from './query-windows.ts';
+import { containsRestrictedDocsText } from './docs-admission.ts';
 
 export type Ledger = 'decision' | 'dispatch';
 export type Failure = 'unavailable' | 'forbidden' | 'invalid' | 'content_denied' | 'not_found' | 'conflict';
 export class DocsError extends Error {
   readonly code: Failure;
   constructor(code: Failure) { super(code); this.name = 'DocsError'; this.code = code; }
+}
+// Internal control flow only, never a public success by itself.
+export class DocsRequestKeyCollision extends DocsError {
+  constructor() { super('unavailable'); }
 }
 const fail = (code: Failure): never => { throw new DocsError(code); };
 export interface MachinePrincipal { subject: string; registered: boolean; allowed: boolean }
@@ -43,7 +48,7 @@ export interface DocsRepository {
 export interface DocsConfig {
   // Absent flag, absent scanner or exception must deny; caller cannot send these in tool input.
   enabled?: () => boolean;
-  // Mandatory server-side admission by vetted low-sensitivity source/policy; no outbound provider.
+  // Mandatory local scanner; failures deny before storage, no outbound provider.
   // Never log payload, never persist a quarantine copy. Recognizers alone cannot certify unmarked customer data.
   admit?: (input: Readonly<{actor: string; ledger: Ledger; title: string; body: string}>) => Promise<'allow' | 'deny'>;
 }
@@ -62,18 +67,7 @@ const textOf = (x: unknown, bytes: number): string => {
   if (typeof x !== 'string' || Buffer.byteLength(x) > bytes || x.trim().length === 0 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(x)) return fail('invalid');
   return x.normalize('NFKC').replace(/\r\n?/g, '\n').trim();
 };
-// Conservative v1: only low-sensitivity decision and dispatch notes. False positives are reviewable
-// before submission by the author, without putting a rejected payload in a database, trace or log.
-const unsafe = [
-  /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----/i,
-  /\b(?:Bearer\s+\S+|AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}|github_pat_[\w]+|gh[pousr]_[\w]+|sk-[\w-]{12,}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+)/i,
-  /(?:password|passwd|api[ _-]?key|access[ _-]?token|refresh[ _-]?token|secret|private[ _-]?key|密码|密钥|令牌)\s*["']?\s*[:=：]\s*["']?\S/i,
-  /(?:[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:^|\D)1[3-9]\d{9}(?:\D|$)|(?:^|\D)\d{17}[\dxX](?:\D|$))/i,
-  /客户(?:名称|名单|资料|地址|账户|账号|数据|联系人)|(?:身份证|银行卡号|银行账号|住址|手机号|客户编号)\s*[:：=]|(?:高敏|机密|confidential customer|customer (?:record|profile|account)\s*[:=])/i,
-  /\b(?:ssh[- ](?:rsa|ed25519)|BEGIN OPENSSH|Authorization\s*:|data:[^\s,]*;base64,|(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+)\b/i,
-  /<\/?[a-z][^>]*>|!\[[^\]]*\]\(|https?:\/\/[^\s)]+[?#][^\s)]+|[a-z\d+/_=-]{56,}/i,
-];
-function checkText(...parts: string[]) { if (parts.some(v => unsafe.some(pattern => pattern.test(v)))) fail('content_denied'); }
+function checkText(...parts: string[]) { if (parts.some(containsRestrictedDocsText)) fail('content_denied'); }
 const sha = (x: string) => createHash('sha256').update(x,'utf8').digest('hex');
 const hit = (x:Hit):Hit => ({docId:x.docId,version:x.version,title:x.title,ledger:x.ledger});
 const draftMeta = (x:DraftMeta):DraftMeta => ({draftId:x.draftId,docId:x.docId,baseVersion:x.baseVersion,title:x.title,ledger:x.ledger});
@@ -116,16 +110,31 @@ export class InternalDocs {
     let admission; try { admission=await this.config.admit({actor:p.subject,ledger,title,body}); } catch { return fail('unavailable'); }
     if (admission!=='allow') return fail('content_denied');
     const digest=sha(JSON.stringify([id,base,ledger,title,body]));
-    return this.repo.transaction(async tx=>{
-      const old=await tx.receipt(p.subject,key);
-      if (old) { if (old.digest!==digest) return fail('conflict'); return {docId:old.docId,draftId:old.draftId}; }
-      const docId=id??randomUUID(), draftId=randomUUID(); const current=await tx.head(docId);
-      if ((id && !current) || base!==(current?.version??0)) return fail('conflict');
-      await tx.createDraft({docId,draftId,baseVersion:base,createdBy:p.subject,ledger,title,body,status:'draft'});
-      await tx.recordReceipt(p.subject,key,digest,draftId,docId);
-      await tx.appendOutbox({op:'put',actor:p.subject,docId,draftId,version:base});
-      return {docId,draftId};
-    });
+    const fromReceipt = (old: NonNullable<Awaited<ReturnType<DocsTransaction['receipt']>>>) => {
+      if (old.digest!==digest) return fail('conflict');
+      return {docId:old.docId,draftId:old.draftId};
+    };
+    try {
+      return await this.repo.transaction(async tx=>{
+        const old=await tx.receipt(p.subject,key);
+        if (old) return fromReceipt(old);
+        const docId=id??randomUUID(), draftId=randomUUID(); const current=await tx.head(docId);
+        if ((id && !current) || base!==(current?.version??0)) return fail('conflict');
+        await tx.createDraft({docId,draftId,baseVersion:base,createdBy:p.subject,ledger,title,body,status:'draft'});
+        await tx.recordReceipt(p.subject,key,digest,draftId,docId);
+        await tx.appendOutbox({op:'put',actor:p.subject,docId,draftId,version:base});
+        return {docId,draftId};
+      });
+    } catch (e) {
+      if (!(e instanceof DocsRequestKeyCollision)) throw e;
+      // The failed transaction is closed; never retry its writes or emit another outbox entry.
+      // Success requires a durable receipt in a fresh transaction scoped to this actor and key.
+      return this.repo.transaction(async tx=>{
+        const committed=await tx.receipt(p.subject,key);
+        if (!committed) return fail('unavailable');
+        return fromReceipt(committed);
+      });
+    }
   }
   private async listDraftsImpl(p: ReviewPrincipal, raw: unknown) {
     this.owner(p); const a=fields(raw,['draftId','limit']); if (a.draftId!==undefined) {

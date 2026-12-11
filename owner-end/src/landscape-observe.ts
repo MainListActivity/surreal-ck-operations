@@ -1,12 +1,12 @@
 /**
  * VPS 实机核对（owner-end 分钟任务）：只读采集 systemctl 单元、ss 监听地址与 Caddy 管理接口路由
- * （sck-owner 用户读不了 /etc/caddy/Caddyfile，改读 127.0.0.1:2019），与登记表（COMPANY_LANDSCAPE）
+ * （sck-owner 用户读不了 /etc/caddy/Caddyfile，改读 127.0.0.1:2019），与登记表（deploymentLandscape()）
  * 比对后落 company_meta 并按需发老板提示。
  * exec 与 fetch 由调用方注入：生产由 server-cron.ts 给本机实现，测试用假实现；Worker 端不注入即跳过，
  * 不在这里写库，避免把云端免费 Worker 的空观测覆盖 VPS 的真实结果。
  */
 import type { Surreal } from 'surrealdb';
-import { COMPANY_LANDSCAPE, hostOfService, type Drift, type ExecFn, type HostObservation } from '../../src/landscape.ts';
+import { deploymentLandscape, hostOfService, type Drift, type ExecFn, type HostObservation } from '../../src/landscape.ts';
 export type { ExecFn, ExecResult } from '../../src/landscape.ts';
 import { observationFreshUntil, recordObservation } from '../../src/landscape-report.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
@@ -108,7 +108,8 @@ export function extractCaddyAdminRoutes(json: unknown, maxLines = CADDY_ROUTE_LI
 
 /** 采集本机观测；任一采集项失败记 null 并加一条脱敏后的原因（不输出原始 stderr）。 */
 export async function collectVpsObservation(deps: VpsObserveDeps): Promise<HostObservation> {
-  const host = hostOfService(COMPANY_LANDSCAPE, 'sck-owner-backend') ?? 'vps-data';
+  const host = hostOfService(deploymentLandscape(), 'sck-owner-backend');
+  if (!host) throw new Error('landscape_not_configured');
   const errors: string[] = [];
   const step = async <T>(name: string, run: () => Promise<T>): Promise<T | null> => {
     try {
@@ -147,7 +148,8 @@ export async function collectVpsObservation(deps: VpsObserveDeps): Promise<HostO
 
 /** 距上次观测不足 OBSERVE_INTERVAL_MS 直接跳过；否则采集、比对、落库并按差异发提示。 */
 export async function runVpsLandscapeCheck(db: Surreal, deps: VpsObserveDeps): Promise<LandscapeRunSummary> {
-  const host = hostOfService(COMPANY_LANDSCAPE, 'sck-owner-backend') ?? 'vps-data';
+  const host = hostOfService(deploymentLandscape(), 'sck-owner-backend');
+  if (!host) throw new Error('landscape_not_configured');
   const now = deps.now ?? new Date();
   const fresh = await observationFreshUntil(db, host, now, OBSERVE_INTERVAL_MS);
   if (fresh) return { skipped: 'recent', host, at: fresh };

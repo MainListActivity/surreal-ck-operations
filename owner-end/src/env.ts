@@ -51,7 +51,6 @@ export interface Env {
   DOCS_DB_ACCESS?: string;
   DOCS_CLIENT_ID?: string;
   DOCS_CLIENT_SECRET?: string;
-  DOCS_ADMISSION_ALLOWLIST?: string;
   DEV_DB_ROOT_PASS?: string;
 }
 
@@ -99,7 +98,7 @@ export interface Config {
   magpie?: { baseUrl: string; model: string; apiKey: string; fastModel?: string; fastReasoningEffort?: string; fallbackModel?: string };
   deleteExpiredTrials?: boolean;
   docsGrants?: readonly DocsGrant[];
-  docsRuntime?: { namespace: string; database: string; access: string; client: ClientCredential; admission?: string };
+  docsRuntime?: { namespace: string; database: string; access: string; client: ClientCredential };
   /** 完工分析用的模型（MAGPIE_ANALYSIS_MODEL，缺省跟 MAGPIE_MODEL）。 */
   analysisModel?: string;
   /** 仅本地开发。 */
@@ -169,7 +168,7 @@ export function readConfig(env: Env): Config {
         && namespace !== db.namespace && ['wss:','ws:'].includes(new URL(db.url).protocol) && clientId && clientSecret
         && ![env.GATEWAY_CLIENT_ID, env.CRON_CLIENT_ID, env.VIEWER_CLIENT_ID, env.CONSOLE_CLIENT_ID].includes(clientId)) {
       config.docsGrants = docsGrants;
-      config.docsRuntime = { namespace, database, access, client: { clientId, clientSecret }, admission: env.DOCS_ADMISSION_ALLOWLIST };
+      config.docsRuntime = { namespace, database, access, client: { clientId, clientSecret } };
     }
   }
   if (text(env.GATEWAY_CLIENT_ID) && text(env.GATEWAY_CLIENT_SECRET)) {

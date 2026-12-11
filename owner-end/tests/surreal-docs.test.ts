@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import type { Surreal } from 'surrealdb';
+import { ValidationError, type Surreal } from 'surrealdb';
+import { InternalDocs } from '../src/knowledge/docs-service.ts';
 import { indexTerms, SurrealDocsRepository } from '../src/knowledge/surreal-docs.ts';
 const d='11111111-1111-4111-8111-111111111111',v='22222222-2222-4222-8222-222222222222',k='33333333-3333-4333-8333-333333333333';
 function rig(answer:(q:string,args:Record<string,unknown>)=>unknown[],failed=false){
@@ -34,6 +35,27 @@ describe('dedicated document repository',()=>{
   expect(r.log[0]).toBe('BEGIN'); expect(r.log.slice(-2)).toEqual(['COMMIT','CLOSE']);
   const i=r.log.findIndex(q=>q.includes("CREATE type::record('docs_outbox'"));expect(r.binds[i-1]).toEqual({key:expect.stringMatching(/^[a-f0-9]{64}$/),op:'put',actor:'actor',doc:d,revision:0,draft:v});
   expect(r.log.join('')).not.toContain(body);
+ });
+ test('only the exact request index opens a fresh receipt read; no receipt is not success',async()=>{
+  for(const [index,requeries] of [['docs_request',1],['docs_unique_review',0]] as const) {
+    let receipts=0;
+    const r=rig(q=>{
+      if(q.includes('SELECT request_digest')) { receipts++; return []; }
+      if(q.startsWith('SELECT')) return [];
+      if(q.includes("CREATE type::record('docs_version'")) {
+        throw new ValidationError({kind:'Validation',code:0,message:
+          `Database index \`${index}\` already contains a conflicting value in another record`});
+      }
+      return [{id:'synthetic'}];
+    });
+    const docs=new InternalDocs(r.repo,{enabled:()=>true,admit:async()=>'allow'});
+    await expect(docs.put({subject:'actor',registered:true,allowed:true},
+      {baseVersion:0,ledger:'decision',title:'合成决策',body:'合成正文',requestKey:k})).rejects.toMatchObject({code:'unavailable'});
+    expect(receipts).toBe(1+requeries);
+    expect(r.log.some(q=>q.includes('docs_outbox'))).toBe(false);
+    expect(r.log.filter(q=>q.includes("CREATE type::record('docs_version'"))).toHaveLength(1);
+    expect(r.log.filter(q=>q==='CANCEL')).toHaveLength(1+requeries);
+  }
  });
  test('outbox insert failure cancels and does not echo diagnostic material',async()=>{
   const r=rig(q=>{if(q.includes('docs_outbox'))throw Error('synthetic transport material'); return []});

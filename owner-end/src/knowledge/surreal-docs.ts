@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { Surreal, SurrealTransaction } from 'surrealdb';
-import { DocsError, type AuditEvent, type DocsRepository, type DocsTransaction, type Draft, type DraftMeta, type Hit, type Version, type Ledger } from './docs-service.ts';
+import { ValidationError, type Surreal, type SurrealTransaction } from 'surrealdb';
+import { DocsError, DocsRequestKeyCollision, type AuditEvent, type DocsRepository, type DocsTransaction, type Draft, type DraftMeta, type Hit, type Version, type Ledger } from './docs-service.ts';
 
 type Queryable = Pick<Surreal, 'query'> | Pick<SurrealTransaction, 'query'>;
 type Row = Record<string, unknown>;
@@ -13,6 +13,12 @@ const integer = (x:unknown):number => Number.isSafeInteger(x) && (x as number)>=
 const ledger = (x:unknown):Ledger => x==='decision'||x==='dispatch' ? x : bad();
 // Never expose SDK diagnostics, query arguments, body text, or transport response.
 const hide = (e:unknown):never => { throw e instanceof DocsError ? e : new DocsError('unavailable'); };
+// The pinned fork masks values for RECORD sessions and returns a ValidationError.
+// Match the exact fixed index failure, not arbitrary validation/unique/transport errors.
+function isRequestIndexCollision(e:unknown):boolean {
+  return e instanceof ValidationError &&
+    e.message === 'Database index `docs_request` already contains a conflicting value in another record';
+}
 const result = async(db:Queryable, sql:string, vars:Record<string,unknown>={}) => {
   const items = await db.query<[unknown]>(sql,vars);
   if(items.length!==1 || !Array.isArray(items[0])) return bad();
@@ -40,6 +46,7 @@ export function indexTerms(input:string):string {
 
 class Tx implements DocsTransaction {
   private pending:Draft|null=null;
+  attemptedRequestInsert=false;
   constructor(private db:Queryable) {}
   async head(docId:string) {
     const r=one(await result(this.db,'SELECT revision, IF head != NONE THEN record::id(head) ELSE NONE END AS active FROM type::record("docs_document",$doc);',{doc:id(docId)}));
@@ -64,6 +71,7 @@ class Tx implements DocsTransaction {
       if(d.baseVersion!==0) conflict();
       expectOne(await result(this.db,"CREATE type::record('docs_document',$doc) SET ledger=$ledger,revision=0,state='unpublished' RETURN id;",v));
     } else if(h.revision!==d.baseVersion || h.ledger!==d.ledger) conflict();
+    this.attemptedRequestInsert=true;
     expectOne(await result(this.db,"CREATE type::record('docs_version',$draft) SET doc=type::record('docs_document',$doc),author_ref=$actor,request_key=$key,request_digest=$digest,base_revision=$base,title=$title,body=$body,created_at=time::now() RETURN id;",v));
     expectOne(await result(this.db,"CREATE type::record('docs_review',$draft) SET draft=type::record('docs_version',$draft),doc=type::record('docs_document',$doc),state='pending',revision=$base RETURN id;",v));
   }
@@ -111,7 +119,11 @@ export class SurrealDocsRepository implements DocsRepository {
     return this.using(async(db)=>{
       const scope=await db.beginTransaction(); const tx=new Tx(scope);
       try { const v=await run(tx); tx.complete(); await scope.commit(); return v; }
-      catch(e) { await scope.cancel().catch(()=>{}); throw e; }
+      catch(e) {
+        await scope.cancel().catch(()=>{});
+        if (tx.attemptedRequestInsert && isRequestIndexCollision(e)) throw new DocsRequestKeyCollision();
+        throw e;
+      }
     });
   }
   async searchPublished(terms:readonly string[],limit:number) {

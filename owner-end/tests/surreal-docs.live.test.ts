@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { Surreal } from 'surrealdb';
 import { SurrealDocsRepository } from '../src/knowledge/surreal-docs.ts';
-import { InternalDocs } from '../src/knowledge/docs-service.ts';
+import { InternalDocs, type DocsTransaction } from '../src/knowledge/docs-service.ts';
 
 async function port() {
  const s=createServer(); await new Promise<void>((resolve,reject)=>s.once('error',reject).listen(0,'127.0.0.1',resolve));
@@ -30,21 +30,39 @@ test.skipIf(!bin)('real local WS/RECORD: idempotency, CAS, publish/search/retrac
   for(const tbl of ['docs_actor','docs_document','docs_review','docs_version','docs_published','docs_outbox','docs_outbox_ack']){
     await root.query(`DEFINE TABLE ${tbl} SCHEMALESS PERMISSIONS FOR select,create,update,delete WHERE $auth.id = docs_actor:synthetic;`);
   }
-  await root.query('DEFINE ANALYZER fixture_words TOKENIZERS blank FILTERS lowercase; DEFINE INDEX fixture_fts ON docs_published FIELDS search_terms FULLTEXT ANALYZER fixture_words BM25; DEFINE INDEX fixture_key ON docs_version FIELDS author_ref,request_key UNIQUE; CREATE docs_actor:synthetic;');
+  await root.query('DEFINE ANALYZER fixture_words TOKENIZERS blank FILTERS lowercase; DEFINE INDEX fixture_fts ON docs_published FIELDS search_terms FULLTEXT ANALYZER fixture_words BM25; DEFINE INDEX docs_request ON docs_version FIELDS author_ref,request_key UNIQUE; CREATE docs_actor:synthetic;');
   const key=randomBytes(32).toString('hex');
   // The key is short-lived random test-only data. Avoid debug logging SDK errors or test tokens.
   await root.query("DEFINE ACCESS smoke ON DATABASE TYPE RECORD WITH JWT ALGORITHM HS256 KEY '"+key+"';");
   const part=(o:object)=>Buffer.from(JSON.stringify(o)).toString('base64url');
   const stem=part({alg:'HS256',typ:'JWT'})+'.'+part({ns:'fixture',db:'smoke',ac:'smoke',id:'docs_actor:synthetic',exp:Math.floor(Date.now()/1000)+60});
   const jwt=stem+'.'+createHmac('sha256',key).update(stem).digest('base64url');
-  const repo=new SurrealDocsRepository(async()=>{const db=new Surreal({streaming:false});try{
+  const open=async()=>{const db=new Surreal({streaming:false});try{
     await db.connect(url,{reconnect:false});await db.authenticate(jwt);await db.use({namespace:'fixture',database:'smoke'});return db;
-  }catch{await db.close().catch(()=>{});throw Error('fixture_auth_failed');}});
+  }catch{await db.close().catch(()=>{});throw Error('fixture_auth_failed');}};
+  const repo=new SurrealDocsRepository(open);
   const svc=new InternalDocs(repo,{enabled:()=>true,admit:async()=>'allow'});
   const bot={subject:'fixture-bot',registered:true,allowed:true},owner={subject:'fixture-owner',isOwner:true};
   const arg={baseVersion:0,title:'合成纸船',body:'纸船比赛使用再生纸',ledger:'decision',requestKey:randomUUID()};
   const first=await svc.put(bot,arg);
   expect(await svc.put(bot,arg)).toEqual(first);
+  class StaleFirstLookup extends SurrealDocsRepository {
+    private stale=true;
+    override transaction<T>(run:(tx:DocsTransaction)=>Promise<T>) {
+      return super.transaction(async tx=>{
+        if(this.stale) {
+          this.stale=false;
+          // Model the loser having already read an older snapshot. The actual failing
+          // CREATE, unique check/cancel, and second authenticated read use the real fork.
+          tx.receipt=async()=>null;
+        }
+        return run(tx);
+      });
+    }
+  }
+  const loser=()=>new InternalDocs(new StaleFirstLookup(open),{enabled:()=>true,admit:async()=>'allow'});
+  expect(await loser().put(bot,arg)).toEqual(first);
+  await expect(loser().put(bot,{...arg,body:'另一段合成正文'})).rejects.toMatchObject({code:'conflict'});
   expect((await svc.search(bot,{query:'纸船比赛'})).hits).toHaveLength(0);
   const other={...bot,subject:'fixture-other'};
   const isolated=await svc.put(other,arg);

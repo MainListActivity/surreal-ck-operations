@@ -536,7 +536,7 @@ export interface ProjectView {
   runbooks: string[];
   notes?: string;
   /**
-   * 该项目登记仓库部署出的服务（公司服务全景 landscape/company-landscape.json 经 repo.project 关联）：
+   * 该项目登记仓库部署出的服务（部署侧受限服务登记经 repo.project 关联）：
    * 主机、单元、部署与回滚随任务下发，员工据此知道改了哪个服务、怎么回滚。
    */
   services?: Array<{

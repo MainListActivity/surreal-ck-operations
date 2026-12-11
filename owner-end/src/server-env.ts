@@ -38,7 +38,6 @@ export function readServerEnvironment(source: Record<string, string | undefined>
     DOCS_DB_ACCESS: source.DOCS_DB_ACCESS,
     DOCS_CLIENT_ID: source.DOCS_CLIENT_ID,
     DOCS_CLIENT_SECRET: source.DOCS_CLIENT_SECRET,
-    DOCS_ADMISSION_ALLOWLIST: source.DOCS_ADMISSION_ALLOWLIST,
     OWNER_RELEASE_VERSION: source.OWNER_RELEASE_VERSION,
     OWNER_RELEASE_SHA: source.OWNER_RELEASE_SHA,
   };

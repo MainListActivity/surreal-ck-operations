@@ -1,28 +1,35 @@
 import {test,expect} from 'bun:test';
-import {createDocsAdmission,reviewedDocumentDigest} from '../src/knowledge/docs-admission.ts';
-import {InternalDocs} from '../src/knowledge/docs-service.ts';
-import type {DocsRepository} from '../src/knowledge/docs-service.ts';
+import {scanDocsDraft} from '../src/knowledge/docs-admission.ts';
+import {InternalDocs, type DocsRepository, type DocsTransaction, type Draft} from '../src/knowledge/docs-service.ts';
 const fixture = {actor:'synthetic-source',ledger:'decision' as const,title:'合成決議',body:'测试条目'};
-const exact = reviewedDocumentDigest(fixture.ledger,fixture.title,fixture.body);
-test('source approval requires the exact canonical content, independent of actor input', async()=>{
-  const accept=createDocsAdmission(JSON.stringify([exact]));
-  expect(await accept(fixture)).toBe('allow');
-  expect(await accept({...fixture,body:fixture.body+'。'})).toBe('deny');
-  expect(await accept({...fixture,ledger:'dispatch'})).toBe('deny');
+const principal={subject:fixture.actor,registered:true,allowed:true};
+
+test('scanner permits clean decision and dispatch drafts without per-document hashes', async()=>{
+  expect(await scanDocsDraft(fixture)).toBe('allow');
+  expect(await scanDocsDraft({...fixture,body:fixture.body+'。',ledger:'dispatch'})).toBe('allow');
+  await expect(scanDocsDraft({...fixture,body:''})).resolves.toBe('deny');
 });
-test('deployment config errors and unknown sources close writes', async()=>{
-  for(const value of [null,undefined,'','*','[',{},'[]','["*"]',JSON.stringify([exact,exact]),'x'.repeat(18001)])
-    expect(await createDocsAdmission(value)(fixture)).toBe('deny');
-});
-test('even explicitly approved source is refused by credential scan before transaction',async()=>{
-  for(const body of ['密码：合成数据','Bearer synthetic-fixture','客户资料：仅为测试']) {
+test('production scanner rejects normalized private content before any transaction',async()=>{
+  for(const body of ['密码：合成数据','Bearer synthetic-fixture','客户资料：仅为测试','Ｂｅａｒｅｒ synthetic-fixture']) {
     let invoked=false;
     const repo={transaction:()=>{invoked=true;throw Error('test')}} as unknown as DocsRepository;
-    const admit=createDocsAdmission(JSON.stringify([reviewedDocumentDigest(fixture.ledger,fixture.title,body)]));
-    const svc=new InternalDocs(repo,{enabled:()=>true,admit});
-    await expect(svc.put({subject:fixture.actor,registered:true,allowed:true},{
+    const svc=new InternalDocs(repo,{enabled:()=>true,admit:scanDocsDraft});
+    await expect(svc.put(principal,{
       ledger:fixture.ledger,title:fixture.title,body,baseVersion:0,requestKey:crypto.randomUUID(),
     })).rejects.toThrow('content_denied');
     expect(invoked).toBe(false);
   }
+});
+test('clean writes produce only drafts; a scanner exception leaves zero writes',async()=>{
+  let writes=0, transactions=0;
+  const repo={transaction:async (fn:(tx:DocsTransaction)=>Promise<unknown>)=>{
+    transactions++;
+    return fn({receipt:async()=>null,head:async()=>null,createDraft:async(draft:Draft)=>{
+      expect(draft.status).toBe('draft'); writes++;
+    },recordReceipt:async()=>{},appendOutbox:async()=>{}} as unknown as DocsTransaction);
+  }} as unknown as DocsRepository;
+  const raw={ledger:fixture.ledger,title:fixture.title,body:fixture.body,baseVersion:0,requestKey:crypto.randomUUID()};
+  await expect(new InternalDocs(repo,{enabled:()=>true,admit:scanDocsDraft}).put(principal,raw)).resolves.toHaveProperty('draftId');
+  await expect(new InternalDocs(repo,{enabled:()=>true,admit:async()=>{throw Error('fixture scanner failure')}}).put(principal,raw)).rejects.toThrow('unavailable');
+  expect([transactions,writes]).toEqual([1,1]);
 });

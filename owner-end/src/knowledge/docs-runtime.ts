@@ -8,7 +8,7 @@ import { relayDocsAuditBatch } from './docs-audit-relay.ts';
 import { openDb } from '../../../src/db-connection.ts';
 import { InternalDocs } from './docs-service.ts';
 import { SurrealDocsRepository } from './surreal-docs.ts';
-import { createDocsAdmission } from './docs-admission.ts';
+import { scanDocsDraft } from './docs-admission.ts';
 
 export const DOCS_AUDIENCE = 'internal-docs-gateway';
 const TIME_BUDGET_MS = 12_000;
@@ -75,7 +75,7 @@ export function docsRuntimeOf(cfg: Config): InternalDocs | undefined {
   if (!store || !cfg.docsRuntime) return undefined;
   return new InternalDocs(store, {
     enabled: () => true,
-    admit: createDocsAdmission(cfg.docsRuntime.admission),
+    admit: scanDocsDraft,
   });
 }
 

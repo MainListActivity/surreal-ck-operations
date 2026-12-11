@@ -9,6 +9,8 @@ import {
   type FakeCall, type KeyFixture,
 } from './_support.ts';
 import worker from '../src/worker.ts';
+import { installLandscapeSource } from '../../src/landscape.ts';
+import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
 import { handleCompanyMcp, verifyMcpToken, type McpDeps } from '../src/mcp.ts';
 import { authenticate } from '../src/auth/caller.ts';
 import { HARD_OWNER_ONLY, matchesCommand } from '../../src/command-guard.ts';
@@ -243,12 +245,18 @@ describe('公司 MCP 工具', () => {
   });
 
   test('company_landscape 结果与 landscape.get 一致', async () => {
-    const token = await mcpToken();
-    const { db } = boundDb();
-    const { body } = await callTool(token, db, 'company_landscape', {});
-    const value = resultOf(body)?.structuredContent as { landscape: { hosts: unknown[] }; observations: unknown[] };
-    expect(value.landscape.hosts.length).toBeGreaterThan(0);
-    expect(value.observations).toEqual([]);
+    installLandscapeSource(() => ({ version: 1, updatedAt: 'synthetic', rules: [],
+      hosts: [{id:'sample',kind:'vps',baselineUnits:[]}],
+      repos: [{id:'sample',github:'example/demo',purpose:'test',status:'active'}],
+      services: [{id:'a',repo:'sample',host:'sample',kind:'systemd',unit:'example.service',deploy:'sample',rollback:'sample',status:'active'}] }));
+    try {
+      const token = await mcpToken();
+      const { db } = boundDb();
+      const { body } = await callTool(token, db, 'company_landscape', {});
+      const value = resultOf(body)?.structuredContent as { landscape: { hosts: unknown[] }; observations: unknown[] };
+      expect(value.landscape.hosts.length).toBeGreaterThan(0);
+      expect(value.observations).toEqual([]);
+    } finally { installPrivateLandscapeReader(); }
   });
 
   test('company_ops 白名单工具入队：actor=current_employee、task 正确，超时 pending', async () => {
