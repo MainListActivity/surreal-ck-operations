@@ -40,6 +40,7 @@ export function readServerEnvironment(source: Record<string, string | undefined>
     DOCS_CLIENT_SECRET: source.DOCS_CLIENT_SECRET,
     OWNER_RELEASE_VERSION: source.OWNER_RELEASE_VERSION,
     OWNER_RELEASE_SHA: source.OWNER_RELEASE_SHA,
+    OWNER_SUBJECTS: source.OWNER_SUBJECTS,
   };
   readConfig(env);
   return env;

@@ -44,6 +44,7 @@
 | `GATEWAY_CLIENT_ID`、`CRON_CLIENT_ID`、`VIEWER_CLIENT_ID` | 网关、定时任务、查看者的机器客户端 id（公开） |
 | `COMPANY_DB_URL`、`COMPANY_NS`、`COMPANY_DB` | 公司 SurrealDB 的地址、命名空间和数据库（生产为 `wss://data.maplayer.top/rpc`、`company`、`main`） |
 | `PROTECTED_CF_SCRIPTS`、`PROTECTED_D1_IDS` | 可选，逗号分隔。追加到按目标锁定的 Worker 脚本名与 D1 数据库 id，只能追加，不能移除默认项。默认已含老板端 `company-owner-end`、ma_hono 的 Worker `ma-auth`，以及 ma_hono 的 D1 `621dbcf7-ddcc-4099-8df2-3ec076830857` |
+| `OWNER_SUBJECTS` | 必需，逗号分隔的老板主体名单（令牌 `sub` 精确匹配）。公司租户网页客户端对任何登录用户都固定签发 `ac=owner`，只有名单内的主体才算老板；空或缺失 = 拒绝一切老板身份（fail-closed）。**部署顺序：先在主机/Worker 变量里填好名单，再上含此校验的代码**，否则老板自己也会被锁在外面 |
 
 ### 云后端密钥（由服务管理器读取保护配置文件，不写进代码）
 

@@ -52,6 +52,9 @@ export interface Env {
   DOCS_CLIENT_ID?: string;
   DOCS_CLIENT_SECRET?: string;
   DEV_DB_ROOT_PASS?: string;
+  /** 老板主体名单（逗号分隔的 sub）。空或缺失 = 拒绝所有老板身份（fail-closed）：
+   * 公司租户的网页客户端对任何登录用户都固定签发 ac=owner，只有名单内的主体才算老板。 */
+  OWNER_SUBJECTS?: string;
 }
 
 export interface IdpConfig {
@@ -83,6 +86,8 @@ export interface ClientCredential {
 export interface Config {
   idp: IdpConfig;
   db: DbConfig;
+  /** 老板主体名单（sub 精确匹配）；空数组 = 拒绝所有老板身份（fail-closed，见 auth/caller.ts）。 */
+  ownerSubjects: string[];
   /** 按目标的老板专属锁（owner-locks.ts）：公司租户、受保护的 Worker 脚本与 D1，默认值加上配置的追加项。 */
   locks: LockTargets;
   gateway?: ClientCredential;
@@ -158,7 +163,7 @@ export function readConfig(env: Env): Config {
     database: need(env.COMPANY_DB, 'COMPANY_DB'),
   };
   const locks = lockTargetsOf(idp.tenantId, listOf(env.PROTECTED_CF_SCRIPTS), listOf(env.PROTECTED_D1_IDS));
-  const config: Config = { idp, db, locks, deleteExpiredTrials: env.TRIAL_RETENTION_DELETE === '1' };
+  const config: Config = { idp, db, locks, ownerSubjects: listOf(env.OWNER_SUBJECTS), deleteExpiredTrials: env.TRIAL_RETENTION_DELETE === '1' };
   const docsGrants = readDocsGrants(env.DOCS_ENABLED, env.DOCS_PRINCIPAL_GRANTS);
   if (docsGrants.length > 0) {
     const namespace = text(env.DOCS_DB_NAMESPACE), database = text(env.DOCS_DB_DATABASE), access = text(env.DOCS_DB_ACCESS);

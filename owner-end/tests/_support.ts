@@ -20,6 +20,8 @@ export function testEnv(extra: Partial<Record<keyof Env, string>> = {}): Env {
     COMPANY_DB_URL: DB_URL,
     COMPANY_NS: 'company',
     COMPANY_DB: 'main',
+    // 测试默认老板名单只含虚构的 owner-user；要验空名单拒绝时显式传 OWNER_SUBJECTS: ''。
+    OWNER_SUBJECTS: 'owner-user',
     ...extra,
   } as Env;
 }
