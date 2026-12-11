@@ -36,7 +36,7 @@ const usage = `Usage: pnpm run admin <command>
   bind <employee-id> <paseo-agent-id> [def-id]
   retire <employee-id> <reason>           退役实例并撤销凭证
   jev-test                                测试 Jev 决策模型连通性（需 JEV_API_KEY）
-  project set <file.json>                 写入/更新项目环境（结构见 docs/agent-operations.md）
+  project set <file.json>                 写入/更新项目环境（用 project check 校验输入）
   project list                            列出项目环境与凭证名（不含值）
   project lengths <项目>                   只读展示项目公开文本的 UTF-8 字节/计数与上限（不含正文）
   project check <file.json>               只读校验候选项目输入，不写库

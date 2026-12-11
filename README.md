@@ -30,6 +30,6 @@ pnpm run company status                       # 公司运行概况
 - [节点运维手册](docs/company-service-operations.md)、[节点升级与回退](docs/company-upgrades.md)、[核心契约](docs/core-contract.md)、[老板接口](docs/owner-api.md)。
 - [业务流程](docs/playbooks.md)、[经营节奏](docs/management.md)。
 
-任务、身份、租约与审计存于云端公司库（SurrealDB，生产默认 `company/main`），节点只通过云端配置（`COMPANY_DB_URL`、`IDP_ISSUER` 等）连接它。节点上只运行原生执行端（launchd `org.surrealck.native.<节点ID>`，派工、员工通道、交付预览与老板接口都在其中，版本由它自更新），0.13.85 起没有 Paseo 插件。0.7.1 起没有本机公司库与备份。员工按 `employee_def.weight` 加权派工。0.5.0 起不再有员工绩效评分，任务完成后按 `task_cost` 结算成本。v2 的 `scripts/queue.py` 与 `agents/registry.json` 仅用于收尾旧工单。
+任务、身份、租约与审计存于云端公司库（SurrealDB，生产默认 `company/main`），节点只通过云端配置（`COMPANY_DB_URL`、`IDP_ISSUER` 等）连接它。节点上只运行原生执行端（launchd `org.surrealck.native.<节点ID>`，派工、员工通道、交付预览与老板接口都在其中，版本由它自更新），0.13.85 起没有 Paseo 插件。0.7.1 起没有本机公司库与备份。员工按 `employee_def.weight` 加权派工。0.5.0 起不再有员工绩效评分，任务完成后按 `task_cost` 结算成本。旧队列仅用于收尾遗留工单；其员工登记与服务拓扑由部署侧受限配置提供，不随仓库或包分发。
 
-技术规格与代码在 [产品仓库](https://github.com/MainListActivity/surreal_ck)。客户原件、凭证和合同正文留在授权存储，运营仓库只保留必要证据。
+技术规格与代码在 [产品仓库](https://github.com/MainListActivity/surreal_ck)。客户原件、凭证和合同正文留在授权存储，公开仓库仅保留合成验证与公开摘要；真实验收原件留在受控记录。
