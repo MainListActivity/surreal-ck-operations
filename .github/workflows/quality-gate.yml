@@ -102,6 +102,7 @@ jobs:
           COMPANY_DB_URL: ${{ secrets.COMPANY_DB_URL }}
           IDP_ISSUER: ${{ secrets.IDP_ISSUER }}
           MIGRATOR_CLIENT_ID: ${{ secrets.MIGRATOR_CLIENT_ID }}
+          OWNER_SUBJECTS: ${{ secrets.OWNER_SUBJECTS }}
         run: |
           set -eu
           bun scripts/company-migrate.ts
