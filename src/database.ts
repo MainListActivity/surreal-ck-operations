@@ -736,11 +736,24 @@ export class CompanyDatabase {
         throw new Error('unmapped_schema_upgrade_manual_plan installed=' + version + ' target=' + CLOUD_SCHEMA_VERSION);
       }
       await route.apply(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
-      // 055 访问方式在每次迁移/ bootstrap 都重放（DEFINE ACCESS OVERWRITE 幂等，不触碰表结构与 schema_version）：
-      // 签发方轮换与老板名单收紧随配置演进生效；核验证书在前，重放只在全部核验通过后执行。
-      // 本机模式 055 渲染为空（无语句），重放自然为空操作。
+      // 077→077 只读验证线上 owner ACCESS 已按当前配置收紧（签发方 + sub ∈ 老板名单），不写任何 ACCESS/事件。
+      // 存量漂移即拒绝启动、不自动改写：确需改存量走单独授权、只改 owner 一条（生产 21:01Z 的手工收紧即此路径）。
+      // 本机模式 055 渲染为空（未应用公司库访问方式），无验证对象。fresh/restore 由计划本身固化收紧后的 055。
       const accessStep = steps.find((step) => step.file === '055-access.surql');
-      if (accessStep?.sql.trim()) await runMigrationFile(accessStep.file, accessStep.sql, query, { log });
+      if (accessStep?.sql.trim() && accessStep.accessRendering) {
+        const { issuer, ownerSubjects } = accessStep.accessRendering;
+        const raw = await query('RETURN (INFO FOR DB).accesses.owner;', undefined, undefined);
+        const owner = Array.isArray(raw) && typeof raw[0] === 'string' ? raw[0] : '';
+        const missing: string[] = [];
+        if (!owner.includes('NOTINSIDE')) missing.push('sub 名单约束');
+        for (const sub of ownerSubjects ?? []) { if (!owner.includes(`'${sub}'`)) missing.push('名单主体'); }
+        if (!owner.includes(`'${issuer}'`)) missing.push('签发方');
+        if (missing.length > 0) {
+          throw new Error('owner_access_not_tightened：线上 owner ACCESS 未按当前配置收紧（缺' + [...new Set(missing)].join('、')
+            + '）。不自动改写存量——请经单独授权只在库上重放 owner 一条 DEFINE ACCESS（与 055 渲染一致）后再启动');
+        }
+        log?.('migration status=owner_access_tightened_verified_readonly');
+      }
       return;
     }
     await runMigrationPlan(steps, query, { log, mode:'fresh' });

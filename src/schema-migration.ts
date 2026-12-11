@@ -191,10 +191,11 @@ export interface MigrationStep {
 // A release or plan change requires a newly reviewed upgrade policy, not an automatic re-pin.
 // 0.13.97 裁决：新增 077-feedback-triage-alert.surql（仅放宽 ops_alert.source 枚举）与其 schema_version 77
 // inline 登记，计划 126 个有序条目；哈希按与 0.13.96 相同的算法对完整有序计划独立复算后登记。
-// 0.13.102 安全裁决（P0）：055 owner ACCESS 收紧为「签发方 + sub ∈ 老板名单」单行定义，
+export const CERTIFIED_01397_PLAN_SHA256 = '9e03db0993af5537e128ee00ab89830eb09621f8c8d692c0f63ef718de8e97e9';
+// 0.13.103 安全裁决（P0）：055 owner ACCESS 收紧为「签发方 + sub ∈ 老板名单」单行定义，
 // 新增 {{OWNER_SUBJECTS}} 动态占位（与 IdP 两项同例：替换值不入哈希）。模板本身变化，
-// 计划哈希按同一算法对完整有序计划独立复算后登记；空名单永不入库（渲染层 fail-closed）。
-export const CERTIFIED_01397_PLAN_SHA256 = '92d78b8a45f39542573cad6cc68711145a00e8281f10dc27617ee6b106bea361';
+// 摘要按新版本单独登记、不动旧发布共用的 0.13.97 摘要；哈希按同一算法对完整有序计划独立复算。
+export const CERTIFIED_013103_PLAN_SHA256 = '92d78b8a45f39542573cad6cc68711145a00e8281f10dc27617ee6b106bea361';
 /** 每个 release 独立登记其认证计划哈希；schema 不变的 release 沿用同一哈希（计划逐位相同），
  * schema 变化必须重新独立复算。0.13.98 裁决：schema 无变更，计划与 0.13.97 逐位一致，沿用同一哈希。 */
 export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> = {
@@ -204,6 +205,7 @@ export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> 
   '0.13.100': CERTIFIED_01397_PLAN_SHA256,
   '0.13.101': CERTIFIED_01397_PLAN_SHA256,
   '0.13.102': CERTIFIED_01397_PLAN_SHA256,
+  '0.13.103': CERTIFIED_013103_PLAN_SHA256,
 };
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
   const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];

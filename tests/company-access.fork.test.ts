@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
-import { CompanyDatabase } from '../src/database.ts';
+import { CompanyDatabase, renderCompanyAccess } from '../src/database.ts';
 import { reconcileOpsAlerts } from '../src/ops-alert.ts';
 import { taskBrief } from '../src/dispatcher/brief.ts';
 import type { ClaimResult } from '../src/contracts.ts';
@@ -283,30 +283,57 @@ run('bootstrap 本机模式：不应用 055 JWT，仅定义 075 RECORD access，
   }
 });
 
-run('bootstrap 公司模式应用 055：三种访问方式按 JWKS 地址定义；JWKS 不可达不影响 bootstrap，重放后生效', async () => {
+run('bootstrap 公司模式应用 055；已装机路径只读核验 owner 收紧：一致放行、轮换与宽松残留都拒绝启动', async () => {
   const jwks = 'http://127.0.0.1:9/.well-known/jwks.json';
-  const first = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
-    companyJwksUrl: jwks, companyIssuer: ISS, ownerSubjects: ["owner-1"] });
+  const cfg = (issuer: string) => ({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
+    companyJwksUrl: jwks, companyIssuer: issuer, ownerSubjects: ['owner-1'] });
+  const first = new CompanyDatabase(cfg(ISS));
   await first.connect();
   try {
     await first.bootstrap();
     const [info] = await first.db.query<[{ accesses: Record<string, string> }]>('INFO FOR DB;');
     for (const name of ['owner', 'runner', 'automation']) expect(info.accesses[name]).toContain(`URL '${jwks}'`);
     expect(info.accesses.owner).toContain(`$token.iss != '${ISS}'`);
+    expect(info.accesses.owner).toContain('NOTINSIDE');
   } finally {
     await first.close();
   }
-  const rotated = 'https://ma-next.example.test';
-  const second = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: PASSWORD, namespace: 'company_access_jwks', database: DATABASE,
-    companyJwksUrl: jwks, companyIssuer: rotated, ownerSubjects: ["owner-1"] });
-  await second.connect();
+  // 同配置再次 bootstrap（077→077 已装机）：owner ACCESS 与渲染一致，只读核验放行、零写
+  const same = new CompanyDatabase(cfg(ISS));
+  await same.connect();
+  try { await same.bootstrap(); } finally { await same.close(); }
+  // 签发方轮换：存量定义与配置不符即拒绝启动（不自动改写存量——轮换走单独授权）
+  const rotated = new CompanyDatabase({ ...cfg('https://ma-next.example.test') });
+  await rotated.connect();
   try {
-    await second.bootstrap();
-    const [info] = await second.db.query<[{ accesses: Record<string, string> }]>('INFO FOR DB;');
-    expect(info.accesses.runner).toContain(`$token.iss != '${rotated}'`);
+    await expect(rotated.bootstrap()).rejects.toThrow('owner_access_not_tightened');
   } finally {
-    await second.close();
+    await rotated.close();
   }
+  // 宽松残留（未收紧的旧 owner 定义）同样拒绝启动——P0 核心回归
+  // 用独立 root 连接操作库内定义（CompanyDatabase 的 db 在 bootstrap 前未选定命名空间）
+  const admin = new Surreal();
+  await admin.connect(`ws://127.0.0.1:${port}/rpc`);
+  await admin.signin({ username: 'root', password: PASSWORD });
+  await admin.use({ namespace: 'company_access_jwks', database: DATABASE });
+  sessions.push(admin);
+  await admin.query(`DEFINE ACCESS OVERWRITE owner ON DATABASE TYPE JWT URL '${jwks}'
+    AUTHENTICATE { IF $token.iss != '${ISS}' { THROW '令牌签发方不属于公司库' } }
+    DURATION FOR SESSION 15m;`);
+  const lax = new CompanyDatabase(cfg(ISS));
+  await lax.connect();
+  try {
+    await expect(lax.bootstrap()).rejects.toThrow('owner_access_not_tightened');
+  } finally {
+    await lax.close();
+  }
+  // 单独授权路径只重放 owner 一条（与 055 渲染一致）后恢复放行
+  const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwks, ISS, ['owner-1']);
+  const ownerStatement = rendered.split('\n').find((line) => line.includes('DEFINE ACCESS OVERWRITE owner'))!;
+  await admin.query(ownerStatement);
+  const healed = new CompanyDatabase(cfg(ISS));
+  await healed.connect();
+  try { await healed.bootstrap(); } finally { await healed.close(); }
 });
 
 run('owner ACCESS 名单（真实 fork 认证路径）：名单内 sub 放行，名单外同签发方同 ac=owner 也拒', async () => {
