@@ -110,7 +110,7 @@ function authed(request: Request, token: string): Request {
 
 async function callTool(token: string, db: Surreal, name: string, args: Record<string, unknown>, extra: Partial<McpDeps> = {}) {
   const response = await handleCompanyMcp(authed(rpc('tools/call', { name, arguments: args }), token), deps(db, extra));
-  return { status: response.status, body: await response.json() as Record<string, unknown> };
+  return { status: response.status, headers: response.headers, body: await response.json() as Record<string, unknown> };
 }
 
 /** tools/call 返回的 result 体（结构化错误或成功值）。 */
@@ -641,8 +641,13 @@ test('dormant docs tools require a grant and live subject, not a task lease; pri
   expect(noGrant?.isError).toBe(true);
   expect(seen).toHaveLength(0);
   const allowed = { ...cfg, docsGrants: [{ sub: SUB, provider: PRINCIPAL.providers[0]! }] };
-  const ok = resultOf((await callTool(key, db, 'docs_search', { query }, { docs, cfg: allowed, keys: fixture.keys })).body);
-  expect(ok?.structuredContent).toEqual({ hits: [{ title }] });
+  const search = await callTool(key, db, 'docs_search', { query }, { docs, cfg: allowed, keys: fixture.keys });
+  expect(search.headers.get('cache-control')).toBe('no-store');
+  expect(search.headers.get('etag')).toBeNull();
+  expect(resultOf(search.body)?.structuredContent).toEqual({ hits: [{ title }] });
+  const get = await callTool(key, db, 'docs_get', { docId: 'synthetic-id' }, { docs, cfg: allowed, keys: fixture.keys });
+  expect(get.headers.get('cache-control')).toBe('no-store');
+  expect(resultOf(get.body)?.structuredContent).toEqual({ body: 'synthetic-body-sentinel' });
   expect(seen).toHaveLength(1);
   const missing = mcpDb({ principals: [] });
   const denied = resultOf((await callTool(key, missing.db, 'docs_search', { query }, { docs, cfg: allowed, keys: fixture.keys })).body);
@@ -650,7 +655,7 @@ test('dormant docs tools require a grant and live subject, not a task lease; pri
   const failed = resultOf((await callTool(key, db, 'docs_put', { body: 'synthetic-draft-sentinel' }, { docs, cfg: allowed, keys: fixture.keys })).body);
   expect(failed?.structuredContent).toMatchObject({ error: { code: 'unavailable' } });
   expect(calls.some(c => c.sql.includes('CREATE $rid CONTENT $ev') && String(c.vars.rid).startsWith('ops_audit:'))).toBe(true);
-  for (const marker of [query, title, 'synthetic-draft-sentinel', 'synthetic-raw-error-sentinel', key]) {
+  for (const marker of [query, title, 'synthetic-body-sentinel', 'synthetic-draft-sentinel', 'synthetic-raw-error-sentinel', key]) {
     expect(JSON.stringify([calls, missing.calls])).not.toContain(marker);
   }
 });

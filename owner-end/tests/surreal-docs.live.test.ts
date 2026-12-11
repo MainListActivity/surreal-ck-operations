@@ -46,15 +46,22 @@ test.skipIf(!bin)('real local WS/RECORD: idempotency, CAS, publish/search/retrac
   const first=await svc.put(bot,arg);
   expect(await svc.put(bot,arg)).toEqual(first);
   expect((await svc.search(bot,{query:'纸船比赛'})).hits).toHaveLength(0);
+  const other={...bot,subject:'fixture-other'};
+  const isolated=await svc.put(other,arg);
+  expect(isolated.docId).not.toBe(first.docId);
+  expect(await svc.put(other,arg)).toEqual(isolated);
   const second=await svc.put(bot,{...arg,docId:first.docId,title:'合成纸船二号',requestKey:randomUUID()});
-  expect((await svc.listDrafts(owner,{})).drafts).toHaveLength(2);
+  expect((await svc.listDrafts(owner,{})).drafts).toHaveLength(3);
   const compete=await Promise.allSettled([first,second].map(x=>svc.publish(owner,{draftId:x.draftId,baseVersion:0})));
   expect(compete.filter(x=>x.status==='fulfilled')).toHaveLength(1);
   expect((await svc.get(bot,{docId:first.docId})).body).toBe(arg.body);
   expect((await svc.search(bot,{query:'纸船比赛'})).hits.map(h=>h.docId)).toEqual([first.docId]);
-  await svc.retract(owner,{docId:first.docId,version:1});expect((await svc.search(bot,{query:'纸船比赛'})).hits).toHaveLength(0);
-  const events=await repo.pending();expect(events).toHaveLength(4);
-  await repo.acknowledge(events[0].eventId);await repo.acknowledge(events[0].eventId);expect(await repo.pending()).toHaveLength(3);
+  await svc.retract(owner,{docId:first.docId,version:1});
+  expect((await svc.search(bot,{query:'纸船比赛'})).hits).toHaveLength(0);
+  await expect(svc.get(bot,{docId:first.docId})).rejects.toMatchObject({code:'not_found'});
+  await expect(svc.search(bot,{query:'纸船比赛',cursor:first.docId})).rejects.toMatchObject({code:'invalid'});
+  const events=await repo.pending();expect(events).toHaveLength(5);
+  await repo.acknowledge(events[0].eventId);await repo.acknowledge(events[0].eventId);expect(await repo.pending()).toHaveLength(4);
  }finally{
   await root.close().catch(()=>{});proc.kill();await proc.exited;await rm(dir,{recursive:true,force:true});
  }

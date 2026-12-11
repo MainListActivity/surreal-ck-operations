@@ -792,7 +792,7 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
   // 请求体上限沿用 256KB：先量再交给 SDK 传输。
   const body = await request.clone().arrayBuffer().catch(() => null);
   if (body !== null && body.byteLength > MAX_BODY_BYTES) {
-    return Response.json({ error: { code: 'invalid', message: '请求体过大' } }, { status: 400 });
+    return Response.json({ error: { code: 'invalid', message: '请求体过大' } }, { status: 400, headers: { 'cache-control': 'no-store' } });
   }
 
   const db = await deps.sessions.gateway();
@@ -802,7 +802,14 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     try {
-      return await transport.handleRequest(request);
+      const result = await transport.handleRequest(request);
+      // Results may contain revocable documents. Do not buffer SSE or let an HTTP cache
+      // replay an earlier result after a withdrawal, even for a repeated RPC request ID.
+      const headers = new Headers(result.headers);
+      headers.set('cache-control', 'no-store');
+      headers.delete('etag');
+      headers.delete('last-modified');
+      return new Response(result.body, { status: result.status, statusText: result.statusText, headers });
     } finally {
       await server.close();
     }
