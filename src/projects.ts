@@ -3,7 +3,7 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { ROLES, type ProjectView, type Role } from './contracts.ts';
 import { CompanyError } from './core-errors.ts';
 import { hostIO } from './host-io.ts';
-import { COMPANY_LANDSCAPE, servicesForProject } from './landscape.ts';
+import { optionalDeploymentLandscape, servicesForProject } from './landscape.ts';
 
 import { parseBrokerConfig } from './ops/config.ts';
 import { projectTextLengths, validateProjectTexts, type ProjectTextExisting, type ProjectTextLengths } from './input-bounds.ts';
@@ -186,13 +186,14 @@ export class ProjectStore {
     const [envs, secrets] = await this.db.query<[EnvRow[], Array<{ env: string; name: string; roles: string[] }>]>(
       `SELECT * FROM project_env WHERE project = $project ORDER BY name;
        SELECT env.name AS env, name, roles FROM env_secret WHERE env.project = $project ORDER BY name;`, { project: row.id });
+    const landscape = optionalDeploymentLandscape();
     return {
       id: String(row.id.id), name: row.name, repoPath: row.repo_path, defaultBranch: row.default_branch ?? 'main',
       release: row.release, rollback: row.rollback, redLines: row.red_lines ?? [],
       disciplines: row.disciplines?.map(d => ({ name: d.name, description: d.description, roles: d.roles })),
       pipeline: row.pipeline,
       runbooks: row.runbooks ?? [], notes: row.notes,
-      services: servicesForProject(COMPANY_LANDSCAPE, String(row.id.id)),
+      ...(landscape ? { services: servicesForProject(landscape, String(row.id.id)) } : {}),
       envs: envs.map(e => ({
         name: e.name, url: e.url, healthUrl: e.health_url, verify: e.verify,
         secrets: secrets.filter(s => s.env === e.name).map(s => ({ name: s.name, roles: s.roles as Role[] })),

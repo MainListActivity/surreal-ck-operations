@@ -8,6 +8,7 @@ import {
 import { lstat, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { installPrivateLandscapeReader } from './landscape-private-node.ts';
 import { RepoLockError } from './core-errors.ts';
 import {
   hostIOOrUndefined, installHost, type HostIO, type HostProcOptions, type HostProcResult, type RepoLockOptions, type RepoLockResult,
@@ -152,5 +153,5 @@ const nodeHost: HostIO = {
 
 /** Installs the node execution host in this process, unless a host is already installed. */
 export function installNodeHost(): void {
-  if (hostIOOrUndefined() === undefined) installHost(nodeHost);
+  if (hostIOOrUndefined() === undefined) { installHost(nodeHost); installPrivateLandscapeReader(); }
 }

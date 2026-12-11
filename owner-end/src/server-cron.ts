@@ -1,3 +1,4 @@
+import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
 import { execFile } from 'node:child_process';
 import { DAILY_CRON, MINUTE_CRON, runScheduled } from './cron.ts';
 import { sessionsOf } from './db.ts';
@@ -22,6 +23,7 @@ export async function runServerCron(cron: string, env: Env, run: typeof runSched
 }
 
 if (import.meta.main) {
+  installPrivateLandscapeReader();
   try {
     const args = process.argv.slice(2);
     if (args.length !== 1) throw Error('需要唯一的 cron 表达式参数');

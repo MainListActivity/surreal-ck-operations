@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import multiprocessing
 from pathlib import Path
 import subprocess
@@ -31,7 +32,10 @@ class QueueTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / "agents").mkdir()
+        (self.root / "private").mkdir(mode=0o700)
+        env = patch.dict(os.environ, {"SCK_SERVICE_HOME": str(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
         self.registry = {"employees": {
             name: {"role": role, "agent_id": name + "-session", "status": "active",
                    "capabilities": ["execute", "review"]}
@@ -51,7 +55,18 @@ class QueueTests(unittest.TestCase):
         self.addCleanup(mock.stop)
 
     def write_registry(self):
-        (self.root / "agents/registry.json").write_text(json.dumps(self.registry))
+        path = self.root / "private/agent-registry.json"
+        path.write_text(json.dumps(self.registry))
+        path.chmod(0o600)
+
+    def test_registry_fails_closed(self):
+        path = self.root / "private/agent-registry.json"
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "^registry_not_configured$"):
+            queue.identity("qa-a", "qa-a-session")
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "^registry_not_configured$"):
+            queue.identity("qa-a", "qa-a-session")
 
     def make_issue(self, number):
         meta = {"version": 2, "executor_role": "qa", "reviewer_role": "engineering", "depends_on": []}

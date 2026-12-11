@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   PAYLOAD_DIR,
   RUNTIME_ENTRIES,
   TOOL_SCRIPTS,
+  allowedMember,
   buildManifest,
   packTarball,
   stageRuntime,
@@ -57,7 +58,7 @@ describe('stageRuntime', () => {
     expect(readFileSync(join(stage, 'pnpm-lock.yaml'), 'utf8')).toContain('lockfileVersion');
     expect(readFileSync(join(stage, 'schema', '001.surql'), 'utf8')).toContain('DEFINE TABLE');
     expect(readFileSync(join(stage, 'src', 'runner', 'run.ts'), 'utf8')).toContain('export');
-    expect(readFileSync(join(stage, 'landscape', 'company-landscape.json'), 'utf8')).toBe('{}\n');
+    expect(existsSync(join(stage, 'landscape'))).toBe(false);
     for (const absent of ['node_modules', 'tsconfig.json', 'tests', 'docs', 'src/mod.test.ts', 'src/.ignored_draft.ts', 'src/._mod.ts', 'src/scratch.tmp']) {
       expect(() => readFileSync(join(stage, absent))).toThrow();
     }
@@ -65,9 +66,7 @@ describe('stageRuntime', () => {
 
   test('缺少白名单条目或执行端入口时拒绝暂存', async () => {
     const bare = join(root, 'bare');
-    for (const entry of RUNTIME_ENTRIES.filter(entry => entry !== 'landscape')) write(join(bare, entry === 'src' || entry === 'schema' ? `${entry}/x.ts` : entry), '\n');
-    await expect(stageRuntime(bare, join(root, 'stage-bare', PAYLOAD_DIR))).rejects.toThrow('landscape');
-    write(join(bare, 'landscape', 'a.json'), '{}');
+    for (const entry of RUNTIME_ENTRIES) write(join(bare, entry === 'src' || entry === 'schema' ? `${entry}/x.ts` : entry), '\n');
     await expect(stageRuntime(bare, join(root, 'stage-bare', PAYLOAD_DIR))).rejects.toThrow('src/runner/run.ts');
   });
 
@@ -133,6 +132,28 @@ describe('packTarball 与 buildManifest', () => {
     expect(entries).toContain(`${PAYLOAD_DIR}/src/runner/run.ts`);
     expect(entries).toContain('scripts/sck.sh');
     expect(entries).toContain('scripts/bun-runtime.sh');
+  });
+
+  test('name-only gate rejects non-code, traversal and synthetic diagnostic names', () => {
+    for (const name of ['runtime/src/../../escape.ts', '/release.json', 'runtime/src//demo.ts', 'runtime/src/qa-evidence.ts', 'runtime/src/credentials.ts', 'runtime/src/app.env', 'runtime/landscape/map.json', 'runtime/src/unsafe\nname.ts']) {
+      expect(allowedMember(name, false)).toBe(false);
+    }
+  });
+
+  test('forbidden synthetic file and symlink are not published', async () => {
+    const stage = join(root, 'stage-reject');
+    await stageRuntime(repo, join(stage, PAYLOAD_DIR));
+    await stageToolScripts(REPO_SCRIPTS, join(stage, 'scripts'));
+    await writeReleaseJson(stage, { version: VERSION, sha: SHA, requiredSchema: 60 });
+    const target = join(root, 'must-not-exist.tgz');
+    const bad = join(stage, 'runtime/src/qa-evidence.ts');
+    write(bad, 'synthetic');
+    await expect(packTarball(stage, target)).rejects.toThrow(/^release_filename_policy_rejected$/);
+    expect(existsSync(target)).toBe(false);
+    rmSync(bad);
+    symlinkSync('sck-cli.ts', join(stage, 'runtime/src/linked.ts'));
+    await expect(packTarball(stage, target)).rejects.toThrow(/^release_filename_policy_rejected$/);
+    expect(existsSync(target)).toBe(false);
   });
 
   test('manifest 通过 releaseManifestSchema，package.sha256 等于 tgz 的 sha256，不再带旧更新器资产', async () => {

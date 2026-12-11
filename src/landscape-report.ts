@@ -4,7 +4,7 @@
  * （key = landscape-drift:<hostId>，与 owner.ts 的提示记录同一约定，见 owner-notice.ts）。
  */
 import { RecordId, type Surreal } from 'surrealdb';
-import { COMPANY_LANDSCAPE, compareObservation, type Drift, type HostObservation } from './landscape.ts';
+import { deploymentLandscape, compareObservation, type Drift, type HostObservation } from './landscape.ts';
 import { raiseOwnerNotice, resolveOwnerNotice } from './owner-notice.ts';
 
 export const observationRecordId = (host: string): RecordId =>
@@ -38,7 +38,9 @@ export async function observationFreshUntil(db: Surreal, host: string, now: Date
 
 /** 比对并落库；三类差异任一非空发提示，一致则关闭，采集失败（unknown）只留观测不发提示。返回比对结果。 */
 export async function recordObservation(db: Surreal, obs: HostObservation): Promise<Drift> {
-  const drift = compareObservation(COMPANY_LANDSCAPE, obs);
+  const landscape = deploymentLandscape();
+  if (!landscape.hosts.some(item => item.id === obs.host)) throw new Error('landscape_not_configured');
+  const drift = compareObservation(landscape, obs);
   await db.query('UPSERT $record CONTENT $content;', { record: observationRecordId(obs.host), content: { ...obs, drift } });
   const key = driftNoticeKey(obs.host);
   if (!drift.unknown && (drift.undeclared.length || drift.missing.length || drift.retireStillPresent.length)) {

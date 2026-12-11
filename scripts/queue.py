@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -37,7 +38,25 @@ def metadata(i):
     return json.loads(m.group(1))
 
 def identity(employee, agent):
-    member = json.loads((ROOT / 'agents/registry.json').read_text())['employees'].get(employee)
+    try:
+        home = Path(os.environ.get('SCK_SERVICE_HOME') or Path.home() / 'Library/Application Support/SurrealCKCompany')
+        private = home / 'private'
+        ds = private.lstat()
+        if not home.is_absolute() or private.resolve() != private or not stat.S_ISDIR(ds.st_mode) or ds.st_uid != os.geteuid() or stat.S_IMODE(ds.st_mode) != 0o700:
+            raise ValueError()
+        fd = os.open(private / 'agent-registry.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding='utf-8') as stream:
+            fs = os.fstat(fd)
+            if not stat.S_ISREG(fs.st_mode) or fs.st_uid != os.geteuid() or fs.st_nlink != 1 or stat.S_IMODE(fs.st_mode) != 0o600 or fs.st_size > 1048576:
+                raise ValueError()
+            employees = json.load(stream)['employees']
+            if not isinstance(employees, dict) or not employees:
+                raise ValueError()
+            member = employees.get(employee)
+            if member is not None and (not isinstance(member, dict) or not isinstance(member.get('agent_id'), str) or not isinstance(member.get('status'), str)):
+                raise ValueError()
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        raise ValueError('registry_not_configured') from None
     if not member or member['agent_id'] != agent or member['status'] != 'active':
         raise ValueError('员工未登记、会话不匹配或未激活')
     return member
