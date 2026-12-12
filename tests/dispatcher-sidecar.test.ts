@@ -1,3 +1,4 @@
+import { QueryError } from 'surrealdb';
 import { PaseoCliError } from '../src/dispatcher/paseo.ts';
 import { ActivationRefusedError, NativeRuntime } from '../src/runner/native.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Dispatcher } from '../src/dispatcher/dispatcher.ts';
 import type { PaseoGateway } from '../src/dispatcher/paseo.ts';
-import { DEFAULT_CONFIG, buildSessionHandoff, type EmployeeInst, type EmployeeDef, type ProviderHealth, type SupervisedTask, type Workforce } from '../src/workforce.ts';
+import { DEFAULT_CONFIG, buildSessionHandoff, type EmployeeInst, type EmployeeDef, type ProviderHealth, type SupervisedTask, Workforce } from '../src/workforce.ts';
 import type { CompanyCore, ProviderQuota, TaskView, LeaseProof, WriteScopeHolder } from '../src/contracts.ts';
 import { overlap } from '../src/dispatcher/worktree-registry.ts';
 import type { OwnerDesk } from '../src/owner.ts';
@@ -1487,3 +1488,38 @@ describe('delivery scheduling', () => {
     expect((await w.dispatcher().tick()).woke.map(r => r.task)).toEqual(['eligible-normal']);
   });
 });
+
+for (const kind of ['spawn', 'send'] as const) {
+  test(`${kind} 的收尾遇同一 task 的事务冲突，重验后只投递一次并刷新快照`, async () => {
+    const w = world();
+    if (kind === 'send') {
+      const inst: EmployeeInst = { id: 'employee-9', def: 'test', role: 'engineering', provider: 'codex', model: 'fixture',
+        credential: 'fixture-9', repoHome: '/repo', sessionTask: 'send-task' };
+      inst.cwd = w.pool.commDirFor(inst.id);
+      w.instances.push(inst); w.pool.env(inst); w.pool.bindAgent(inst.id, 'agent-9'); inst.paseoAgentId = 'agent-9';
+      w.agents.set('agent-9', { id: 'agent-9', status: 'idle' });
+      w.addTask('send-task', { worktreePath: '/repo-send-task' }); w.rows[0]!.previousEmployee = inst.id;
+    } else w.addTask('spawn-task');
+    let executions = 0;
+    const finish = w.wf.finishDispatchAttempt;
+    const dbWriter = new Workforce({ db: { query: (sql: string, vars: {attempt: {id: string}; agent: string}) => ({
+      retry: async (enabled: boolean) => {
+        expect(enabled).toBe(false);
+        expect(sql).toContain('dispatch finalization generation changed');
+        if (++executions === 1) throw new QueryError({ kind: 'Query', code: -32009,
+          message: 'Transaction conflict', details: { kind: 'TransactionConflict' } });
+        await finish(vars.attempt.id, vars.agent);
+      },
+    }) } } as never);
+    w.wf.finishDispatchAttempt = dbWriter.finishDispatchAttempt.bind(dbWriter);
+    const d = w.dispatcher();
+    const report = await d.tick();
+    expect(report.woke).toHaveLength(1);
+    expect(d.dispatchSnapshot().at).toBeGreaterThan(0);
+    expect(executions).toBe(2);
+    expect(w.events.filter(e => e.startsWith(kind + ':'))).toHaveLength(1);
+    expect(w.events.filter(e => e.startsWith('markSent:'))).toHaveLength(1);
+    expect(w.events.some(e => /^(release|retire|revoke):/.test(e))).toBe(false);
+    expect(w.attempts.size).toBe(0);
+  });
+}

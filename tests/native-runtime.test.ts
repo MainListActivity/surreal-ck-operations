@@ -431,3 +431,39 @@ test('parseNativeResult 与 NativeRuntime 保留认证/限流错误诊断并脱�
     expect(state).not.toContain('super-secret-xyz');
   } finally { await f.close(); }
 });
+
+test('原生首发和唤醒：子进程已起时等待本轮开始镜像，不与承接收尾抢写', async () => {
+  let entered = 0, returned = 0;
+  let release!: () => void;
+  const f = fixture(success, { onStarted: () => new Promise<void>(resolve => { entered++; release = resolve; }) });
+  try {
+    const id = await f.runtime.spawn(input());
+    for (let n = 1; n <= 2; n++) {
+      const receipt = (n === 1 ? f.runtime.activate(id) : f.runtime.send(id, '继续')).then(() => { returned++; });
+      await until(() => entered === n);
+      await Bun.sleep(10);
+      expect(returned).toBe(n - 1);
+      release();
+      await receipt;
+      await until(() => f.events.length === n);
+      expect(returned).toBe(n);
+    }
+  } finally { release?.(); await f.close(); }
+});
+
+test('原生开始镜像超时不重派，结束事件仍等真实开始镜像', async () => {
+  let release!: () => void;
+  let starts = 0;
+  const f = fixture(success, { startMirrorWaitMs: 25, onStarted: () => new Promise<void>(resolve => { starts++; release = resolve; }) });
+  try {
+    const id = await f.runtime.spawn(input());
+    await f.runtime.activate(id);
+    expect(starts).toBe(1);
+    expect(f.events).toHaveLength(0);
+    await expect(f.runtime.send(id, 'duplicate')).rejects.toThrow();
+    release();
+    await until(() => f.events.length === 1);
+    expect(starts).toBe(1);
+    expect(f.events[0]?.outcome.kind).toBe('completed');
+  } finally { release?.(); await f.close(); }
+});

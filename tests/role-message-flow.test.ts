@@ -214,7 +214,7 @@ test('hold refuses to send; sent locks editing; the sent body is the table body'
 
 test('dispatch finalizer keeps employee attribution, message audit and binding inside one transaction', async () => {
   const calls: Array<{ sql: string; vars: Record<string, unknown> }> = [];
-  const wf = new Workforce({ db: { query: async (sql: string, vars: Record<string, unknown>) => { calls.push({ sql, vars }); return []; } } } as never);
+  const wf = new Workforce({ db: { query: (sql: string, vars: Record<string, unknown>) => ({ retry: async () => { calls.push({ sql, vars }); return []; } }) } } as never);
   await wf.finishDispatchAttempt('attempt-fixture', 'agent-fixture');
   expect(calls).toHaveLength(1);
   expect(calls[0]!.sql).toContain('BEGIN;');
@@ -225,7 +225,7 @@ test('dispatch finalizer keeps employee attribution, message audit and binding i
 
 test('dispatch finalizer resolves hold notice in the same commit as sent-lock', async () => {
   let sql = '';
-  const wf = new Workforce({ db: { query: async (query: string) => { sql = query; return []; } } } as never);
+  const wf = new Workforce({ db: { query: (query: string) => ({ retry: async () => { sql = query; return []; } }) } } as never);
   await wf.finishDispatchAttempt('attempt-fixture', 'agent-fixture');
   expect(sql).toContain('UPDATE owner_notice SET resolved_at');
   expect(sql.indexOf('UPDATE owner_notice')).toBeLessThan(sql.indexOf('COMMIT;'));
@@ -233,7 +233,7 @@ test('dispatch finalizer resolves hold notice in the same commit as sent-lock', 
 
 test('dispatch finalizer propagates transaction failure without an unguarded fallback', async () => {
   let calls = 0;
-  const wf = new Workforce({ db: { query: async () => { calls++; throw new Error('rpc disconnect'); } } } as never);
+  const wf = new Workforce({ db: { query: () => ({ retry: async () => { calls++; throw new Error('rpc disconnect'); } }) } } as never);
   await expect(wf.finishDispatchAttempt('attempt-fixture', 'agent-fixture')).rejects.toThrow('rpc disconnect');
   expect(calls).toBe(1);
 });
