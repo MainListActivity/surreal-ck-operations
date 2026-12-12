@@ -1073,7 +1073,8 @@ export class Workforce {
   async tasks(): Promise<SupervisedTask[]> {
     // Queue metadata only. Claim reads the actual task separately; never send a
     // schemaless task's prose/evidence over the runner connection on every pass.
-    const [rows] = await this.db.query<[TaskRow[]]>(
+    const recover = this.runner && this.database.runnerQueueRecovery?.();
+    const read = async () => this.db.query<[TaskRow[]]>(
       `SELECT id, title, state, version, executor_role, reviewer_role, discipline, kind, type,
               current_employee, submitted_by, previous_employee, dispatch_blocked_phase, dispatch_blocked_since,
               lease_expires_at, progress_at, blocked_to, resume_state, resume_role, quota_resets_at, owner_rerouted,
@@ -1081,6 +1082,22 @@ export class Workforce {
               code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path, goal.project AS goal_project
        FROM task WHERE state IN ['ready', 'doing', 'review', 'blocked']${this.runner ? ' AND (current_employee = NONE OR current_employee IN (SELECT VALUE record::id(id) FROM employee WHERE runner_id = $runner OR ($legacy AND runner_id = NONE)))' : ''} ORDER BY created_at, id;`,
       this.runner ? { runner: this.runner.id, legacy: this.runner.adoptLegacy === true } : {});
+    // Only the fixed SELECT above is replayable. Keep route, lease and provider
+    // operations outside this catch. Worst case: 15s + (15s + 10s) + 15s.
+    const [rows] = await read().catch(async error => {
+      const retry = recover?.(error);
+      if (!retry) throw error;
+      let outcome = 'failed';
+      try {
+        const assertReady = await retry.ready;
+        assertReady();
+        const result = await read();
+        outcome = 'recovered';
+        return result;
+      } finally {
+        console.warn(`queue retry cause=${retry.cause} at=${new Date().toISOString()} outcome=${outcome}`);
+      }
+    });
     const tasks = rows.map(supervised);
     if (tasks.some(task => task.row.type === DOT_TYPE)) {
       // One lookup per queue read, not per task. A route read failure must not stop unrelated work.
