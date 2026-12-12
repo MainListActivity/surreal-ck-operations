@@ -1,5 +1,6 @@
+import { scopedTick } from './tick-scope.ts';
 import { DispatchHealth } from './dispatch-health.ts';
-import { dispatchCategory, publishRunnerAlert, type DispatchPhase, type DispatchFault } from './health-alert.ts';
+import { dispatchCause, dispatchCategory, publishRunnerAlert, type DispatchPhase, type DispatchFault } from './health-alert.ts';
 import { createHostSampler, writeHostTelemetry, writeRuntimeObservation } from './telemetry.ts';
 import { writeAgentActivity, expireAgentActivity } from './activity-store.ts';
 import { paseoActivities } from './paseo-activity.ts';
@@ -54,7 +55,7 @@ export function watchStops(run: () => Promise<void>, intervalMs = STOP_WATCH_MS)
   const timer = setInterval(() => {
     if (busy) return;
     busy = true;
-    void run().catch(error => console.warn(`stop requests unread: ${(error as Error).message}`)).finally(() => { busy = false; });
+    void scopedTick(run, () => {}).catch(error => console.warn(`stop requests unread: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`)).finally(() => { busy = false; });
   }, Math.round(intervalMs));
   return () => clearInterval(timer);
 }
@@ -325,9 +326,9 @@ async function markDispatchAttempt(ctx: Company, at: string, ok: boolean, error 
  * the reader then reports partial/unavailable with the original counts and the pass time. A failed write leaves the
  * previous snapshot in place and records the attempt as failed, so the reader can mark it stale instead of current.
  */
-export async function persistDispatchObservation(ctx: Company): Promise<void> {
+export async function persistDispatchObservation(ctx: Company): Promise<boolean> {
   const snapshot = ctx.dispatcher.dispatchSnapshot();
-  if (!snapshot.at) return;
+  if (!snapshot.at) return false;
   const at = new Date(snapshot.at).toISOString();
   const attemptAt = new Date().toISOString();
   const originalVerdicts = snapshot.verdicts.length;
@@ -359,8 +360,9 @@ export async function persistDispatchObservation(ctx: Company): Promise<void> {
       lastObservation = json;
     }
     await markDispatchAttempt(ctx, attemptAt, true);
+    return complete;
   } catch (error) {
-    await markDispatchAttempt(ctx, attemptAt, false, (error as Error).message).catch(() => undefined);
+    await markDispatchAttempt(ctx, attemptAt, false, dispatchCategory(error)).catch(() => undefined);
     throw error;
   }
 }
@@ -388,7 +390,7 @@ function beatRunner(): void {
   if (beatBusy) return;
   beatBusy = true;
   void company()
-    .then(async ctx => {
+    .then(ctx => scopedTick(async () => {
       await ctx.runtime.heartbeat?.();
       const version = await ctx.runnerVersion().catch(() => "unknown");
       await writeRunnerHeartbeat(ctx.db.db, { runner: ctx.runnerId ?? `plugin:${process.pid}`, host: hostname(), version });
@@ -408,10 +410,10 @@ function beatRunner(): void {
       } catch { console.warn('agent activity upload deferred'); }
       // 节点记录：同一次心跳里登记本执行端的节点、主机与发行版本；失败只记 warn，与运行心跳一致。
       await beatNodeRelease(ctx.db, { node: ctx.nodeId, host: hostname(), platform: process.platform, version, sha: ctx.runnerSha, at: Math.floor(Date.now() / 1000) })
-        .catch(error => console.warn(`node release heartbeat failed: ${(error as Error).message}`));
+        .catch(error => console.warn(`node release heartbeat failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`));
       lastBeatAt = Date.now();
-    })
-    .catch(error => console.warn(`runner heartbeat failed: ${(error as Error).message}`)).finally(() => { beatBusy = false; });
+    }, () => {}))
+    .catch(error => console.warn(`runner heartbeat failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`)).finally(() => { beatBusy = false; });
 }
 
 /** 云端周期 tick 的兜底间隔：LIVE 唤醒负责及时性，周期 tick 只防漏。 */
@@ -512,90 +514,107 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
     while (!stopped) {
       let wait = 20_000;
       const timing = new DispatchTimings();
+      const saved = { observation: false, board: false, heartbeat: false };
       let phase: DispatchPhase = 'init';
       let fault: DispatchFault | undefined | null;
       let current: Company | undefined;
       try {
         const ctx: Company = await timing.measure("init", () => company());
         current = ctx;
-        phase = 'config';
-        // 先处理待投递告警，避免恢复绑定等前置错误阻断 incident 创建。
-        await reconcileOpsAlerts(ctx.db.db).catch(() => console.warn("ops alert reconciliation failed; will retry"));
-        wait = (await timing.measure("config", () => ctx.workforce.config())).pollSeconds * 1000;
-        if (ctx.db.config.cloud) {
-          // 云端：周期 tick 放宽到至少 60 秒，及时性交给 LIVE 唤醒。会话绑定失败会在下一轮重试。
-          wait = Math.max(wait, CLOUD_FALLBACK_MS);
-          cloudWake ??= new TickGate({ minGapMs: 1000, fallbackMs: CLOUD_FALLBACK_MS });
-          const gate = cloudWake;
-          cloudBinding ??= ctx.db.bindSession(client => wakeOnLive(client, () => gate.request())).then(
-            unbind => { liveUnbind = unbind; },
-            error => {
-              cloudBinding = undefined;
-              console.warn(`LIVE 唤醒未能建立，下一轮重试：${(error as Error).message}`);
-            },
-          );
-          cloudWake.started();
-        }
-        // 运维作业：认领并执行排队中的 ops_job。不等待派工 tick，长作业不挡住派工。
-        if (ctx.opsJobs) void ctx.opsJobs.drain().catch(error => console.warn(`ops job drain failed: ${(error as Error).message}`));
-        // Refresh quota and model slots BEFORE the tick so a newly published model is
-        // resolved, stale idle sessions are retired, and new work spawns on it in the
-        // same dispatch pass instead of lagging one poll behind. Quota runs without a
-        // Paseo handle too: magpie is the source for the providers Paseo never lists.
-        if (Date.now() - quotaRefreshedAt > 300_000) {
-          await timing.measure("quota", () => refreshQuota(currentHost(), ctx)).catch((error) => console.warn(`quota refresh failed: ${(error as Error).message}`));
-        }
-        const paseoHandle = currentHost();
-        if (paseoHandle && Date.now() - modelsRefreshedAt > 300_000) {
-          await timing.measure("models", () => refreshModels(paseoHandle, ctx)).catch((error) => console.warn(`model refresh failed: ${(error as Error).message}`));
-        }
-        if (Date.now() - gcRefreshedAt > GC_MS) {
-          gcRefreshedAt = Date.now();
-          await timing.measure("gc", () => runLifecycleGc(ctx)).catch((error) => console.warn(`lifecycle gc failed: ${(error as Error).message}`));
-        }
-        if (!(await ctx.workforce.config()).paused) {
-          await timing.measure("iterations", () => reconcileIterations(ctx.db.db, {
-            create: async (input, planned) => {
-              const credential = process.env.SCK_OWNER_TOKEN;
-              if (!credential) throw new Error('owner credential unavailable');
-              return createIterationTask(ctx.core, ctx.messages, credential, input, planned);
-            },
-          })).catch(() => console.warn('iteration reconciliation failed'));
-        }
-        phase = 'recovery';
-        const uncertainWorkers = new Set((await ctx.workforce.pendingDispatchAttempts()).map(a => a.employee));
-        for (const error of await ctx.workforce.recoverDispatchBindings()) console.warn(`dispatch recovery retained: ${error}`);
-        if (uncertainWorkers.size) await ctx.sidecar.adopt((await ctx.workforce.insts()).filter(i => uncertainWorkers.has(i.id)));
-        await ctx.sidecar.retryExecutions();
-        phase = 'tick';
-        const report = await timing.measure("tick", () => ctx.dispatcher.tick());
-        // Pauses and explicit resource gates are not proof that dispatch recovered.
-        if (report.skipped === 'scheduling-unavailable') fault = { phase: 'tick', category: 'unknown' };
-        else if (report.skipped) fault = null;
-        // 公司服务全景（Mac 实机核对）：跟现有循环走，不新开计时器；内部距上次观测不足 60 分钟即跳过。
-        await timing.measure("landscape", () => checkMacLandscape(ctx.db.db)).catch((error) => console.warn(`landscape check failed: ${(error as Error).message}`));
-        await timing.measure("observation", () => persistDispatchObservation(ctx)).catch((error) => console.warn(`dispatch observation write failed: ${(error as Error).message}`));
-        await timing.measure("board", () => persistBoardView(ctx)).catch((error) => console.warn(`board view write failed: ${(error as Error).message}`));
-        failures = 0;
-        const changed = report.commands || report.revoked.length || report.woke.length || report.retired.length ||
-          report.exhausted.length || (report.recovered?.length ?? 0) || report.notices.length || (report.decisions?.length ?? 0) ||
-          report.reclaimed;
-        if (changed) console.log(`tick ${JSON.stringify(report)}`);
-        phase = 'heartbeat';
-        await timing.measure("heartbeat", async () => { await ctx.db.db.query("UPSERT company_meta:dispatcher_heartbeat SET at = time::now();"); });
+        await scopedTick(async () => {
+          phase = 'config';
+          // 先处理待投递告警，避免恢复绑定等前置错误阻断 incident 创建。
+          await reconcileOpsAlerts(ctx.db.db).catch(() => console.warn("ops alert reconciliation failed; will retry"));
+          wait = (await timing.measure("config", () => ctx.workforce.config())).pollSeconds * 1000;
+          if (ctx.db.config.cloud) {
+            // 云端：周期 tick 放宽到至少 60 秒，及时性交给 LIVE 唤醒。会话绑定失败会在下一轮重试。
+            wait = Math.max(wait, CLOUD_FALLBACK_MS);
+            cloudWake ??= new TickGate({ minGapMs: 1000, fallbackMs: CLOUD_FALLBACK_MS });
+            const gate = cloudWake;
+            cloudBinding ??= ctx.db.bindSession(client => wakeOnLive(client, () => gate.request())).then(
+              unbind => { liveUnbind = unbind; },
+              error => {
+                cloudBinding = undefined;
+                console.warn(`LIVE 唤醒未能建立，下一轮重试：${(error as Error).message}`);
+              },
+            );
+            cloudWake.started();
+          }
+          // 运维作业：认领并执行排队中的 ops_job。不等待派工 tick，长作业不挡住派工。
+          if (ctx.opsJobs) void ctx.opsJobs.drain().catch(error => console.warn(`ops job drain failed: ${(error as Error).message}`));
+          // Refresh quota and model slots BEFORE the tick so a newly published model is
+          // resolved, stale idle sessions are retired, and new work spawns on it in the
+          // same dispatch pass instead of lagging one poll behind. Quota runs without a
+          // Paseo handle too: magpie is the source for the providers Paseo never lists.
+          if (Date.now() - quotaRefreshedAt > 300_000) {
+            await timing.measure("quota", () => refreshQuota(currentHost(), ctx)).catch((error) => console.warn(`quota refresh failed: ${(error as Error).message}`));
+          }
+          const paseoHandle = currentHost();
+          if (paseoHandle && Date.now() - modelsRefreshedAt > 300_000) {
+            await timing.measure("models", () => refreshModels(paseoHandle, ctx)).catch((error) => console.warn(`model refresh failed: ${(error as Error).message}`));
+          }
+          if (Date.now() - gcRefreshedAt > GC_MS) {
+            gcRefreshedAt = Date.now();
+            await timing.measure("gc", () => runLifecycleGc(ctx)).catch((error) => console.warn(`lifecycle gc failed: ${(error as Error).message}`));
+          }
+          if (!(await ctx.workforce.config()).paused) {
+            await timing.measure("iterations", () => reconcileIterations(ctx.db.db, {
+              create: async (input, planned) => {
+                const credential = process.env.SCK_OWNER_TOKEN;
+                if (!credential) throw new Error('owner credential unavailable');
+                return createIterationTask(ctx.core, ctx.messages, credential, input, planned);
+              },
+            })).catch(() => console.warn('iteration reconciliation failed'));
+          }
+          phase = 'recovery';
+          const uncertainWorkers = new Set((await ctx.workforce.pendingDispatchAttempts()).map(a => a.employee));
+          for (const error of await ctx.workforce.recoverDispatchBindings()) console.warn(`dispatch recovery retained: ${error}`);
+          if (uncertainWorkers.size) await ctx.sidecar.adopt((await ctx.workforce.insts()).filter(i => uncertainWorkers.has(i.id)));
+          await ctx.sidecar.retryExecutions();
+          phase = 'tick';
+          const previousAt = ctx.dispatcher.dispatchSnapshot().at;
+          const report = await timing.measure("tick", () => ctx.dispatcher.tick());
+          // Pauses and explicit resource gates are not proof that dispatch recovered.
+          if (report.skipped === 'scheduling-unavailable') fault = { phase: 'tick', category: 'unknown' };
+          else if (report.skipped) fault = null;
+          // 公司服务全景（Mac 实机核对）：跟现有循环走，不新开计时器；内部距上次观测不足 60 分钟即跳过。
+          await timing.measure("landscape", () => checkMacLandscape(ctx.db.db)).catch((error) => console.warn(`landscape check failed: ${(error as Error).message}`));
+          const snapshot = ctx.dispatcher.dispatchSnapshot();
+          const snapshotFailure = (operation: 'observation' | 'board', error: unknown) => {
+            const category = dispatchCategory(error);
+            if (fault === undefined) fault = { phase: 'tick', category };
+            console.warn(`dispatch ${operation} write failed: ${category} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
+          };
+          if (snapshot.at && previousAt !== snapshot.at) {
+            await timing.measure("observation", async () => { saved.observation = await persistDispatchObservation(ctx); }).catch(error => snapshotFailure('observation', error));
+            await timing.measure("board", async () => { await persistBoardView(ctx); saved.board = !!snapshot.board?.at; }).catch(error => snapshotFailure('board', error));
+          }
+          if (fault === undefined && (!saved.observation || !saved.board)) fault = { phase: 'tick', category: 'unknown' };
+          if (fault === undefined || fault === null) failures = 0;
+          const changed = report.commands || report.revoked.length || report.woke.length || report.retired.length ||
+            report.exhausted.length || (report.recovered?.length ?? 0) || report.notices.length || (report.decisions?.length ?? 0) ||
+            report.reclaimed;
+          if (changed) console.log(`tick ${JSON.stringify(report)}`);
+          phase = 'heartbeat';
+          await timing.measure("heartbeat", async () => { await ctx.db.db.query("UPSERT company_meta:dispatcher_heartbeat SET at = time::now();"); saved.heartbeat = true; });
+        }, steps => console.log('dispatch steps: ' + JSON.stringify({ at: new Date().toISOString(), steps })));
       } catch (error) {
         failures++;
         wait = Math.min(wait * 2 ** Math.min(failures, 5), 300_000);
         fault = { phase, category: dispatchCategory(error) };
-        console.error(`tick failed: ${phase}/${fault.category}`);
+        console.error(`tick failed: ${phase}/${fault.category} at=${new Date().toISOString()} cause=${dispatchCause(error)}`);
         // A dropped SurrealDB socket never heals on its own; rebuild it so the next tick can run.
-        await company().then(c => c.db.ensureConnected()).catch(() => {});
+        if (current) await current.db.ensureConnected().catch(() => {});
       } finally {
-        await health.observe(fault, async event => {
+        await scopedTick(() => health.observe(fault, async event => {
           if (!current) throw new Error('dispatch database unavailable');
           await publishRunnerAlert(current.db.db, { ...event, nodeId: JSON.stringify([current.nodeId, runner]) });
-        }).catch(() => console.warn('dispatch health observation failed'));
-        console.log(`dispatch timing: ${JSON.stringify(timing.summary())}`);
+        }), () => {}).catch(() => console.warn('dispatch health observation failed'));
+        const summary = timing.summary();
+        const outcome = fault || !saved.heartbeat ? 'failed' : fault === null ? 'skipped' :
+          saved.observation && saved.board && summary.ok ? 'healthy' : 'failed';
+        console.log(`dispatch timing: ${JSON.stringify({ at: new Date().toISOString(), ...summary, ...saved,
+          outcome, ok: outcome === 'healthy', ...fault })}`);
       }
       if (stopped) break;
       await (cloudWake ? cloudWake.wait(wait) : nap(wait));

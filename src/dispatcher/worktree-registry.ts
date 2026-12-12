@@ -1,3 +1,4 @@
+import { tickStep } from '../runner/tick-step.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { RecordId } from 'surrealdb';
 import type { Surreal } from 'surrealdb';
@@ -154,7 +155,32 @@ function chooseTree(rows: Row[], list: Tree[], task: TaskView, shape: ClaimShape
 }
 
 
+// Only the runner's periodic pass is sliced. Never yield inside a tree operation:
+// no detached remover, no deletion based on authority from a previous lock.
+export class SweepCursor {
+  private previousRepo = '';
+  private readonly after = new Map<string, string>();
+  constructor(private clock = () => performance.now()) {}
+  nextRepo(repos: string[]) {
+    const sorted = [...repos].sort();
+    this.previousRepo = sorted.find(repo => repo > this.previousRepo) ?? sorted[0]!;
+    return this.previousRepo;
+  }
+  *batch<T extends { id: RecordId }>(repo: string, rows: T[], started: number) {
+    const after = this.after.get(repo) ?? '';
+    const sorted = [...rows].sort((a, b) => String(a.id.id) < String(b.id.id) ? -1 : 1);
+    const first = sorted.findIndex(row => String(row.id.id) > after);
+    for (let i = 0; i < Math.min(4, sorted.length); i++) {
+      if (i && this.clock() - started >= 20_000) return;
+      const row = sorted[(Math.max(first, 0) + i) % sorted.length]!;
+      this.after.set(repo, String(row.id.id));
+      yield row;
+    }
+  }
+}
+
 export class WorktreeRegistry {
+  private readonly sweep = new SweepCursor();
   /**
    * tree id → reason of its last recorded routine retention. A sweep runs every few minutes and keeps the same trees
    * for the same reasons; recording each unchanged retention filled worktree_audit with ~95% identical skip rows.
@@ -190,7 +216,7 @@ export class WorktreeRegistry {
     return [...refs, ...sessions.map(r => ({ ...r, session_active: !!r.enabled && !r.retired }))];
   }
   /** Import every git tree as protected before using any of them. Never reset legacy/unknown trees. */
-  private async reconcile(repo: string, list: Tree[], project?: string) {
+  private async reconcile(repo: string, list: Tree[], project?: string, remaining = Infinity) {
     const rows = await this.rows(repo);
     for (const t of list) {
       const existing = rows.find(r => r.path === t.path);
@@ -198,6 +224,7 @@ export class WorktreeRegistry {
         if (project && !existing.project) await this.db.query('UPDATE ONLY $tree SET project = $project;', { tree: existing.id, project });
         continue;
       }
+      if (remaining-- <= 0) break; // Remaining unknown trees stay untouched until a later import.
       const managedRead = t.path === siblingPath(repo, 'shared') && t.branch === `sck/shared-${hash(repo).slice(0, 12)}`;
       const protection = managedRead ? undefined : t.main ? 'repository-main' : 'legacy-or-release: manual adoption required';
       await this.db.query(`CREATE ONLY $tree CONTENT { repo: $repo, project: $project, path: $path,
@@ -468,7 +495,7 @@ export class WorktreeRegistry {
    * Shared / protected / unknown / dirty / in-grace orphans are retained with durable audit reasons.
    * Always re-checks references under the repo lock before deleting.
    */
-  async reclaimAll(input: { trigger: ReclaimTrigger; dryRun?: boolean; repos?: string[]; treeId?: string } = { trigger: 'sweep' }): Promise<ReclaimResult> {
+  async reclaimAll(input: { periodic?: boolean; trigger: ReclaimTrigger; dryRun?: boolean; repos?: string[]; treeId?: string } = { trigger: 'sweep' }): Promise<ReclaimResult> {
     const scanId = randomUUID();
     const result: ReclaimResult = { scanId, removed: [], kept: [], branchesDeleted: [], branchesRetained: [], audited: 0 };
     // The scan's first reads. A failure deletes nothing; it is audited, then rethrown for the caller to log or report.
@@ -486,13 +513,15 @@ export class WorktreeRegistry {
     // A routine sweep that changes nothing leaves no trace; its header is written once it records something.
     if (!routine) { await header(); result.audited++; }
 
-    for (const repoPath of repos) {
+    const periodic = routine && input.periodic && !input.treeId && !input.repos;
+    const started = performance.now();
+    for (const repoPath of periodic ? [this.sweep.nextRepo(repos)] : repos) {
       try {
         await this.locked(repoPath, async (repo, list) => {
-          await this.reconcile(repo, list);
+          await tickStep('reconcile', () => this.reconcile(repo, list, undefined, periodic ? 4 : Infinity));
           const rows = await this.rows(repo);
-          const refs = await this.refs(repo);
-          for (const row of rows) {
+          const refs = await tickStep('refs', () => this.refs(repo));
+          for (const row of periodic ? this.sweep.batch(repo, rows, started) : rows) {
             if (input.treeId && String(row.id.id) !== input.treeId) continue;
             const tree = list.find(t => t.path === row.path);
             const live = refs.filter(r => String(r.tree.id) === String(row.id.id));
@@ -502,7 +531,7 @@ export class WorktreeRegistry {
             // is not a release while a non-terminal task still names the tree, so the release clock waits for the task.
             // This one read decides the tree below. Only a claim binds a task to a tree, and it does so under this same lock;
             // no transition returns a done or void task to work. So the open count cannot rise before the delete decision.
-            const authority = await this.authorityOf(row.id);
+            const authority = await tickStep('authority', () => this.authorityOf(row.id));
             if (!active.length && !recovery.length && live.length && !authority.open && !authority.unreadable) {
               const latest = live.map(r => this.asDate(r.at)).filter((d): d is Date => !!d).sort((a, b) => b.getTime() - a.getTime())[0];
               if (await this.markReleased(row.id, latest)) {
@@ -515,10 +544,10 @@ export class WorktreeRegistry {
                 result.audited++;
               }
             }
-            const dirty = !!(tree && meaningfulChanges(await git(row.path, ['status', '--porcelain']).catch(() => 'unavailable')));
+            const dirty = !!(tree && meaningfulChanges(await tickStep('git_status', () => git(row.path, ['status', '--porcelain'])).catch(() => 'unavailable')));
             const status: WorktreeView['status'] = !tree ? 'missing' : tree.branch !== row.branch ? 'drift' : 'present';
             // Re-read refs inside the lock immediately before any delete decision.
-            const freshRefs = (await this.refs(repo)).filter(r => String(r.tree.id) === String(row.id.id));
+            const freshRefs = (await tickStep('refs', () => this.refs(repo))).filter(r => String(r.tree.id) === String(row.id.id));
             // A row whose tree is gone, whose task ended (refs released) and whose branch no open
             // task needs is pure litter: drop it instead of keeping a permanent "missing" alert.
             // Exclusive task trees only — shared/protected rows stay so a human can explain them.
@@ -599,7 +628,7 @@ export class WorktreeRegistry {
             // A scene failure keeps the git tree and its row so the next event point or sweep retries.
             if (this.options.sceneCleaner) {
               try {
-                const scene = (await this.options.sceneCleaner(row.path)) ?? {};
+                const scene = (await tickStep('scene', () => this.options.sceneCleaner!(row.path))) ?? {};
                 await this.audit({
                   scanId, repo, path: row.path, tree: row.id, event: 'scene_release', trigger: input.trigger,
                   ownership: { mode: row.mode }, decision: 'delete', result: 'success',

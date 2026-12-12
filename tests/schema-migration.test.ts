@@ -163,7 +163,7 @@ test('077/078 固定证书覆盖真实 126/127 个有序条目，不是动态自
   const unconfigured = buildCompanySchemaPlan(false, {});
   expect(configured).toHaveLength(127);
   for (const plan of [configured, unconfigured]) {
-    for (const release of ['0.13.104', '0.13.105', '0.13.106', '0.13.107']) {
+    for (const release of ['0.13.104', '0.13.105', '0.13.106', '0.13.107', '0.13.108']) {
       expect(() => assertCertifiedCurrentPlan(plan, release, 78, 78)).not.toThrow();
       expect(() => assertCertifiedCurrentPlan(plan.slice(0, -1), release, 78, 78)).toThrow('current_schema_plan_not_certified');
     }

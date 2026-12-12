@@ -1,3 +1,4 @@
+import { PeriodicSweep } from './tick-scope.ts';
 // 公司执行栈：由 Paseo 兼容宿主或独立原生执行端提供执行器。
 
 import { readTurnResult } from './turn-result.ts';
@@ -27,6 +28,7 @@ import type { RuntimeHost as PaseoApi } from "./host.ts";
 import type { AgentRuntime } from "./contracts.ts";
 
 export interface Company {
+  routineSweep?: PeriodicSweep;
   runtime: AgentRuntime;
   runnerId?: string;
   native?: boolean;
@@ -316,7 +318,9 @@ export function company(): Promise<Company> {
     });
     const messages = new OutboundMessageStore(db.db);
     const sckBin = process.env.SCK_TOOL_BIN ?? `${process.env.HOME}/Library/Application Support/SurrealCKCompany/bin/sck`;
+    const routineSweep = runtimeOptions?.native ? new PeriodicSweep() : undefined;
     const dispatcher = new Dispatcher({
+      routineSweep,
       providerAllowed: provider => {
         const routes = readProviderRoutes(serviceHome());
         return runtimeOptions?.dispatchAllowed?.() !== false && (!runtimeOptions?.providers || runtimeOptions.providers.includes(provider)) &&
@@ -351,7 +355,7 @@ export function company(): Promise<Company> {
       }),
       // WT02: bare call = 10-minute sweep (crash-orphan fallback); treeId+repo = event point.
       reclaimWorktrees: (input) => core.worktrees!.reclaimAll({
-        trigger: input?.trigger ?? 'sweep', treeId: input?.treeId,
+        trigger: input?.trigger ?? 'sweep', periodic: !!routineSweep && input === undefined, treeId: input?.treeId,
         repos: input?.repo ? [input.repo] : undefined }),
       sidecar,
       // Quota snapshots written by lifecycle hooks (they hold the only paseo handle).
@@ -388,7 +392,7 @@ export function company(): Promise<Company> {
       hostExec: input => hostExec(input, { keyPath: join(serviceHome(), "private", "cloud", "sck-agent-ed25519") }),
       log: message => console.log(message),
     }) : undefined;
-    return readyCompany={ runtime: paseo, native: runtimeOptions?.native, runnerId: runtimeOptions?.runner?.id, nodeId, runnerVersion: async () => runtimeOptions?.release?.version ?? "dev", runnerSha: runtimeOptions?.release?.sha ?? "dev", messages, steward, db, owner, workforce, dispatcher, core, sidecar, opsRepo, ops, sckBin, opsJobs,
+    return readyCompany={ routineSweep, runtime: paseo, native: runtimeOptions?.native, runnerId: runtimeOptions?.runner?.id, nodeId, runnerVersion: async () => runtimeOptions?.release?.version ?? "dev", runnerSha: runtimeOptions?.release?.sha ?? "dev", messages, steward, db, owner, workforce, dispatcher, core, sidecar, opsRepo, ops, sckBin, opsJobs,
       get paseo(){ return currentHost(); } };
   })();
   boot.catch(() => { boot = undefined; }); // a failed boot must not poison later calls

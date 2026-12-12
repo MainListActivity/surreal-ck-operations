@@ -1,3 +1,5 @@
+import { dispatchCategory, dispatchCause } from './runner/health-alert.ts';
+import { inTick, RPC_MS } from './runner/tick-scope.ts';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -322,10 +324,22 @@ interface CloudSession {
  * 转发到当前会话的客户端代理。调用方在构造时就拿走了 db.db，所以不能替换对象，只能把调用转到当前会话上：
  * 方法在调用时绑定到当前会话，续期后自动指向新会话。
  */
+// Track the last possible RPC deadline per session, not on the new session after rotation.
+const tickDeadline = new WeakMap<Surreal, number>();
 function forwardTo(current: () => Surreal): Surreal {
   return new Proxy(Object.create(Surreal.prototype) as Surreal, {
     get: (_target, property) => {
       const client = current();
+      if (inTick() && (property === 'query' || property === 'select')) {
+        // Bind the SDK deadline to this one operation; abort does NOT prove rollback.
+        // No retries or detached whole-pass race, preserving the dispatch uncertainty fence.
+        return (...args: unknown[]) => {
+          const session = current();
+          const scoped = session.withSignal(AbortSignal.timeout(RPC_MS));
+          tickDeadline.set(session, performance.now() + RPC_MS);
+          return Reflect.apply(scoped[property], scoped, args);
+        };
+      }
       const value: unknown = Reflect.get(client, property, client);
       return typeof value === 'function' ? value.bind(client) : value;
     },
@@ -591,7 +605,7 @@ export class CompanyDatabase {
     session.unwatch();
     await CompanyDatabase.unbindAll(session.bound);
     this.retiring.add(session.client);
-    await pause(RETIRE_GRACE_MS);
+    await pause(Math.max(RETIRE_GRACE_MS, (tickDeadline.get(session.client) ?? 0) - performance.now()));
     const requests = this.migrationRequests.get(session.client);
     if (requests?.size) {
       // 所有新语句已走新会话。不会为了迁移把旧令牌的实际认证有效期延长。
@@ -802,9 +816,11 @@ export class CompanyDatabase {
   async ensureConnected(): Promise<void> {
     this.ensureKeepalive();
     this.reconnecting ??= (async () => {
+      const probed = this.session;
       try {
-        await CompanyDatabase.withTimeout(this.db.query('INFO FOR DB;'), 10_000, 'db probe');
+        await CompanyDatabase.withTimeout(probed.query('INFO FOR DB;'), 10_000, 'db probe');
       } catch (probeError) {
+        if (this.session !== probed || this.closing) return; // stale probe after renewal
         try {
           if (this.config.cloud) {
             await this.rebuild();
@@ -813,9 +829,11 @@ export class CompanyDatabase {
             await CompanyDatabase.withTimeout(this.connect(), 15_000, 'db connect');
             await CompanyDatabase.withTimeout(this.useDatabase(), 10_000, 'db use');
           }
-          console.log(`database connection re-established (was: ${(probeError as Error).message.slice(0, 80)})`);
+          const reason = probeError instanceof Error && probeError.message.startsWith('The session has expired')
+            ? 'The session has expired' : dispatchCategory(probeError);
+          console.log(`database connection re-established (was: ${reason}) cause=${dispatchCause(probeError)} at=${new Date().toISOString()}`);
         } catch (error) {
-          console.error(`database reconnect failed: ${(error as Error).message}`);
+          console.error(`database reconnect failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
           throw error;
         }
       } finally {

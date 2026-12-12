@@ -1,3 +1,4 @@
+import { maintenanceDue, tickStep } from '../runner/tick-step.ts';
 import { dotLaneAdmits, DOT_TYPE } from '../dot-lane.ts';
 import { inWorkHours, workHoursText } from '../work-hours.ts';
 import { providerRetryBlock, unavailableProviderMessage } from './provider-failover.ts';
@@ -516,6 +517,7 @@ export interface DispatcherDeps {
    * treeId+repo+trigger at event points (lease revoke/expire) to evaluate a single tree.
    * Undefined disables reclaim.
    */
+  routineSweep?: { start(job: () => Promise<void>): void };
   reclaimWorktrees?: (input?: { trigger?: ReclaimTrigger; treeId?: string; repo?: string }) => Promise<ReclaimResult>;
   /** Remaining quota per provider (read from DB rows the Paseo plugin refreshes); feeds Jev staffing. */
   quota?: () => Promise<ProviderQuota[]>;
@@ -1110,7 +1112,7 @@ export class Dispatcher {
     // The pass set the inputs through `this`, which control-flow analysis cannot see across the await: the assertion is the contract.
     const inputs = this.passInputs as PassInputs | undefined;
     if (inputs) {
-      this.snapshot = await this.buildSnapshot(inputs);
+      this.snapshot = await tickStep('snapshot', () => this.buildSnapshot(inputs));
       await this.dailyBrief(inputs.now, inputs.cfg, report, this.snapshot.verdicts)
         .catch(error => this.log(`daily brief failed: ${(error as Error).message}`));
     }
@@ -1205,7 +1207,7 @@ export class Dispatcher {
       }
     }
 
-    const pendingTasks = this.deps.sidecar && insts.some(i => !i.paseoAgentId) ? await wf.tasks() : [];
+    const pendingTasks = this.deps.sidecar && insts.some(i => !i.paseoAgentId) ? await tickStep('queue', () => wf.tasks()) : [];
     // 1. Session health.
     const states = new Map<string, InstState>();
     const observedStatus = new Map<string, string>();
@@ -1306,7 +1308,7 @@ export class Dispatcher {
         continue;
       }
       if (status === 'closed') {
-        openTasks ??= await wf.tasks();
+        openTasks ??= await tickStep('queue', () => wf.tasks());
         // Paseo's idle collector closes only the process; idle cleanup ends the session itself once it has waited long enough.
         // Leave unused runtimes asleep; send() restores the same persistence handle after a legal claim.
         if ((inst.workspaceScope || inst.runtimeSleepRequestedAt !== undefined) && !inst.activeTask && !openTasks.some(t => t.currentEmployee === inst.id) &&
@@ -1337,7 +1339,7 @@ export class Dispatcher {
       // exactly the observed generation, without bumping its fence or reclaiming the task.
       const proof = task.row.delivery_id && Number.isInteger(task.row.fence)
         ? { deliveryId: task.row.delivery_id, fence: task.row.fence } : undefined;
-      const extended = await (proof
+      const extended = await tickStep('lease', () => proof
         ? wf.extendLease(task.id, task.currentEmployee!, LEASE_SECONDS, proof)
         : inst && this.deps.sidecar?.maintainLease ? this.deps.sidecar.maintainLease(inst, task.id)
         : Promise.resolve(false)).catch(() => false);
@@ -1348,12 +1350,12 @@ export class Dispatcher {
       await this.notice(`runtime-uncertain:${task.currentEmployee}:${task.id}`,
         `任务 ${task.id} 的执行状态或停止结果尚未确认，保留原分配并等待运行端恢复，禁止重复派工。`, report);
     };
-    const supervised = await wf.tasks();
+    const supervised = await tickStep('queue', () => wf.tasks());
     for (const task of supervised) {
       if (!task.currentEmployee) continue;
       const inst = byId.get(task.currentEmployee);
       if (isolatedTasks.has(task.id)) {
-        if (inst && await this.deps.sidecar?.maintainLease?.(inst, task.id).catch(() => false)) report.extended.push(task.id);
+        if (inst && this.deps.sidecar?.maintainLease && await tickStep('lease', () => this.deps.sidecar!.maintainLease!(inst, task.id)).catch(() => false)) report.extended.push(task.id);
         continue;
       }
       const state = inst ? states.get(inst.id) : undefined;
@@ -1389,9 +1391,9 @@ export class Dispatcher {
           await owner.resolveNotice(`runtime-uncertain:${task.currentEmployee}:${task.id}`);
           await this.revoke(task, `员工 ${inst!.id} 超过 ${cfg.stallMinutes} 分钟没有工作进度，且会话已 ${ACTIVITY_WINDOW_SECONDS / 60} 分钟无动静或超过 ${cfg.stallMinutes * STALL_ACTIVITY_CAP} 分钟上限；运行端已确认停止`, inst, report);
         } else if ((task.leaseExpiresAt ?? 0) - now < cfg.extendWithinSeconds &&
-          await (this.deps.sidecar?.maintainLease
+          await tickStep('lease', () => this.deps.sidecar?.maintainLease
             ? this.deps.sidecar.maintainLease(inst!, task.id).catch(() => false)
-            : wf.extendLease(task.id, task.currentEmployee, LEASE_SECONDS))) {
+            : wf.extendLease(task.id, task.currentEmployee!, LEASE_SECONDS))) {
           report.extended.push(task.id);
         }
         continue;
@@ -1426,7 +1428,7 @@ export class Dispatcher {
     insts = insts.filter(i => !report.retired.includes(i.id));
 
     // 2b. Jev decisions: goal triage, release go/no-go, owner-escalation routing. Undecided items stay with owner/product.
-    const tasks = await wf.tasks();
+    const tasks = await tickStep('queue', () => wf.tasks());
 
     await observeRuntimeIdle({instances:insts,states,tasks,now,workforce:wf});
     await this.settleLaneNotes();
@@ -1865,10 +1867,13 @@ export class Dispatcher {
     await dispatchLateBefore();
 
     // Jev 拿不准的目标留在老板收件箱，由老板通过 owner 接口分级；不再拉起老板分级会话。
-    if (!uncertain.length) await this.sweep(now);
+    if (!uncertain.length && maintenanceDue() && now - this.lastSweep >= 600) {
+      if (this.deps.routineSweep) this.deps.routineSweep.start(() => this.sweep(now));
+      else await this.sweep(now);
+    }
     // Slow lazy pass over terminal-task artifacts: keeps evidence/deliverables from growing
     // without bound. Skipped when the resource gate already reclaimed above (pressure path).
-    if (this.deps.reclaimArtifacts && !report.reclaimed && !uncertain.length) {
+    if (this.deps.reclaimArtifacts && !report.reclaimed && !uncertain.length && maintenanceDue()) {
       // `now` here is server time in seconds, not epoch ms: keep the cadence clock local.
       const wall = Date.now();
       if (wall - this.lastArtifactSweep >= 30 * 60_000) {
@@ -1891,10 +1896,10 @@ export class Dispatcher {
     const { git, workforce: wf, env, reclaimWorktrees } = this.deps;
     if (now - this.lastSweep < 600) return;
     if (!reclaimWorktrees && !git) return;
-    this.lastSweep = now;
+    const sweepStart = performance.now();
     try {
       if (reclaimWorktrees) {
-        const result = await reclaimWorktrees();
+        const result = await tickStep('reclaim', () => reclaimWorktrees());
         for (const path of result.removed) this.log(`reclaimed worktree ${path} scan=${result.scanId}`);
         for (const kept of result.kept) {
           if (this.keptLogged.has(kept.path + kept.reason)) continue;
@@ -1913,8 +1918,8 @@ export class Dispatcher {
         this.log(`kept worktree ${kept.path}: ${kept.reason}`);
       }
     } catch (error) {
-      this.log(`worktree sweep failed: ${(error as Error).message}`);
-    }
+      this.log('worktree sweep failed: maintenance unavailable');
+    } finally { this.lastSweep = now + Math.floor((performance.now() - sweepStart) / 1000); }
   }
 
   /**
@@ -2053,7 +2058,7 @@ export class Dispatcher {
       try {
         if (sidecar && !task) workspace = await sidecar.readWorkspace?.(existing, anchor?.task?.id, anchor?.project);
         if (sidecar && task) {
-          claim = await sidecar.claim(existing, task);
+          claim = await tickStep('lease', () => sidecar.claim(existing, task));
           if (!claim) {
             // A scope lost at claim time is task-wide, so it earns no cooldown: the next pass re-reads the holders.
             if (sidecar.claimDenial(existing.id) === 'worktree_busy') this.scopeDenied.add(task.id);
@@ -2118,12 +2123,12 @@ export class Dispatcher {
           const attempt = await wf.beginDispatchAttempt({ request: randomUUID(), message: prepared?.message.id,
             messageRevision: prepared?.message.dispatchRevision, body: body!, bodyHash: createHash('sha256').update(body!).digest('hex'), employee: existing.id, task: task?.id, kind: 'send',
             agent: existing.paseoAgentId, delivery: claim?.deliveryId, fence: claim?.fence });
-          await paseo.send(existing.paseoAgentId!, body!);
+          await tickStep('wake', () => paseo.send(existing.paseoAgentId!, body!));
           await wf.acknowledgeDispatchAttempt(attempt, existing.paseoAgentId!);
           await hooks?.afterExternal?.(existing, 'send', existing.paseoAgentId!);
           this.onboarded.add(existing.id);
           this.lastStatus.set(existing.paseoAgentId!, 'running');
-          await wf.finishDispatchAttempt(attempt, existing.paseoAgentId!);
+          await tickStep('finish', () => wf.finishDispatchAttempt(attempt, existing.paseoAgentId!));
           // 本行已由一个暖会话接续，之前轮换留下的同 scope 交班材料不再投给未来的任务。
           if (task && crossTaskReuse && typeof wf.pendingSessionHandoff === 'function') {
             const stale = await wf.pendingSessionHandoff({ project: task.projectId, domain: task.discipline, role: task.executorRole, repo: repoHome }).catch(() => undefined);
@@ -2162,7 +2167,7 @@ export class Dispatcher {
       try {
         await hooks?.beforeClaim?.(inst);
         spawnEnv = sidecar.env(inst);
-        claim = task ? await sidecar.claim(inst, task) : undefined;
+        claim = task ? await tickStep('lease', () => sidecar.claim(inst, task)) : undefined;
         if (!task) workspace = await sidecar.readWorkspace?.(inst, anchor?.task?.id, anchor?.project);
       }
       catch (error) {
@@ -2227,7 +2232,7 @@ export class Dispatcher {
           activationRequired: !!paseo.activate, binding: { cwd: spawnCwd, repoHome, model, workspaceScope, paseoWorkspace: container.workspaceId }, employee: inst.id, task: task?.id, kind: 'spawn',
           delivery: claim?.deliveryId, fence: claim?.fence });
         attemptId = attempt;
-        agentId = await paseo.spawn({
+        agentId = await tickStep('spawn', () => paseo.spawn({
           // A managed group name is not a Claude model id the thinking flag can address: the level is left unset and says so in the PR.
           title: `SCK · ${def.role} · ${inst.id}`, provider: def.provider, model, thinking: isGroupModel(model) ? undefined : def.thinking,
           mode: UNATTENDED_MODE[def.provider], cwd: spawnCwd,
@@ -2236,7 +2241,7 @@ export class Dispatcher {
           labels: { company: 'surreal-ck', employee_id: inst.id, role: def.role, def: def.id, dispatch_request: attempt },
           env: spawnEnv,
           prompt: body!,
-        });
+        }));
         this.log(`dispatch receipt ${attempt}: ${inst.id} agent=${agentId}`);
         await wf.acknowledgeDispatchAttempt(attempt, agentId);
         await hooks?.afterExternal?.(inst, 'spawn', agentId);
@@ -2244,10 +2249,10 @@ export class Dispatcher {
         if (paseo.activate) {
           await wf.prepareDispatchActivation(attempt, agentId);
           sidecar.bindAgent(inst.id, agentId);
-          await paseo.activate(agentId);
+          await tickStep('activate', () => paseo.activate!(agentId!));
           await wf.confirmDispatchActivation(attempt, agentId);
         }
-        await wf.finishDispatchAttempt(attempt, agentId);
+        await tickStep('finish', () => wf.finishDispatchAttempt(attempt, agentId!));
         // 交班材料只在新会话真正收到消息后消费；发送失败时保留给下一轮重试。
         if (handoff) await wf.consumeSessionHandoff?.(handoff.employee, handoff.key, inst.id)
           .catch(error => this.log(`session handoff not consumed: ${(error as Error).message}`));

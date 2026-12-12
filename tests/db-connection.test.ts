@@ -182,3 +182,23 @@ run('wrong root password and a rejected token both fail the login', async () => 
     await badToken.close();
   }
 });
+
+run('the scoped runtime bounds a slow real RPC; the same connection remains usable', async () => {
+  const { scopedTick } = await import('../src/runner/tick-scope.ts');
+  const db = new (await import('../src/database.ts')).CompanyDatabase({
+    url, namespace: NAMESPACE, database: DATABASE, rootUser: 'root', rootPassword: ROOT_PASSWORD,
+  });
+  try {
+    await db.connect();
+    await db.useDatabase();
+    const before = performance.now();
+    await expect(scopedTick(async () => await db.db.query('SLEEP 30s; RETURN true;'), () => {}))
+      .rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(performance.now() - before).toBeGreaterThanOrEqual(14_000);
+    expect(performance.now() - before).toBeLessThan(25_000);
+    const [ready] = await db.db.query<[boolean]>('RETURN true;').requestTimeout(30_000);
+    expect(ready).toBe(true);
+  } finally {
+    await db.close();
+  }
+}, 70_000);
