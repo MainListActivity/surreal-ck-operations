@@ -8,7 +8,7 @@ import { outboundRevisionSql } from './outbound-revision.ts';
 import { FaultStore } from './fault-store.ts';
 import { laneOf } from './lane-notes.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { RecordId } from 'surrealdb';
+import { RecordId, isRetryableConflict } from 'surrealdb';
 import type { CompanyDatabase } from './database.ts';
 import type { Principal, RetirementKind, Role, TaskId, TaskKind } from './contracts.ts';
 import { ownerActionKey } from './dispatcher/dispatch-blocked.ts';
@@ -406,6 +406,19 @@ export interface FaultEpisodeFacts {
   state: 'opened' | 'converged' | 'exhausted' | 'stopped' | 'resolved';
   evidenceRevision: number;
   notified: boolean;
+}
+
+// The callback must issue exactly one conditional database write. Never wrap
+// a dispatch pass, a provider call, or an ambiguous transport failure.
+async function guardedTaskWrite<T>(operation: 'episode' | 'lease', write: () => PromiseLike<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    if (!isRetryableConflict(error)) throw error;
+    console.warn('dispatch write retry: ' + operation + '/conflict attempt=2');
+    await new Promise(resolve => setTimeout(resolve, 50 + Math.floor(Math.random() * 100)));
+    return await write();
+  }
 }
 
 export class Workforce {
@@ -1067,9 +1080,17 @@ export class Workforce {
   
 
   /** Persists or clears a task's open dispatch-blocked episode (phase and start, unix seconds). */
-  async setDispatchBlock(taskId: TaskId, phase: string | undefined, since?: number): Promise<void> {
-    await this.db.query('UPDATE $task SET dispatch_blocked_phase = $phase, dispatch_blocked_since = $since;',
-      { task: id('task', taskId), phase: phase ?? null, since: since ?? null });
+  async setDispatchBlock(taskId: TaskId, phase: string | undefined, since: number | undefined,
+    observed: Pick<SupervisedTask, 'version' | 'dispatchBlockedPhase' | 'dispatchBlockedSince'>): Promise<boolean> {
+    // A successful claim can bump the version before clearing its former block.
+    // Clear only that episode; creating one additionally requires the original unleased version.
+    const query = `UPDATE $task SET dispatch_blocked_phase = $phase, dispatch_blocked_since = $since
+      WHERE (dispatch_blocked_phase ?? NULL) = $priorPhase AND (dispatch_blocked_since ?? NULL) = $priorSince
+      ${phase ? 'AND version = $version AND current_employee = NONE' : ''} RETURN VALUE id;`;
+    const vars = { task: id('task', taskId), phase: phase ?? null, since: since ?? null, version: observed.version,
+      priorPhase: observed.dispatchBlockedPhase ?? null, priorSince: observed.dispatchBlockedSince ?? null };
+    const [rows] = await guardedTaskWrite('episode', () => this.db.query<[unknown[]]>(query, vars).retry(false));
+    return Boolean(rows?.length);
   }
 
   /**
@@ -1156,10 +1177,11 @@ export class Workforce {
 
   async extendLease(taskId: TaskId, employeeId: string, seconds: number,
     proof?: { deliveryId: string; fence: number }): Promise<boolean> {
-    const [rows] = await this.db.query<[unknown[]]>(`UPDATE $task SET lease_expires_at = math::max([lease_expires_at ?? 0, time::unix(time::now()) + $seconds])
+    const update = () => this.db.query<[unknown[]]>(`UPDATE $task SET lease_expires_at = math::max([lease_expires_at ?? 0, time::unix(time::now()) + $seconds])
       WHERE current_employee = $employee AND delivery_id != NONE
       ${proof ? "AND delivery_id = $delivery AND fence = $fence AND state IN ['doing', 'review']" : ''} RETURN AFTER;`,
-      { task: id('task', taskId), employee: employeeId, seconds, delivery: proof?.deliveryId, fence: proof?.fence });
+      { task: id('task', taskId), employee: employeeId, seconds, delivery: proof?.deliveryId, fence: proof?.fence }).retry(false);
+    const [rows] = await (proof ? guardedTaskWrite('lease', update) : update());
     return Boolean(rows?.length);
   }
 

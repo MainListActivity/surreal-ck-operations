@@ -163,8 +163,10 @@ test('077/078 固定证书覆盖真实 126/127 个有序条目，不是动态自
   const unconfigured = buildCompanySchemaPlan(false, {});
   expect(configured).toHaveLength(127);
   for (const plan of [configured, unconfigured]) {
-    expect(() => assertCertifiedCurrentPlan(plan, '0.13.104', 78, 78)).not.toThrow();
-    expect(() => assertCertifiedCurrentPlan(plan.slice(0, -1), '0.13.104', 78, 78)).toThrow('current_schema_plan_not_certified');
+    for (const release of ['0.13.104', '0.13.105', '0.13.106']) {
+      expect(() => assertCertifiedCurrentPlan(plan, release, 78, 78)).not.toThrow();
+      expect(() => assertCertifiedCurrentPlan(plan.slice(0, -1), release, 78, 78)).toThrow('current_schema_plan_not_certified');
+    }
     expect(() => assertCertifiedCurrentPlan(plan.slice(0, -1), '0.13.103', 77, 77)).not.toThrow();
   }
   // 0.13.103 安全裁决后：当前计划（收紧模板）只在新版本摘要下通过；旧发布摘要钉的是收紧前模板，

@@ -1022,14 +1022,17 @@ export class Dispatcher {
    * seconds, like every other clock in the tick; only the verdict itself uses milliseconds.
    */
   private async recordVerdict(task: SupervisedTask, phase: DispatchPhase, home: string,
-    entries: EvaluatedEntry[] | undefined, now: number, globalBlocks: GlobalBlock[] = [], otherRepo = 0): Promise<{ verdict: DispatchVerdict; since: number }> {
+    entries: EvaluatedEntry[] | undefined, now: number, globalBlocks: GlobalBlock[] = [], otherRepo = 0): Promise<{ verdict: DispatchVerdict; since: number } | undefined> {
     const since = task.dispatchBlockedPhase === phase && task.dispatchBlockedSince ? task.dispatchBlockedSince : now;
     const verdict = evaluateDispatch({ taskId: task.id, title: task.title, phase, home, entries, globalBlocks, otherRepo,
       workflowState: task.state === 'review' ? 'review' : task.state === 'doing' ? 'doing' : 'ready',
       role: phase === 'execute' ? task.executorRole : task.reviewerRole, since: since * 1000, checkedAt: now * 1000 });
     this.verdicts.set(`${task.id}:${phase}`, verdict);
     if (task.dispatchBlockedPhase !== phase || task.dispatchBlockedSince !== since) {
-      await this.deps.workforce.setDispatchBlock(task.id, phase, since);
+      if (!await this.deps.workforce.setDispatchBlock(task.id, phase, since, task)) {
+        this.verdicts.delete(`${task.id}:${phase}`);
+        return; // A newer episode or lease won the race. Re-evaluate next pass.
+      }
     }
     return { verdict, since };
   }
@@ -1041,7 +1044,9 @@ export class Dispatcher {
    */
   private async settleBlocked(task: SupervisedTask, phase: DispatchPhase, home: string,
     entries: EvaluatedEntry[] | undefined, now: number, report: TickReport, globalBlocks: GlobalBlock[] = [], otherRepo = 0): Promise<void> {
-    const { verdict, since } = await this.recordVerdict(task, phase, home, entries, now, globalBlocks, otherRepo);
+    const record = await this.recordVerdict(task, phase, home, entries, now, globalBlocks, otherRepo);
+    if (!record) return;
+    const { verdict, since } = record;
     if (!verdict.feasible || now - since >= BLOCK_NOTICE_MS / 1000) {
       await this.notice(verdict.noticeKey, dispatchNoticeText(verdict), report);
     }
@@ -1056,7 +1061,9 @@ export class Dispatcher {
     now: number, report: TickReport, notify = false): Promise<void> {
     for (const item of work) {
       const home = item.task.repoPath ?? this.deps.env.opsRepo;
-      const { verdict, since } = await this.recordVerdict(item.task, item.purpose, home, undefined, now, Array.isArray(block)?block:[block as GlobalBlock]);
+      const record = await this.recordVerdict(item.task, item.purpose, home, undefined, now, Array.isArray(block)?block:[block as GlobalBlock]);
+      if (!record) continue;
+      const { verdict, since } = record;
       if (notify && now - since >= BLOCK_NOTICE_MS / 1000) await this.notice(verdict.noticeKey, dispatchNoticeText(verdict), report);
     }
   }
@@ -1067,7 +1074,7 @@ export class Dispatcher {
     const had = this.verdicts.delete(key);
     const persisted = task.dispatchBlockedPhase === phase;
     if (!had && !persisted) return;
-    if (persisted) await this.deps.workforce.setDispatchBlock(task.id, undefined);
+    if (persisted && !await this.deps.workforce.setDispatchBlock(task.id, undefined, undefined, task)) return;
     await this.deps.owner.resolveNotice(`dispatch-blocked:${key}`, { task: task.id, evidence: `dispatch-blocked ${phase} episode ended: dispatched` });
   }
 
@@ -1076,19 +1083,19 @@ export class Dispatcher {
    * Persisted starts count too, so an episode that began before a restart is closed as well.
    */
   private async endStaleEpisodes(tasks: readonly SupervisedTask[], queued: ReadonlySet<string>): Promise<void> {
-    const ended = new Map<string, { taskId: string; phase: DispatchPhase; persisted: boolean }>();
+    const ended = new Map<string, { taskId: string; phase: DispatchPhase; persisted?: SupervisedTask }>();
     for (const verdict of this.verdicts.values()) {
       const key = `${verdict.taskId}:${verdict.phase}`;
-      if (!queued.has(key)) ended.set(key, { taskId: verdict.taskId, phase: verdict.phase, persisted: false });
+      if (!queued.has(key)) ended.set(key, { taskId: verdict.taskId, phase: verdict.phase });
     }
     for (const task of tasks) {
       if (!task.dispatchBlockedPhase) continue;
       const phase = task.dispatchBlockedPhase as DispatchPhase;
-      if (!queued.has(`${task.id}:${phase}`)) ended.set(`${task.id}:${phase}`, { taskId: task.id, phase, persisted: true });
+      if (!queued.has(`${task.id}:${phase}`)) ended.set(`${task.id}:${phase}`, { taskId: task.id, phase, persisted: task });
     }
     for (const [key, { taskId, phase, persisted }] of ended) {
       this.verdicts.delete(key);
-      if (persisted) await this.deps.workforce.setDispatchBlock(taskId, undefined);
+      if (persisted && !await this.deps.workforce.setDispatchBlock(taskId, undefined, undefined, persisted)) continue;
       await this.deps.owner.resolveNotice(`dispatch-blocked:${key}`, { task: taskId, evidence: `dispatch-blocked ${phase} episode ended: work left the queue` });
     }
   }

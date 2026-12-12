@@ -134,6 +134,7 @@ export function world(role: EmployeeDef['role'] = 'engineering') {
     },
     setDispatchBlock: async (id: string, phase?: string, since?: number) => {
       Object.assign(rows.find(t => t.id === id)!, { dispatchBlockedPhase: phase, dispatchBlockedSince: since });
+      return true;
     },
   };
   const sentBodies: Array<{ id: string; body: string }> = [];

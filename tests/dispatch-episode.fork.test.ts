@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
-import { RecordId } from 'surrealdb';
+import { QueryError, RecordId } from 'surrealdb';
 import { CompanyDatabase } from '../src/database.ts';
 import { SurrealCompanyCore } from '../src/core.ts';
 import { LocalEnrollmentAdmin } from '../src/enrollment.ts';
@@ -67,7 +67,7 @@ async function startFork(name: string) {
     // Every write of the episode start goes through this spy, so a persisted-once claim is counted, not inferred.
     const dispatchBlockCalls: Array<{ taskId: string; phase: string | undefined; since?: number }> = [];
     const realSetDispatchBlock = wf.setDispatchBlock.bind(wf);
-    wf.setDispatchBlock = async (taskId, phase, since) => { dispatchBlockCalls.push({ taskId, phase, since }); await realSetDispatchBlock(taskId, phase, since); };
+    wf.setDispatchBlock = async (taskId, phase, since, observed) => { dispatchBlockCalls.push({ taskId, phase, since }); return realSetDispatchBlock(taskId, phase, since, observed); };
     const taskRow = async (taskId: string) => (await rawQuery<[TaskFact]>('SELECT state, version, current_employee, dispatch_blocked_phase, dispatch_blocked_since FROM ONLY $t;',
       { t: new RecordId('task', taskId) }))[0] as TaskFact;
     const auditRows = async (taskId: string) => ((await rawQuery<[AuditFact[]]>(
@@ -153,6 +153,13 @@ run('B2 (SYS-DISP AC03/AC06): ten real ticks with a restart in the middle keep o
     expect(await w.dispatchRows(task.id)).toEqual([]);
     expect(await w.wf.insts()).toEqual([]);
     expect((await w.owner.openNotices()).filter(n => n.key.startsWith(`dispatch-blocked:${task.id}:`))).toHaveLength(1);
+    const observed = (await w.wf.tasks()).find(t => t.id === task.id)!;
+    expect(await w.wf.setDispatchBlock(task.id, undefined, undefined, observed)).toBe(true);
+    const cleared = (await w.wf.tasks()).find(t => t.id === task.id)!;
+    expect(await w.wf.setDispatchBlock(task.id, 'execute', since! + 10, { ...cleared, version: cleared.version - 1 })).toBe(false);
+    expect(await w.wf.setDispatchBlock(task.id, 'execute', since! + 10, cleared)).toBe(true);
+    expect(await w.wf.setDispatchBlock(task.id, undefined, undefined, observed)).toBe(false);
+    expect((await w.taskRow(task.id)).dispatch_blocked_since).toBe(since! + 10);
   } finally {
     await w.close();
   }
@@ -281,4 +288,40 @@ run('bounded provider failover: definitive rejected turns route to alternatives,
     expect((await w.newDispatcher().tick()).woke.map(row=>row.task)).toEqual([task.id]);
     expect(claimsOf(await w.auditRows(task.id))).toHaveLength(4);
   } finally { await w.close(); }
+});
+
+test('single guarded writes retry one typed conflict, never lost ACK or an unfenced lease', async () => {
+  const conflict = new QueryError({ kind: 'Query', code: -32009, message: 'Transaction conflict', details: { kind: 'TransactionConflict' } });
+  const proof = { deliveryId: 'fixture-delivery', fence: 8 };
+  let calls = 0, commits = 0;
+  const errors: Error[] = [];
+  const lost = new Error('connection closed after commit');
+  const wf = new Workforce({ db: { query: () => ({ retry: async (enabled: boolean) => {
+    expect(enabled).toBe(false);
+    calls++;
+    const error = errors.shift();
+    if (!error || error === lost) commits++;
+    if (error) throw error;
+    return [['updated']];
+  } }) } } as unknown as CompanyDatabase);
+  const update = () => wf.setDispatchBlock('fixture', 'execute', 10, { version: 1 });
+  errors.push(conflict);
+  expect(await update()).toBe(true);
+  expect([calls, commits]).toEqual([2, 1]);
+  errors.push(conflict, conflict);
+  await expect(update()).rejects.toBe(conflict);
+  expect([calls, commits]).toEqual([4, 1]);
+  errors.push(lost);
+  await expect(update()).rejects.toBe(lost);
+  expect([calls, commits]).toEqual([5, 2]);
+  const textOnly = new Error('Transaction conflict');
+  errors.push(textOnly);
+  await expect(update()).rejects.toBe(textOnly);
+  expect([calls, commits]).toEqual([6, 2]);
+  errors.push(conflict);
+  expect(await wf.extendLease('fixture', 'employee', 90, proof)).toBe(true);
+  expect([calls, commits]).toEqual([8, 3]);
+  errors.push(conflict);
+  await expect(wf.extendLease('fixture', 'employee', 90)).rejects.toBe(conflict);
+  expect([calls, commits]).toEqual([9, 3]);
 });
