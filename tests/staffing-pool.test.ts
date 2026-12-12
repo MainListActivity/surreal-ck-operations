@@ -504,3 +504,23 @@ test('优先订阅处于 exhausted/probe 冷却恢复期时，健康备用订阅
   }, Date.parse('2026-11-29T12:00:00.000Z'));
   expect(iso).toBe(futureEarly);
 });
+
+test('D64: same-role fallback cannot spawn or reuse another provider; both gates required', () => {
+  const dot = def('chatgpt-dot-backup-summary', {provider:'chatgpt-dot', maxInstances:1});
+  const peers = ['factory-droid', 'warp', 'devin-cloud'].map(provider => def(provider,{provider}));
+  const task = {id:'synthetic', state:'ready', executorRole:'engineering', reviewerRole:'owner',
+    row:{type:'ops-origin-backup-summary', project:{id:'surreal_ck'}}} as unknown as SupervisedTask;
+  const entries = (enabled:boolean, dotRouteOpen?:boolean) => {
+    const defs = [{...dot,enabled},...peers];
+    const insts = defs.map(d => inst(d.id,{def:d.id,provider:d.provider,sessionTask:task.id}));
+    return staffingPool(base({defs,insts,task:{...task,dotRouteOpen},
+      states:new Map(insts.map(i=>[i.id,'idle'] as const)),
+      providerMax:Object.fromEntries(defs.map(d=>[d.provider,3]))}));
+  };
+  expect(entries(false,true)).toEqual([]);
+  expect(entries(true,false)).toEqual([]);
+  expect(entries(true)).toEqual([]);
+  expect(entries(true,true).map(e=>[e.kind,e.provider,e.eligible])).toEqual([
+    ['reuse','chatgpt-dot',true],['spawn','chatgpt-dot',true],
+  ]);
+});

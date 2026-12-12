@@ -206,10 +206,12 @@ export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> 
   '0.13.101': CERTIFIED_01397_PLAN_SHA256,
   '0.13.102': CERTIFIED_01397_PLAN_SHA256,
   '0.13.103': CERTIFIED_013103_PLAN_SHA256,
+  '0.13.104': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
 };
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
   const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];
-  if (!certified || installed !== 77 || target !== 77) fail('current_schema_release_not_certified');
+  const current = release === '0.13.104' ? 78 : 77;
+  if (!certified || installed !== current || target !== current) fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
     if (!s.accessTemplate) return fail('current_schema_plan_not_certified');
@@ -230,6 +232,20 @@ export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: stri
 const SOURCE_075 = "DEFINE FIELD source ON ops_alert TYPE string ASSERT $value INSIDE ['surreal-ck-server', 'surreal-ck-host'] PERMISSIONS FULL";
 const SOURCE_077 = SOURCE_075.replace("'surreal-ck-host']", "'surreal-ck-host', 'company-owner-end']");
 const FIELD_INFO = 'RETURN (INFO FOR TABLE ops_alert).fields.source;';
+function transactionalDelta(query: MigrationQuery, delta: string, options: MigrationOptions): MigrationQuery {
+  return async (statement, vars, signal) => {
+    for (let attempt=0;;attempt++) {
+      signal?.throwIfAborted();
+      try { return await query('BEGIN TRANSACTION;\n'+statement+'\nCOMMIT TRANSACTION;', vars, signal); }
+      catch (err) {
+        if (attempt >= 2 || !isRetryableConflict(err) || signal?.aborted) throw err;
+        options.log?.('migration delta='+delta+' retry=definitive_transaction_conflict attempt='+(attempt+2));
+        await new Promise(r => setTimeout(r, [50,150][attempt]));
+      }
+    }
+  };
+}
+
 export async function certified077(steps: MigrationStep[], query: MigrationQuery, release: string, installed: number,
   target: number, tables: readonly string[], options: MigrationOptions = {}): Promise<void> {
   if (release === '0.13.98' && installed !== 77) fail('d64_requires_verified_schema_077');
@@ -251,17 +267,7 @@ export async function certified077(steps: MigrationStep[], query: MigrationQuery
     UPDATE company_meta:installation SET schema_version = 77 WHERE schema_version = 76;
     IF (SELECT VALUE schema_version FROM ONLY company_meta:installation) != 77 { THROW 'marker_drift'; };
   } ELSE { THROW 'marker_drift'; };`;
-  const submit: MigrationQuery = async (statement, vars, signal) => {
-    for (let attempt=0;;attempt++) {
-      signal?.throwIfAborted();
-      try { return await query('BEGIN TRANSACTION;\n'+statement+'\nCOMMIT TRANSACTION;', vars, signal); }
-      catch (err) {
-        if (attempt >= 2 || !isRetryableConflict(err) || signal?.aborted) throw err;
-        options.log?.('migration delta=076_to_077 retry=definitive_transaction_conflict attempt='+(attempt+2));
-        await new Promise(r => setTimeout(r, [50,150][attempt]));
-      }
-    }
-  };
+  const submit = transactionalDelta(query, '076_to_077', options);
   await runMigrationFile('077-feedback-triage-alert.surql', sql, submit, {...options, vars:{old:SOURCE_075,next:SOURCE_077}});
   for (const [statement, expected] of [[FIELD_INFO,SOURCE_077], ['SELECT VALUE schema_version FROM ONLY company_meta:installation;',77]] as const) {
     await runMigrationFile('inline-0', statement, async (q,v,s) => {
@@ -342,4 +348,30 @@ export async function verifyCurrentSchemaReadOnly(steps: MigrationStep[], query:
 export async function runMigrationPlan(steps: MigrationStep[], query: MigrationQuery, options: MigrationOptions & { mode:'fresh' }): Promise<void> {
   if (options?.mode !== 'fresh') return fail('bootstrap_requires_pristine_database');
   for (const step of steps) await runMigrationFile(step.file, step.sql, query, { ...options, vars: step.vars });
+}
+
+// The only writable transition is an existing 077 installation. Never replay 004/060.
+// 078 checks the four exact legacy definitions and ownership INSIDE the same transaction.
+export async function certified078(steps: MigrationStep[], query: MigrationQuery, release: string, installed: number,
+  target: number, tables: readonly string[], options: MigrationOptions = {}): Promise<void> {
+  if ((installed !== 77 && installed !== 78) || target !== 78) fail('uncertified_forward_start');
+  assertCertifiedCurrentPlan(steps, release, target, target);
+  await verifyCurrentSchemaReadOnly(steps, query, tables, options);
+  const check = async (sql: string, expected: unknown, error: string) =>
+    runMigrationFile('inline-0', sql, async (q,v,s) => {
+      const raw = await query(q,v,s);
+      if (!Array.isArray(raw) || raw.length !== 1 || raw[0] !== expected) fail(error);
+      return raw;
+    }, {...options, phase:'preflight'});
+  await check(FIELD_INFO, SOURCE_077, 'ops_alert_source_definition_drift');
+  if (installed === 77) {
+    const step = steps.at(-1)!;
+    if (step.file !== '078-retire-score-fields.surql' || migrationStatements(step.sql).length !== 1) fail('invalid_078_plan');
+    await runMigrationFile(step.file, step.sql, transactionalDelta(query, '077_to_078', options), options);
+  }
+  await check('SELECT VALUE schema_version FROM ONLY company_meta:installation;',78,'committed_state_readback_mismatch');
+  for (const table of ['employee','employee_def']) {
+    await check('RETURN (INFO FOR TABLE '+table+').fields.scored = NONE AND (INFO FOR TABLE '+table+').fields.avg_score = NONE;',true,'retired_score_fields_remain');
+  }
+  options.log?.('migration delta='+installed.toString().padStart(3,'0')+'_to_078 status=verified schema_version=78 retired_score_definitions=0 mutation_transactions='+(installed === 77 ? 1 : 0));
 }

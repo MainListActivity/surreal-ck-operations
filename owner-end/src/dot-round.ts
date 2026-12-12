@@ -1,6 +1,7 @@
 /** D64 phase one: the server-generated offer is not a work credential. Only accepting
  * the current offer with the dedicated OAuth subject creates the credential for that turn. */
 import { RecordId, type Surreal } from 'surrealdb';
+import { DOT_ROUTE_OPEN_SQL } from '../../src/dot-lane.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 
 const deny = (): never => { throw new CompanyError('forbidden', '没有本轮已授权的任务'); };
@@ -14,7 +15,9 @@ const key = (x: unknown) => obj(x).id;
 const uuid = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(x);
 export async function dotEnabled(db: Surreal): Promise<boolean> {
   const def = await db.select<Row>(new RecordId('employee_def', DOT_DEF));
-  return def?.enabled === true && def.provider === DOT_PROVIDER && def.max_instances === 1;
+  if (def?.enabled !== true || def.provider !== DOT_PROVIDER || def.max_instances !== 1) return false;
+  const [[open]] = await db.query<[[boolean]]>(`RETURN [${DOT_ROUTE_OPEN_SQL}];`);
+  return open === true;
 }
 export function dotOffer(t: Row, now: number) {
   const o = obj(t.dot_offer);
@@ -36,7 +39,7 @@ export function checkRound(t: Row, sub: string, handle: unknown, now: number) {
 }
 export const LIVE = `state = 'doing' AND type = 'ops-origin-backup-summary' AND project = $project
  AND current_employee = $emp AND delivery_id = $delivery AND fence = $fence AND lease_expires_at > $now
- AND $def.enabled = true AND $def.provider = 'chatgpt-dot' AND $def.max_instances = 1 AND $def.dot_seat = $task
+ AND ${DOT_ROUTE_OPEN_SQL} AND $def.enabled = true AND $def.provider = 'chatgpt-dot' AND $def.max_instances = 1 AND $def.dot_seat = $task
  AND $employee.def = $def AND $employee.provider = 'chatgpt-dot' AND $employee.revoked != true AND $employee.retired != true
  AND dot_offer.employee = $emp AND dot_offer.delivery = $delivery AND dot_offer.fence = $fence
  AND dot_offer.expires_at > $now AND dot_offer.nonce = $nonce`;
@@ -56,7 +59,8 @@ export async function acceptOffer(db: Surreal, t: Row, taskId: string, sub: stri
   const [rows] = await db.query<[Row[]]>(`UPDATE $task SET dot_accept = $accept WHERE ${LIVE}
     AND (dot_accept = NONE OR dot_accept.delivery != $delivery OR dot_accept.fence != $fence) RETURN AFTER;`,
     {...v, accept: {employee:v.emp,delivery:v.delivery,fence:v.fence,sub,handle}});
-  const after = rows?.[0] ?? await db.select<Row>(v.task);
+  // Idempotent replay must still satisfy the *current* route, seat and lease.
+  const after = rows?.[0] ?? (await db.query<[Row[]]>(`SELECT * FROM $task WHERE ${LIVE};`, v))[0]?.[0];
   if (!after || dotOffer(after,now) !== offer) return deny();
   return acceptedHandle(after, sub) ?? deny();
 }

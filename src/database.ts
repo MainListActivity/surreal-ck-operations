@@ -9,7 +9,7 @@ import type { SnapshotChannel, SnapshotLink } from './snapshot-store.ts';
 import { IdpClient, type IssuedToken } from './cloud/idp.ts';
 import { readSecretFile } from './cloud/secret.ts';
 
-import { MIGRATION_STATEMENT_MS, certified077, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
+import { MIGRATION_STATEMENT_MS, certified078, runMigrationFile, runMigrationPlan, type MigrationStep, type MigrationQuery } from './schema-migration.ts';
 
 import { schemaRequirementFor } from './company-release.ts';
 
@@ -261,6 +261,7 @@ export function buildCompanySchemaPlan(fresh: boolean, config: Pick<DatabaseConf
   // 077：反馈整理失败的 ops_alert 来源枚举放宽（company-owner-end），其余约束不变。
   file('077-feedback-triage-alert.surql');
   exec('UPDATE company_meta:installation SET schema_version = 77 WHERE schema_version < 77;');
+  file('078-retire-score-fields.surql');
   return steps;
 }
 
@@ -339,7 +340,7 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => {
 });
 
 /** 本版本 applySchema 的最后一个结构版本；云端 bootstrap 只核对库内版本不低于它。 */
-export const CLOUD_SCHEMA_VERSION = 77;
+export const CLOUD_SCHEMA_VERSION = 78;
 
 const SCHEMA_CONFLICT_RE = /Transaction conflict|This transaction can be retried/i;
 
@@ -741,15 +742,14 @@ export class CompanyDatabase {
       const requirement = schemaRequirementFor(release);
       if (requirement.schema !== CLOUD_SCHEMA_VERSION) throw new Error('release_schema_contract_mismatch');
       // Routes are release-reviewed, never inferred from historical file numbers or CREATE order.
-      const registry: Record<number, { from: number; apply: typeof certified077 }> = {
-        77: {from:76, apply:certified077},
+      const registry: Record<number, { from: number; apply: typeof certified078 }> = {
+        78: {from:77, apply:certified078},
       };
       const route = registry[CLOUD_SCHEMA_VERSION];
       if (!route || (version !== route.from && version !== CLOUD_SCHEMA_VERSION)) {
         throw new Error('unmapped_schema_upgrade_manual_plan installed=' + version + ' target=' + CLOUD_SCHEMA_VERSION);
       }
-      await route.apply(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
-      // 077→077 只读验证线上 owner ACCESS 已按当前配置收紧（签发方 + sub ∈ 老板名单），不写任何 ACCESS/事件。
+      // 任何增量前先只读验证线上 owner ACCESS 已按当前配置收紧（签发方 + sub ∈ 老板名单），不写任何 ACCESS/事件。
       // 存量漂移即拒绝启动、不自动改写：确需改存量走单独授权、只改 owner 一条（生产 21:01Z 的手工收紧即此路径）。
       // 本机模式 055 渲染为空（未应用公司库访问方式），无验证对象。fresh/restore 由计划本身固化收紧后的 055。
       const accessStep = steps.find((step) => step.file === '055-access.surql');
@@ -765,6 +765,7 @@ export class CompanyDatabase {
         }
         log?.('migration status=owner_access_tightened_verified_readonly');
       }
+      await route.apply(steps, query, release, version, CLOUD_SCHEMA_VERSION, requirement.tables, {log});
       return;
     }
     await runMigrationPlan(steps, query, { log, mode:'fresh' });

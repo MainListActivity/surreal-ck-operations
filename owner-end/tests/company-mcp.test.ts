@@ -33,6 +33,7 @@ interface DbShape {
   principals?: unknown[];
   task?: Record<string, unknown> | null;
   definition?: Record<string, unknown>;
+  routeOpen?: boolean;
   employee?: Record<string, unknown> | null;
   /** query 响应：按 SQL 文本特征匹配。 */
   responses?: Array<[match: string, rows: unknown[]]>;
@@ -41,6 +42,8 @@ interface DbShape {
 function mcpDb(shape: DbShape) {
   const docsReceipts=new Map<string,unknown>();
   const { db, calls } = fakeDb((sql, vars) => {
+    if(sql.startsWith('RETURN [(array::len((SELECT VALUE id FROM route:')) return [shape.routeOpen === true];
+    if(sql.startsWith('SELECT * FROM $task WHERE') && sql.includes('dot_offer.nonce')) return shape.routeOpen && shape.task ? [shape.task] : [];
     if(sql.startsWith('CREATE $rid CONTENT $ev')){docsReceipts.set(String(vars.rid),vars.ev);return [];}
     if(sql.includes('summary, reason FROM $rid'))return docsReceipts.has(String(vars.rid))?[docsReceipts.get(String(vars.rid))]:[];
     if (sql.includes('FROM $record') && sql.includes('principals')) return [{ principals: shape.principals ?? [] }];
@@ -589,12 +592,12 @@ describe('D64 专属主体与接单屏障',()=>{
       {principals:[PRINCIPAL],employee}, {principals:[{...principal,providers:[prov,'devin-cloud']}],employee},
       {principals:[principal,{...principal,sub:'another-machine'}],employee},
     ]) {
-      const {db,calls}=mcpDb({...shape,definition,task});
+      const {db,calls}=mcpDb({...shape,definition,task,routeOpen:true});
       const res=await callTool(token,db,'task_context',{taskId:'t1'});
       expect(resultOf(res.body)?.isError).toBe(true);
       expect(calls.some(c=>c.sql.includes('FROM audit WHERE'))).toBe(false);
     }
-    const {db,calls}=mcpDb({principals:[principal],employee,definition,task});
+    const {db,calls}=mcpDb({principals:[principal],employee,definition,task,routeOpen:true});
     for (const [tool,args] of [['company_ops',{taskId:'t1',tool:'ops_origin_backup_summary'}],['task_submit',{taskId:'t1',summary}],['company_landscape',{}],['company_job',{taskId:'t1',jobId:'unrelated'}]] as const) {
       expect(resultOf((await callTool(token,db,tool,args)).body)?.isError).toBe(true);
     }
@@ -608,6 +611,8 @@ describe('D64 专属主体与接单屏障',()=>{
     const tool=async(name:string,args:Record<string,unknown>={})=>resultOf((await callTool(token,db,name,args)).body);
     expect((await tool('task_current'))?.structuredContent?.tasks).toEqual([]);
     shape.definition=definition;
+    expect((await tool('task_current'))?.structuredContent?.tasks).toEqual([]);
+    shape.routeOpen=true;
     const list=(await tool('task_current'))?.structuredContent?.tasks as Array<Record<string,unknown>>;
     expect(list[0]?.offer).toBe(offer);
     expect(list[0]?.title).toBeUndefined();
@@ -615,6 +620,10 @@ describe('D64 专属主体与接单屏障',()=>{
     const ack=await accept();
     expect(ack?.accepted).toBe(true); expect(await accept()).toEqual(ack);
     const roundHandle=ack!.roundHandle;
+    shape.routeOpen=false;
+    expect((await tool('task_current'))?.structuredContent?.tasks).toEqual([]);
+    expect((await tool('task_context',{taskId:'t1',roundHandle}))?.isError).toBe(true);
+    shape.routeOpen=true;
     expect((await tool('task_context',{taskId:'t1',roundHandle}))?.structuredContent?.tool).toBe('ops_origin_backup_summary');
     for(const [name,args] of [['company_ops',{tool:'ops_origin_logs'}],['task_review',{verdict:'pass',findings:summary}]] as const){
       expect((await tool(name,{taskId:'t1',roundHandle,...args}))?.isError).toBe(true);

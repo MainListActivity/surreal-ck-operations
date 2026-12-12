@@ -7,7 +7,7 @@ import { Surreal, isRetryableConflict } from 'surrealdb';
 import { connectDb, type DbTarget } from '../../src/db-connection.ts';
 import { buildCompanySchemaPlan } from '../../src/database.ts';
 import { schemaRequirementFor } from '../../src/company-release.ts';
-import { certified077, runMigrationPlan, runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
+import { certified077, certified078, runMigrationPlan, runMigrationFile, verifyCurrentSchemaReadOnly, type MigrationStep } from '../../src/schema-migration.ts';
 
 const ip = process.env.FIXTURE_CONTAINER_IP;
 assert(process.env.GITHUB_ACTIONS === 'true' && ip === '127.0.0.1', 'only run in disposable CI via the companion script');
@@ -163,13 +163,13 @@ try {
   await db.use({ namespace: target.namespace, database });
   const q = async (sql: string, vars?: Record<string, unknown>) => await db.query(sql, vars);
   const fresh = buildCompanySchemaPlan(true, {});
-  assert.equal(fresh.at(-2)?.file, '077-feedback-triage-alert.surql');
+  assert.equal(fresh.at(-3)?.file, '077-feedback-triage-alert.surql');
   const timing = fixtureTiming(async (sql, vars, signal) => {
     const req = db.query(sql, vars).retry(false);
     return await (signal ? req.signal(signal) : req);
   });
   try {
-    await runMigrationPlan(fresh.slice(0,-2), timing.query, { mode:'fresh', log: timing.log });
+    await runMigrationPlan(fresh.slice(0,-3), timing.query, { mode:'fresh', log: timing.log });
   } catch (err) {
     for (const line of timing.diagnostics()) console.error(line);
     throw err; // Outcome unknown remains fatal; do not replay.
@@ -228,7 +228,7 @@ try {
     if (loseAck) throw new Error('connection closed after committed synthetic statement');
     return out;
   };
-  const verify = async (v:number) => certified077(plan, instrument, releaseVersion, v, 77, required);
+  const verify = async (v:number) => certified077(plan.slice(0,-1), instrument, '0.13.103', v, 77, required);
   assert.equal(await field(),oldSig); assert.equal(await state(),76);
   await q('DEFINE FIELD OVERWRITE source ON ops_alert TYPE string;');
   await assert.rejects(verify(76),/ops_alert_source_definition_drift/);
@@ -248,6 +248,46 @@ try {
   await verify(77);
   assert.equal(writes,1); assert.equal(await field(),newSig); assert.equal(await state(),77); await legacyEvidence();
   assert.equal(attempts,5);
+  // Leave the clean case on 078, reset the synthetic marker only for the legacy fixture.
+  let deltaWrites = 0;
+  const probe = () => certified078(plan, async (sql, vars, signal) => {
+    if (!/^(?:RETURN |SELECT VALUE schema_version )/.test(sql)) {
+      assert(sql.startsWith('BEGIN TRANSACTION;\nIF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 77 '));
+      assert(!/^\s*(?:DEFINE |UPDATE employee|DELETE |REMOVE TABLE)/im.test(sql));
+      deltaWrites++;
+    }
+    const request = db.query(sql, vars).retry(false);
+    return await (signal ? request.signal(signal) : request);
+  }, releaseVersion, startVersion, 78, required);
+  let startVersion = 77;
+  if (legacy) {
+    await q('CREATE employee:restart_probe SET retired=false;');
+    for (const table of ['employee','employee_def']) {
+      await q('DEFINE FIELD scored ON '+table+' TYPE int DEFAULT 0;');
+      await q('DEFINE FIELD avg_score ON '+table+' TYPE option<float>;');
+    }
+    await assert.rejects(q('UPDATE employee:restart_probe SET idle_since=NONE;'), /scored/);
+    await q('DEFINE FIELD OVERWRITE scored ON employee_def TYPE string;');
+    await assert.rejects(probe());
+    assert.equal(await state(),77);
+    assert.deepEqual(await q('RETURN (INFO FOR TABLE employee).fields.scored != NONE;'),[true]);
+    await q('DEFINE FIELD OVERWRITE scored ON employee_def TYPE int DEFAULT 0;');
+    deltaWrites = 0;
+  }
+  await probe();
+  assert.equal(await state(),78);
+  startVersion = 78;
+  await probe();
+  assert.equal(deltaWrites,1,'only one 078 mutation, rerun is read-only');
+  if (legacy) {
+    await q('UPDATE employee:restart_probe SET idle_since=42;');
+    assert.deepEqual(await q('SELECT VALUE idle_since FROM ONLY employee:restart_probe;'),[42]);
+    await q('DEFINE FIELD scored ON employee TYPE int DEFAULT 0;');
+    await assert.rejects(probe(),/retired_score_fields_remain/);
+    assert.equal(deltaWrites,1,'078 drift fails closed without repair');
+  }
+  await legacyEvidence();
+  console.log(JSON.stringify({forward078:'pass',legacy,mutationTransactions:deltaWrites,rerunMutations:0}));
   console.log(JSON.stringify({forward077:'pass',legacy,actualTiKVRowConflict:true,injectedConflictBeforeDDL:true,exhaustionAttempts:3,recoveryAttempts:2,actualMigrationWrites:writes,lostAckInjected:legacy,currentRerunMutations:0}));
   }
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
