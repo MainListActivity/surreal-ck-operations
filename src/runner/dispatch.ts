@@ -1,3 +1,5 @@
+import { DispatchHealth } from './dispatch-health.ts';
+import { dispatchCategory, publishRunnerAlert, type DispatchPhase, type DispatchFault } from './health-alert.ts';
 import { createHostSampler, writeHostTelemetry, writeRuntimeObservation } from './telemetry.ts';
 import { writeAgentActivity, expireAgentActivity } from './activity-store.ts';
 import { paseoActivities } from './paseo-activity.ts';
@@ -505,11 +507,20 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
 
   const loop = async () => {
     let failures = 0;
+    const runner = process.env.SCK_RUNNER_ID ? 'native:' + process.env.SCK_RUNNER_ID : 'plugin:legacy';
+    const health = new DispatchHealth(undefined, runner);
     while (!stopped) {
       let wait = 20_000;
       const timing = new DispatchTimings();
+      let phase: DispatchPhase = 'init';
+      let fault: DispatchFault | undefined | null;
+      let current: Company | undefined;
       try {
         const ctx: Company = await timing.measure("init", () => company());
+        current = ctx;
+        phase = 'config';
+        // 先处理待投递告警，避免恢复绑定等前置错误阻断 incident 创建。
+        await reconcileOpsAlerts(ctx.db.db).catch(() => console.warn("ops alert reconciliation failed; will retry"));
         wait = (await timing.measure("config", () => ctx.workforce.config())).pollSeconds * 1000;
         if (ctx.db.config.cloud) {
           // 云端：周期 tick 放宽到至少 60 秒，及时性交给 LIVE 唤醒。会话绑定失败会在下一轮重试。
@@ -551,12 +562,16 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
             },
           })).catch(() => console.warn('iteration reconciliation failed'));
         }
+        phase = 'recovery';
         const uncertainWorkers = new Set((await ctx.workforce.pendingDispatchAttempts()).map(a => a.employee));
         for (const error of await ctx.workforce.recoverDispatchBindings()) console.warn(`dispatch recovery retained: ${error}`);
         if (uncertainWorkers.size) await ctx.sidecar.adopt((await ctx.workforce.insts()).filter(i => uncertainWorkers.has(i.id)));
         await ctx.sidecar.retryExecutions();
-        await reconcileOpsAlerts(ctx.db.db).catch(() => console.warn("ops alert reconciliation failed; will retry"));
+        phase = 'tick';
         const report = await timing.measure("tick", () => ctx.dispatcher.tick());
+        // Pauses and explicit resource gates are not proof that dispatch recovered.
+        if (report.skipped === 'scheduling-unavailable') fault = { phase: 'tick', category: 'unknown' };
+        else if (report.skipped) fault = null;
         // 公司服务全景（Mac 实机核对）：跟现有循环走，不新开计时器；内部距上次观测不足 60 分钟即跳过。
         await timing.measure("landscape", () => checkMacLandscape(ctx.db.db)).catch((error) => console.warn(`landscape check failed: ${(error as Error).message}`));
         await timing.measure("observation", () => persistDispatchObservation(ctx)).catch((error) => console.warn(`dispatch observation write failed: ${(error as Error).message}`));
@@ -566,14 +581,20 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           report.exhausted.length || (report.recovered?.length ?? 0) || report.notices.length || (report.decisions?.length ?? 0) ||
           report.reclaimed;
         if (changed) console.log(`tick ${JSON.stringify(report)}`);
+        phase = 'heartbeat';
         await timing.measure("heartbeat", async () => { await ctx.db.db.query("UPSERT company_meta:dispatcher_heartbeat SET at = time::now();"); });
       } catch (error) {
         failures++;
         wait = Math.min(wait * 2 ** Math.min(failures, 5), 300_000);
-        console.error(`tick failed: ${(error as Error).message}`);
+        fault = { phase, category: dispatchCategory(error) };
+        console.error(`tick failed: ${phase}/${fault.category}`);
         // A dropped SurrealDB socket never heals on its own; rebuild it so the next tick can run.
         await company().then(c => c.db.ensureConnected()).catch(() => {});
       } finally {
+        await health.observe(fault, async event => {
+          if (!current) throw new Error('dispatch database unavailable');
+          await publishRunnerAlert(current.db.db, { ...event, nodeId: JSON.stringify([current.nodeId, runner]) });
+        }).catch(() => console.warn('dispatch health observation failed'));
         console.log(`dispatch timing: ${JSON.stringify(timing.summary())}`);
       }
       if (stopped) break;

@@ -3,6 +3,8 @@ import { RecordId, type Surreal } from 'surrealdb';
 
 const BACKUP_RUNBOOK = '[SurrealDB 离站备份手册](https://github.com/MainListActivity/surreal_ck/blob/main/docs/runbooks/surrealdb-offsite-backup.md)';
 const PADDLE_RUNBOOK = '[Paddle 计费与 Webhook](https://github.com/MainListActivity/surreal_ck/blob/main/docs/adr/paddle-hosted-workspace-quota.md) · [Paddle 签名验证](https://developer.paddle.com/webhooks/signature-verification)';
+// Only the registered producer's closed runner key shape can opt into recovery handling.
+const RUNNER_ALERT_KEY = /^runner:(?:dispatch|update):[0-9a-f]{16}:[a-z_]{1,24}:[a-z_]{1,32}$/;
 const RELEASE_RUNBOOK = '[线上发布与排障手册](https://github.com/MainListActivity/surreal_ck/blob/main/docs/runbooks/production-release.md)';
 
 /** 每条投递的合并、任务创建和出队在同一事务内；并行执行端竞争同一个聚合记录。 */
@@ -17,6 +19,21 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
       LET $route = SELECT * FROM ONLY route:incident;
       IF $incoming != NONE AND $route.enabled = true {
         LET $prior = SELECT * FROM ONLY $aggregate;
+        IF $runner AND $incoming.severity = 'info' AND $incoming.detail.status = true {
+          -- Recovery is evidence, not a new incident or an automatic close. Never
+          -- overwrite the task title/requirement; an operator may have edited them.
+          UPSERT ONLY $recovery CONTENT {
+            task: IF $prior != NONE AND $incoming.occurred_at >= $prior.first_at { $prior.task } ELSE { NONE },
+            actor: 'system:ops-alert', action: 'incident_recovered',
+            alert_key: $incoming.key, evidence: '执行端恢复', at: $incoming.occurred_at
+          };
+          IF $prior != NONE AND $incoming.occurred_at >= $prior.last_at {
+            UPDATE ONLY $aggregate SET severity = 'info', title = '执行端恢复',
+              detail = $incoming.detail, occurred_at = $incoming.occurred_at, last_at = $incoming.occurred_at,
+              received_at = $incoming.received_at;
+          };
+          DELETE $delivery;
+        } ELSE {
         LET $task = SELECT id, state, requirement, context, incident_snapshot, incident_closed_at FROM ONLY $prior.task;
         LET $merge = $task != NONE AND ($task.state NOT IN ['done', 'void'] OR
           ($task.incident_closed_at != NONE AND $incoming.received_at <= $task.incident_closed_at));
@@ -34,7 +51,8 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
           '最近发生：', type::string($last_at), '\n',
           '累计次数：', type::string($count), '\n',
           '最近详情（脱敏）：', type::string($detail), '\n\n',
-          '按手册核实告警事实、影响范围和恢复状态；生产变更仍需单独授权。');
+          IF $smoke { '仅核对演练告警投递及恢复记录；不要改动任何生产业务或运行状态。' }
+          ELSE { '按手册核实告警事实、影响范围和恢复状态；生产变更仍需单独授权。' });
         IF $merge {
           UPDATE $task.id SET
             requirement = IF requirement = incident_snapshot { $summary } ELSE { requirement },
@@ -57,10 +75,14 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
           count: $count, task: IF $merge { $task.id } ELSE { $next }
         };
         DELETE $delivery;
+        };
       };
       COMMIT TRANSACTION;`, {
       delivery: incoming.id,
       aggregate: new RecordId('ops_alert', [incoming.source, incoming.key]),
+      runner: incoming.source === 'surreal-ck-host' && RUNNER_ALERT_KEY.test(incoming.key),
+      smoke: incoming.source === 'surreal-ck-host' && /^runner:dispatch:[0-9a-f]{16}:tick:synthetic$/.test(incoming.key),
+      recovery: new RecordId('audit', ['runner-alert-recovery', String(incoming.id.id)]),
       next: new RecordId('task', randomUUID()),
       resources,
     }).retry();

@@ -185,6 +185,56 @@ run('075 只写告警 RPC：脱敏、不可读写既有记录，合并并在关�
   expect(backup?.resources).toContain('surrealdb-offsite-backup.md');
 });
 
+run('runner recovery is a single audit entry without reopening a closed incident', async () => {
+  const key = 'runner:dispatch:0123456789abcdef:tick:schema';
+  const source = 'surreal-ck-host';
+  const runner = await session(tokenFor('runner', 'runner-health-fixture'));
+  const delivery = async (id: string, severity: string, status: boolean, stamp: string) =>
+    runner.query(`CREATE ONLY type::record('ops_alert', $id) SET key=$key, source=$source, severity=$severity,
+      title='运行故障夹具', detail={status: $status}, occurred_at=<datetime>$stamp, received_at=time::now();`,
+    { id, key, source, severity, status, stamp });
+  const show = async () => (await runner.query<[Array<Record<string,unknown>>]>(
+    "SELECT task, task.state AS state, severity, detail, count FROM ops_alert WHERE key=$key AND task != NONE;", {key}))[0];
+  await delivery('fx_runner_fault', 'warning', false, '2026-12-03T01:00:00Z');
+  await reconcileOpsAlerts(runner);
+  const [before] = await show();
+  expect(before).toMatchObject({state:'ready', severity:'warning', count:1, detail:{status:false}});
+  await runner.query("UPDATE $task SET state='done';", {task:before!.task});
+  for (let i=0;i<2;i++) {
+    await delivery('fx_runner_recovery', 'info', true, '2026-12-03T02:00:00Z');
+    await reconcileOpsAlerts(runner);
+    expect(await show()).toEqual([{task:before!.task,state:'done',severity:'info',count:1,detail:{status:true}}]);
+  }
+  const [audit] = await runner.query<[Array<Record<string,unknown>>]>(
+    "SELECT task, action, evidence FROM audit WHERE action='incident_recovered' AND alert_key=$key;",{key});
+  expect(audit).toEqual([{task:before!.task,action:'incident_recovered',evidence:'执行端恢复'}]);
+});
+
+run('fixed synthetic smoke uses the real runner writer and incident recovery path exactly once', async () => {
+  const { publishRunnerAlert, runnerAlertKey } = await import('../src/runner/health-alert.ts');
+  const { runnerAlertSmokeReceipt } = await import('../src/runner/alert-smoke.ts');
+  const runner = await session(tokenFor('runner', 'runner-smoke-fixture'));
+  const event = {nodeId:'fixture:runner-smoke-path', phase:'tick', category:'synthetic', openedAt:1720000000000} as const;
+  const key = runnerAlertKey(event);
+  const read = () => runnerAlertSmokeReceipt(runner, key, event.openedAt);
+  expect(await read()).toMatchObject({routeEnabled:true, emitted:false, incident:false, recoveryRecords:0});
+  await publishRunnerAlert(runner,event);
+  await reconcileOpsAlerts(runner);
+  expect(await read()).toMatchObject({emitted:true, recovered:false, incident:true, severity:'warning', recoveryRecords:0});
+  await publishRunnerAlert(runner,event); // retry after original delivery was already consumed
+  await reconcileOpsAlerts(runner);
+  const recovered = {...event, recoveredAt:event.openedAt+10000};
+  await publishRunnerAlert(runner,recovered);
+  await reconcileOpsAlerts(runner);
+  await publishRunnerAlert(runner,recovered);
+  await reconcileOpsAlerts(runner);
+  expect(await read()).toMatchObject({emitted:true, recovered:true, incident:true, severity:'info', recoveryRecords:1});
+  const [[kept]] = await runner.query<[Array<{count:number; type:string; context:string}>]>(
+    'SELECT count, task.type AS type, task.context AS context FROM ops_alert WHERE key=$key AND task != NONE;', {key});
+  expect(kept).toMatchObject({count:1,type:'incident'});
+  expect(kept?.context).toContain('仅核对演练告警投递及恢复记录');
+});
+
 run('055 令牌：ac 与签发方校验通过；无 ac、签发方不符、签名错、带 id 声明都被拒', async () => {
   const runner = await session(tokenFor('runner', 'runner-1'));
   const [access] = await runner.query<[string]>('RETURN $access;');
