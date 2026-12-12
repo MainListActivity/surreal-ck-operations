@@ -1207,7 +1207,6 @@ export class Dispatcher {
       }
     }
 
-    const pendingTasks = this.deps.sidecar && insts.some(i => !i.paseoAgentId) ? await tickStep('queue', () => wf.tasks()) : [];
     // 1. Session health.
     const states = new Map<string, InstState>();
     const observedStatus = new Map<string, string>();
@@ -1308,7 +1307,7 @@ export class Dispatcher {
         continue;
       }
       if (status === 'closed') {
-        openTasks ??= await tickStep('queue', () => wf.tasks());
+        openTasks ??= await tickStep('queue_closed', () => wf.tasks());
         // Paseo's idle collector closes only the process; idle cleanup ends the session itself once it has waited long enough.
         // Leave unused runtimes asleep; send() restores the same persistence handle after a legal claim.
         if ((inst.workspaceScope || inst.runtimeSleepRequestedAt !== undefined) && !inst.activeTask && !openTasks.some(t => t.currentEmployee === inst.id) &&
@@ -1350,7 +1349,7 @@ export class Dispatcher {
       await this.notice(`runtime-uncertain:${task.currentEmployee}:${task.id}`,
         `任务 ${task.id} 的执行状态或停止结果尚未确认，保留原分配并等待运行端恢复，禁止重复派工。`, report);
     };
-    const supervised = await tickStep('queue', () => wf.tasks());
+    const supervised = await tickStep('queue_supervise', () => wf.tasks());
     for (const task of supervised) {
       if (!task.currentEmployee) continue;
       const inst = byId.get(task.currentEmployee);
@@ -1428,6 +1427,7 @@ export class Dispatcher {
     insts = insts.filter(i => !report.retired.includes(i.id));
 
     // 2b. Jev decisions: goal triage, release go/no-go, owner-escalation routing. Undecided items stay with owner/product.
+    // Lease supervision can release work. Always reload the complete queue before dispatch.
     const tasks = await tickStep('queue', () => wf.tasks());
 
     await observeRuntimeIdle({instances:insts,states,tasks,now,workforce:wf});

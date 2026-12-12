@@ -1071,15 +1071,19 @@ export class Workforce {
 
   // ---- lease supervision ----
   async tasks(): Promise<SupervisedTask[]> {
-    // context is ~77% of table bytes and dispatch never reads it; over a ~50KB/s WSS
-    // channel carrying it would stall every other query behind megabytes of backlog.
+    // Queue metadata only. Claim reads the actual task separately; never send a
+    // schemaless task's prose/evidence over the runner connection on every pass.
     const [rows] = await this.db.query<[TaskRow[]]>(
-      `SELECT *, NONE AS context, code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path, goal.project AS goal_project, goal.tier AS goal_tier, goal.title AS goal_title
+      `SELECT id, title, state, version, executor_role, reviewer_role, discipline, kind, type,
+              current_employee, submitted_by, previous_employee, dispatch_blocked_phase, dispatch_blocked_since,
+              lease_expires_at, progress_at, blocked_to, resume_state, resume_role, quota_resets_at, owner_rerouted,
+              code_repo_path, project, delivery_id, fence, provider_failures, model_tier, worktree, created_at,
+              code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path, goal.project AS goal_project
        FROM task WHERE state IN ['ready', 'doing', 'review', 'blocked']${this.runner ? ' AND (current_employee = NONE OR current_employee IN (SELECT VALUE record::id(id) FROM employee WHERE runner_id = $runner OR ($legacy AND runner_id = NONE)))' : ''} ORDER BY created_at, id;`,
       this.runner ? { runner: this.runner.id, legacy: this.runner.adoptLegacy === true } : {});
     const tasks = rows.map(supervised);
     if (tasks.some(task => task.row.type === DOT_TYPE)) {
-      // One lookup per tick, not per task. A route read failure must not stop unrelated work.
+      // One lookup per queue read, not per task. A route read failure must not stop unrelated work.
       const open = await this.db.query<[boolean]>(`RETURN ${DOT_ROUTE_OPEN_SQL};`)
         .then(([value]) => value === true).catch(() => false);
       for (const task of tasks) if (task.row.type === DOT_TYPE) task.dotRouteOpen = open;
