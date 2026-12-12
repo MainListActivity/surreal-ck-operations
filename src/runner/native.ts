@@ -30,6 +30,8 @@ export interface NativeOptions {
   onEnded?(event: TurnEnded): Promise<void>;
   maxOutputBytes?: number;
   stopGraceMs?: number;
+  /** Maximum head start for the local turn-start mirror, not a provider deadline. */
+  startMirrorWaitMs?: number;
   /** 本机公司工具 MCP 的 sck 绝对路径（`sck mcp` stdio 子进程）；不配置则 claude/codex 不注入。 */
   companyMcp?: { command: string };
 }
@@ -354,6 +356,19 @@ export class NativeRuntime implements AgentRuntime {
     });
     child.stdin.end(prompt);
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    // The start handler writes task.runtime_execution and employee.idle_since.
+    // Don't race those writes with this delivery's own finalization. The child
+    // has already started: a slow mirror must NOT trigger a resend or wait for
+    // the whole turn. The close handler still awaits the actual start event.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([started, new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          console.warn('dispatch start mirror: outcome=wait_limit');
+          resolve();
+        }, this.options.startMirrorWaitMs ?? 5_000);
+      })]);
+    } finally { clearTimeout(timer); }
   }
   /** Replay recorded ends after binding recovery, without starting another model process. */
   async recoverFinishedTurns(): Promise<void> {

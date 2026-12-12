@@ -817,13 +817,35 @@ export class Workforce {
     await this.retire(inst.id, '连续观测空闲超过配置时长，正常回收会话', 'rotation', inst);
   }
 
+  // Only the one explicit transaction is replayable. Every attempt rereads its
+  // generation/lease under the same proof. A provider call, lost reply or
+  // business-level CAS rejection never enters this retry loop.
+  private async dispatchTransaction(stage: 'begin' | 'ack' | 'prepare' | 'activate_ack' | 'finish',
+    sql: string, vars: Record<string, unknown>): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.db.query(sql, vars).retry(false);
+        if (attempt > 1) console.info(`dispatch transaction: stage=${stage} outcome=recovered attempt=${attempt}`);
+        return;
+      } catch (error) {
+        if (!isRetryableConflict(error) || attempt === 3) {
+          const outcome = isRetryableConflict(error) ? 'conflict_exhausted' : 'not_retried';
+          console.warn(`dispatch transaction: stage=${stage} outcome=${outcome} attempt=${attempt}`);
+          throw error;
+        }
+        console.warn(`dispatch transaction: stage=${stage} outcome=conflict attempt=${attempt}`);
+        await new Promise(resolve => setTimeout(resolve, attempt * (75 + Math.floor(Math.random() * 125))));
+      }
+    }
+  }
+
   /** Atomically fence task + employee before an external call; request identity is caller-owned. */
   async beginDispatchAttempt(input: { request: string; employee: string; task?: string; kind: 'send' | 'spawn'; agent?: string;
     delivery?: string; fence?: number; message?: string; bodyHash: string; body: string; messageRevision?: string; activationRequired?: boolean;
     binding?: { cwd: string; repoHome: string; model: string; workspaceScope?: string; paseoWorkspace?: string } }): Promise<string> {
     if (!input.task || !input.delivery || !input.fence || !input.message) throw new Error('dispatch requires lease and message identity');
     const { body, ...snapshot } = input;
-    await this.db.query(`BEGIN;
+    await this.dispatchTransaction('begin', `BEGIN;
       LET $t = SELECT * FROM ONLY $task;
       LET $e = SELECT * FROM ONLY $employee;
       IF $t = NONE OR $e = NONE OR $e.retired = true OR $e.revoked = true { THROW 'dispatch actor unavailable' };
@@ -853,7 +875,7 @@ export class Workforce {
 
   /** Agent identity is a session receipt, not proof of receipt of this exact prompt. */
   async acknowledgeDispatchAttempt(attempt: string, agent: string): Promise<void> {
-    await this.db.query(`BEGIN;
+    await this.dispatchTransaction('ack', `BEGIN;
       LET $a = SELECT * FROM ONLY $attempt;
       IF $a = NONE OR $a.state != 'pending' OR $a.revision != 0 OR ($a.agent != NONE AND $a.agent != $agent) { THROW 'dispatch receipt conflict' };
       UPDATE ONLY $attempt SET agent = $agent, revision = $a.revision + 1, acknowledged_at = time::now();
@@ -862,7 +884,7 @@ export class Workforce {
 
   /** Persist the activation boundary and establish identity while all barriers remain held. */
   async prepareDispatchActivation(attempt: string, agent: string): Promise<void> {
-    await this.db.query(`BEGIN;
+    await this.dispatchTransaction('prepare', `BEGIN;
       LET $a = SELECT * FROM ONLY $attempt;
       LET $task = type::record('task', $a.task);
       LET $employee = type::record('employee', $a.employee);
@@ -881,7 +903,7 @@ export class Workforce {
   }
 
   async confirmDispatchActivation(attempt: string, agent: string): Promise<void> {
-    await this.db.query(`BEGIN;
+    await this.dispatchTransaction('activate_ack', `BEGIN;
       LET $a = SELECT * FROM ONLY $attempt;
       IF $a.state != 'pending' OR $a.agent != $agent OR $a.activation_state != 'calling' { THROW 'dispatch activation receipt conflict' };
       UPDATE ONLY $attempt SET activation_state = 'activated';
@@ -890,7 +912,7 @@ export class Workforce {
 
   /** The only dispatch finalizer: all database side effects and barrier removal share one CAS. */
   async finishDispatchAttempt(attempt: string, agent: string): Promise<void> {
-    await this.db.query(`BEGIN; ${dispatchFinalizationSql} COMMIT;`, { attempt: id('dispatch_attempt', attempt), agent });
+    await this.dispatchTransaction('finish', `BEGIN; ${dispatchFinalizationSql} COMMIT;`, { attempt: id('dispatch_attempt', attempt), agent });
   }
 
   /**

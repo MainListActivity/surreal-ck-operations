@@ -325,3 +325,50 @@ test('single guarded writes retry one typed conflict, never lost ACK or an unfen
   await expect(wf.extendLease('fixture', 'employee', 90)).rejects.toBe(conflict);
   expect([calls, commits]).toEqual([9, 3]);
 });
+
+test('派工事务只对确切回滚重试，重用同一凭据代际，提交不明和业务拒绝不重试', async () => {
+  const conflict = new QueryError({ kind: 'Query', code: -32009, message: 'Transaction conflict', details: { kind: 'TransactionConflict' } });
+  const calls: Array<{ sql: string; vars: unknown }> = [];
+  const errors: Error[] = [];
+  const wf = new Workforce({ db: { query: (sql: string, vars: unknown) => ({ retry: async (enabled: boolean) => {
+    expect(enabled).toBe(false);
+    calls.push({ sql, vars });
+    const error = errors.shift();
+    if (error) throw error;
+    return [];
+  } }) } } as unknown as CompanyDatabase);
+  const attempt = 'fixture-attempt', agent = 'fixture-agent';
+  const finish = () => wf.finishDispatchAttempt(attempt, agent);
+  for (const invoke of [
+    () => wf.beginDispatchAttempt({ request: attempt, task: 'fixture', kind: 'spawn', employee: 'fixture-employee',
+      delivery: 'fixture-delivery', fence: 44, message: 'fixture-message', bodyHash: 'fixture-hash', body: 'fixture-body' }),
+    () => wf.acknowledgeDispatchAttempt(attempt, agent),
+    () => wf.prepareDispatchActivation(attempt, agent),
+    () => wf.confirmDispatchActivation(attempt, agent),
+    finish,
+  ]) {
+    calls.length = 0;
+    errors.push(conflict);
+    await invoke();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.vars).toBe(calls[1]!.vars);
+    expect(calls[0]!.sql).toMatch(/^BEGIN;.*COMMIT;$/s);
+    expect(calls[1]!.sql).toBe(calls[0]!.sql);
+  }
+  calls.length = 0;
+  errors.push(conflict, conflict, conflict);
+  await expect(finish()).rejects.toBe(conflict);
+  expect(calls).toHaveLength(3);
+  for (const error of [new Error('Transaction conflict'), new Error('connection closed after commit'),
+    new QueryError({ kind: 'Query', code: -32000, message: 'dispatch completion conflict' })]) {
+    calls.length = 0;
+    errors.push(error);
+    await expect(finish()).rejects.toBe(error);
+    expect(calls).toHaveLength(1);
+  }
+  const stale = new Error('dispatch fence changed');
+  calls.length = 0;
+  errors.push(conflict, stale);
+  await expect(finish()).rejects.toBe(stale);
+  expect(calls).toHaveLength(2);
+});
