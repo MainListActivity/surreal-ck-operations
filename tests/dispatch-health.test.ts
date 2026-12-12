@@ -113,3 +113,62 @@ test('a globally skipped pass cannot count toward recovery or failure streaks', 
     expect(sent).toEqual([{...fault,openedAt:5},{...fault,openedAt:5,recoveredAt:12}]);
   } finally { rmSync(home, {recursive:true,force:true}); }
 });
+
+
+test('慢轮与退避：冲突、断网与成功交替，满八轮五败时打开一次并按原签名恢复', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'runner-health-slow-'));
+  try {
+    const events: unknown[] = [];
+    const send = async (event: unknown) => { events.push(event); };
+    const conflict = { phase: 'tick', category: dispatchCategory(new Error('Transaction conflict')) } as const;
+    const network = { phase: 'tick', category: dispatchCategory(new Error('network disconnected')) } as const;
+    const m = new DispatchHealth(home, 'slow');
+    let now = 10_000_000;
+    for (const [i, result] of [conflict, undefined, network, undefined, conflict, network, undefined, conflict].entries()) {
+      expect(events).toHaveLength(0);
+      now += (i === 3 ? 2_000 : i % 2 ? 80 : 140) * 1000 + 300_000;
+      await m.observe(result, send, now);
+    }
+    const start = { phase: 'tick', category: 'conflict', openedAt: now };
+    expect(events).toEqual([start]);
+    await m.observe(network, send, now += 120_000);
+    await m.observe(undefined, send, now += 120_000);
+    await m.observe(undefined, send, now += 120_000);
+    expect(events).toEqual([start]);
+    await m.observe(undefined, send, now += 120_000);
+    expect(events).toEqual([start, { ...start, recoveredAt: now }]);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('零散失败不跨过 90 分钟边界拼接，真实五连败不受时限', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'runner-health-expiry-'));
+  try {
+    const monitor = new DispatchHealth(home, 'expiry');
+    const events: unknown[] = [];
+    const send = async (event: unknown) => { events.push(event); };
+    let now = 10_000_000;
+    for (const result of [fault, undefined, fault, undefined, fault, undefined, fault]) {
+      await monitor.observe(result, send, ++now);
+    }
+    await monitor.observe(fault, send, now += 90 * 60_000);
+    expect(events).toEqual([]);
+    for (let i = 0; i < 3; i++) await monitor.observe(fault, send, now += 2_000_000);
+    expect(events).toEqual([{ ...fault, openedAt: now }]);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('慢轮窗口首轮或末轮成功仍触发，最后失败类别跨重启保留', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'runner-health-edge-'));
+  try {
+    for (const pattern of ['FFSFSFFS', 'SFFSFSFF']) {
+      let monitor = new DispatchHealth(home, pattern);
+      const events: unknown[] = [];
+      for (const [i, result] of [...pattern].entries()) {
+        if (i === 7) monitor = new DispatchHealth(home, pattern);
+        expect(events).toHaveLength(0);
+        await monitor.observe(result === 'F' ? fault : undefined, async event => { events.push(event); }, (i + 1) * 350_000);
+      }
+      expect(events).toEqual([{ ...fault, openedAt: 2_800_000 }]);
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
