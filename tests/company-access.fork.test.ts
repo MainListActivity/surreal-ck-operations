@@ -219,6 +219,13 @@ run('fixed synthetic smoke uses the real runner writer and incident recovery pat
   const read = () => runnerAlertSmokeReceipt(runner, key, event.openedAt);
   expect(await read()).toMatchObject({routeEnabled:true, emitted:false, incident:false, recoveryRecords:0});
   await publishRunnerAlert(runner,event);
+  await runner.query("UPDATE route:incident SET reviewer_role='owner';");
+  try {
+    await reconcileOpsAlerts(runner);
+    expect(await read()).toMatchObject({routeEnabled:false, emitted:true, incident:false, recoveryRecords:0});
+  } finally {
+    await runner.query("UPDATE route:incident SET reviewer_role='qa';");
+  }
   await reconcileOpsAlerts(runner);
   expect(await read()).toMatchObject({emitted:true, recovered:false, incident:true, severity:'warning', recoveryRecords:0});
   await publishRunnerAlert(runner,event); // retry after original delivery was already consumed

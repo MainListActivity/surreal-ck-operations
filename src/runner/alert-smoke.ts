@@ -23,7 +23,8 @@ export async function runnerAlertSmokeReceipt(db: Surreal, key: string, openedAt
   const marker = new RecordId('company_meta', ['runner-alert', key]);
   const [route, cursor, alert, recoveryCount] = await db.query<[boolean, {opened_ms?: number; recovered?: boolean}|undefined,
     { severity?: string; incidentType?: string; recovered?: boolean }|undefined, number]>(`
-    RETURN (SELECT VALUE enabled FROM ONLY route:incident) = true;
+    RETURN array::len((SELECT VALUE id FROM route:incident WHERE enabled = true
+      AND executor_role != NONE AND executor_role != 'owner' AND reviewer_role != NONE AND reviewer_role != 'owner')) = 1;
     SELECT opened_ms,recovered FROM ONLY $marker;
     SELECT severity,task.type AS incidentType,detail.status AS recovered FROM ONLY $aggregate;
     RETURN array::len((SELECT VALUE id FROM audit WHERE action='incident_recovered' AND alert_key=$key AND at>=<datetime>$stamp));
