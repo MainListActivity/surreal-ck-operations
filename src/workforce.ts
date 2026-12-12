@@ -1,3 +1,4 @@
+import { DOT_ROUTE_OPEN_SQL, DOT_TYPE } from './dot-lane.ts';
 import { lanePreferenceValue } from './dispatcher/lane-preference.ts';
 import { parseWorkHours, type WorkHours } from './work-hours.ts';
 import { PROVIDER_FAILURE_WINDOW_SECONDS, type ProviderFailure } from './dispatcher/provider-failover.ts';
@@ -276,6 +277,8 @@ export function weightedOrder<T>(items: T[], weightOf: (item: T) => number, rand
 }
 
 export interface SupervisedTask {
+  /** D64 only: an absent/failed route snapshot never creates a candidate. */
+  dotRouteOpen?: boolean;
   row: TaskRow;
   id: TaskId;
   state: TaskRow['state'];
@@ -812,6 +815,11 @@ export class Workforce {
       LET $e = SELECT * FROM ONLY $employee;
       IF $t = NONE OR $e = NONE OR $e.retired = true OR $e.revoked = true { THROW 'dispatch actor unavailable' };
       IF $t.current_employee != $key OR $t.delivery_id != $delivery OR $t.fence != $fence OR $t.lease_expires_at <= time::unix(time::now()) { THROW 'dispatch lease changed' };
+      IF $t.type = '${DOT_TYPE}' OR $e.provider = 'chatgpt-dot' {
+        IF $t.type != '${DOT_TYPE}' OR $e.provider != 'chatgpt-dot' OR $e.def != type::record('employee_def','chatgpt-dot-backup-summary')
+          OR $e.def.enabled != true OR $e.def.provider != 'chatgpt-dot' OR $e.def.max_instances != 1 OR $e.def.dot_seat != $task
+          OR $t.dot_deadline = NONE OR $t.dot_deadline <= time::unix(time::now()) OR ${DOT_ROUTE_OPEN_SQL} != true { THROW 'dispatch lane disabled' };
+      };
       IF $t.dispatch_attempt != NONE OR $e.dispatch_attempt != NONE { THROW 'dispatch already isolated' };
       LET $msg = SELECT * FROM ONLY $message;
       IF $msg = NONE OR $msg.task != $task OR $msg.state != 'draft' OR $msg.hold = true OR $msg.dispatch_attempt != NONE { THROW 'dispatch message changed' };
@@ -1034,7 +1042,14 @@ export class Workforce {
       `SELECT *, NONE AS context, code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path, goal.project AS goal_project, goal.tier AS goal_tier, goal.title AS goal_title
        FROM task WHERE state IN ['ready', 'doing', 'review', 'blocked']${this.runner ? ' AND (current_employee = NONE OR current_employee IN (SELECT VALUE record::id(id) FROM employee WHERE runner_id = $runner OR ($legacy AND runner_id = NONE)))' : ''} ORDER BY created_at, id;`,
       this.runner ? { runner: this.runner.id, legacy: this.runner.adoptLegacy === true } : {});
-    return rows.map(supervised);
+    const tasks = rows.map(supervised);
+    if (tasks.some(task => task.row.type === DOT_TYPE)) {
+      // One lookup per tick, not per task. A route read failure must not stop unrelated work.
+      const open = await this.db.query<[boolean]>(`RETURN ${DOT_ROUTE_OPEN_SQL};`)
+        .then(([value]) => value === true).catch(() => false);
+      for (const task of tasks) if (task.row.type === DOT_TYPE) task.dotRouteOpen = open;
+    }
+    return tasks;
   }
 
 

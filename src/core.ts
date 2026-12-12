@@ -1,4 +1,4 @@
-import { DOT_SECONDS } from './dot-lane.ts';
+import { DOT_ROUTE_OPEN_SQL, DOT_SECONDS, DOT_TYPE } from './dot-lane.ts';
 import { git } from './company-release.ts';
 import { checkLearned, LaneNoteStore, laneOf } from './lane-notes.ts';
 import { getRoute, listRoutes, CHAIN_LIMIT, type RouteRow } from './routes.ts';
@@ -557,10 +557,10 @@ export class SurrealCompanyCore implements CompanyCore {
       || !Number.isSafeInteger(proof.fence) || proof.fence < 0) {
       throw new CompanyError('invalid', 'Invalid lease proof');
     }
-    const [rows] = await this.db.query<[Array<{ current_employee?: string; delivery_id?: string; fence?: number; mcp_outcome?: unknown }>]>(
-      'SELECT current_employee, delivery_id, fence, mcp_outcome FROM $task;', { task: id('task', proof.taskId) });
+    const [rows] = await this.db.query<[Array<{ type?: string; current_employee?: string; delivery_id?: string; fence?: number; mcp_outcome?: unknown }>]>(
+      'SELECT current_employee, delivery_id, fence, mcp_outcome, type FROM $task;', { task: id('task', proof.taskId) });
     const task = rows[0];
-    if (!task || task.current_employee !== actor.employeeId
+    if (!task || task.type === DOT_TYPE || task.current_employee !== actor.employeeId
       || task.delivery_id !== proof.deliveryId || task.fence !== proof.fence) {
       throw new CompanyError('forbidden', 'MCP 通道只对持本租约的员工开放');
     }
@@ -587,7 +587,7 @@ export class SurrealCompanyCore implements CompanyCore {
       LET $now = time::unix(time::now());
       LET $who = SELECT * FROM ONLY $actor;
       LET $t = SELECT * FROM ONLY $task;
-      IF $who.provider != 'chatgpt-dot' OR $who.revoked = true OR $who.retired = true OR $who.def != type::record('employee_def','chatgpt-dot-backup-summary') OR $who.def.provider != 'chatgpt-dot' OR $who.def.enabled != true OR $who.def.max_instances != 1 OR $who.def.dot_seat != $task OR $t.reviewer_role != 'owner' OR $t.project != project:surreal_ck OR $t.type != 'ops-origin-backup-summary' OR $t.state != 'doing' OR $t.current_employee != $employee OR $t.delivery_id != $delivery OR $t.fence != $fence OR $t.lease_expires_at <= $now OR $t.dot_deadline <= $now { THROW 'dot lease denied' };
+      IF ${DOT_ROUTE_OPEN_SQL} != true OR $who.provider != 'chatgpt-dot' OR $who.revoked = true OR $who.retired = true OR $who.def != type::record('employee_def','chatgpt-dot-backup-summary') OR $who.def.provider != 'chatgpt-dot' OR $who.def.enabled != true OR $who.def.max_instances != 1 OR $who.def.dot_seat != $task OR $t.reviewer_role != 'owner' OR $t.project != project:surreal_ck OR $t.type != 'ops-origin-backup-summary' OR $t.state != 'doing' OR $t.current_employee != $employee OR $t.delivery_id != $delivery OR $t.fence != $fence OR $t.lease_expires_at <= $now OR $t.dot_deadline <= $now { THROW 'dot lease denied' };
       LET $same = $t.dot_offer.employee = $employee AND $t.dot_offer.delivery = $delivery AND $t.dot_offer.fence = $fence;
       IF !$same {
         IF !$open { THROW 'dot offer missing' };
@@ -896,6 +896,9 @@ export class SurrealCompanyCore implements CompanyCore {
         (task.discipline && actor.tracks?.length && !actor.tracks.includes(task.discipline))) {
       throw new CompanyError('forbidden', 'Task claim denied');
     }
+    // A D64 read-only offer never needs a repository. Check the live lane in
+    // claimLease before touching a git lock, tree, or reference, even for direct callers.
+    if (task.type === DOT_TYPE) return this.claimLease(actor, taskId);
     const project = await this.taskProject(taskId);
     // Code-repo routing: an explicit binding wins over the business project repo; the
     // business `project` itself stays with taskProject for claim.json/opsScope.
@@ -959,7 +962,7 @@ export class SurrealCompanyCore implements CompanyCore {
       IF $t.state NOT IN ['ready', 'review', 'doing'] { THROW 'task not claimable' };
       LET $dot = $who.provider = 'chatgpt-dot';
       IF $dot {
-        IF $who.def != type::record('employee_def','chatgpt-dot-backup-summary') OR $who.def.enabled != true OR $who.def.provider != 'chatgpt-dot' OR $who.def.max_instances != 1 OR $t.type != 'ops-origin-backup-summary' OR $t.reviewer_role != 'owner' OR $t.project != project:surreal_ck OR $t.state = 'review' { THROW 'execute denied' };
+        IF ${DOT_ROUTE_OPEN_SQL} != true OR $t.executor_role != 'engineering' OR $who.def != type::record('employee_def','chatgpt-dot-backup-summary') OR $who.def.enabled != true OR $who.def.provider != 'chatgpt-dot' OR $who.def.max_instances != 1 OR $t.type != 'ops-origin-backup-summary' OR $t.reviewer_role != 'owner' OR $t.project != project:surreal_ck OR $t.state = 'review' { THROW 'execute denied' };
         LET $seat = $who.def.dot_seat;
         IF $seat != NONE AND $seat != $task AND $seat.current_employee != NONE AND $seat.lease_expires_at > $now AND $seat.state = 'doing' { THROW 'employee already has active task' };
         UPDATE ONLY $dot_def SET dot_seat = $task;
@@ -2162,7 +2165,9 @@ export class SurrealCompanyCore implements CompanyCore {
       IF $t.state = 'void' { THROW 'task retired' };
       IF $t.lease_expires_at <= $now { THROW 'lease expired' };
       IF $t.current_employee != $employee OR $t.delivery_id != $delivery OR $t.fence != $fence OR $t.version != $expected { THROW 'stale lease or version' };
-      IF $who.provider = 'chatgpt-dot' AND ($who.def.enabled != true OR $t.dot_deadline = NONE OR $t.dot_deadline <= $now) { THROW 'lease expired' };
+      IF $who.provider = 'chatgpt-dot' {
+        IF ${DOT_ROUTE_OPEN_SQL} != true OR $who.def.enabled != true OR $t.dot_deadline = NONE OR $t.dot_deadline <= $now { THROW 'lease expired' };
+      };
       LET $excluded = SELECT VALUE <string>record::id(actor) FROM audit WHERE task = $task AND action IN ['submit', 'owner_submit'];
       IF $submit OR (($heartbeat OR $checkpoint) AND $t.state != 'review') {
         IF 'execute' NOT IN $who.capabilities OR $t.state != 'doing' OR $t.executor_role != $who.role { THROW 'execute denied' };

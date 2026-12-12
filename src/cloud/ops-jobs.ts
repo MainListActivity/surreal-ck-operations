@@ -2,6 +2,7 @@
 // 本模块不接触任何 secret：员工凭证与租约由注入的 opsCall 解析，主机与发布动作由注入的函数执行。
 // 作业字段形状按 schema 058：command、input、actor、result、error 均为 string（input/result/error 为 option<string>），
 // input 与 result 存 JSON 文本，error 存 `${code}: ${message}` 形式的一句话。
+import { DOT_ROUTE_OPEN_SQL } from '../dot-lane.ts';
 import { RecordId, type Surreal } from 'surrealdb';
 import { redactJson, redactText } from '../ops/redact.ts';
 import type { HostExecInput } from './host-exec.ts';
@@ -289,7 +290,7 @@ export class OpsJobRunner {
           AND dot_offer.employee = $actor AND dot_offer.delivery = $delivery AND dot_offer.fence = $fence
           AND dot_offer.expires_at > time::unix(time::now())
           AND dot_accept.employee = $actor AND dot_accept.delivery = $delivery AND dot_accept.fence = $fence
-          AND $job IN dot_accept.jobs AND $def.enabled = true AND $def.provider = 'chatgpt-dot'
+          AND ${DOT_ROUTE_OPEN_SQL} AND $job IN dot_accept.jobs AND $def.enabled = true AND $def.provider = 'chatgpt-dot'
           AND $def.max_instances = 1 AND $def.dot_seat = $task AND $employee.revoked != true AND $employee.retired != true AND $employee.def = $def AND $employee.provider = 'chatgpt-dot';`,
           {task:new RecordId('task',task),project:new RecordId('project','surreal_ck'), actor,
             job:idOf(row.id), delivery:round.delivery,fence:round.fence,def:new RecordId('employee_def','chatgpt-dot-backup-summary'),

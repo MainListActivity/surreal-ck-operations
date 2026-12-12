@@ -127,7 +127,37 @@ run('D64: disabled existing task cannot claim; one seat, stable offer, current a
   await expect(coreA.claim(dot,a.id)).rejects.toMatchObject({code:'forbidden'});
   await expect(coreA.claim(engA,a.id)).rejects.toMatchObject({code:'forbidden'});
   await dbA.db.query('UPDATE $def SET enabled=true',{def});
-  const claim=await coreA.claim(dot,a.id);
+  // Neither role nor a healthy provider lets another engineering worker claim a D64 task.
+  const taskRef = new RecordId('task', a.id);
+  // The fixture is deliberately not a git repository: no D64 claim may allocate a tree.
+  const withTrees = new SurrealCompanyCore(dbB, {worktrees:{opsRepo:dir}});
+  const route = new RecordId('route', DOT_TYPE);
+  const {Workforce} = await import('../src/workforce.ts');
+  const wf = new Workforce(dbA);
+  const gate = async () => (await wf.tasks()).find(task => task.id === a.id)?.dotRouteOpen;
+  expect(await gate()).toBe(true);
+  for (const provider of ['factory-droid', 'warp', 'devin-cloud']) {
+    const name = 'fixture-' + provider;
+    const other = await admin.enroll(name, 'engineering', ['execute']);
+    await dbA.db.query('UPDATE $e SET provider=$provider;', {e: new RecordId('employee', name), provider});
+    await expect(coreB.claim(other,a.id)).rejects.toMatchObject({code:'forbidden'});
+    await expect(withTrees.claim(other,a.id)).rejects.toMatchObject({code:'forbidden'});
+  }
+  // Even with a stale open scheduler snapshot, claim must reread the live route.
+  for (const patch of [{enabled:false}, {hold:true}, {code:true}, {reviewer_role:'qa'}, {executor_role:'qa'}, {next:'other'}]) {
+    await dbA.db.query('UPDATE $route MERGE $patch;', {route,patch});
+    expect(await gate()).toBe(false);
+    await expect(coreB.claim(dot,a.id)).rejects.toMatchObject({code:'forbidden'});
+    await saveRoute(dbA.db,{type:DOT_TYPE,label:'fixture',executor_role:'engineering',reviewer_role:'owner',code:false,hold:false,enabled:true},'fixture');
+  }
+  await dbA.db.query('DELETE $route;', {route});
+  expect(await gate()).toBe(false);
+  await expect(coreB.claim(dot,a.id)).rejects.toMatchObject({code:'forbidden'});
+  expect((await dbA.db.query("SELECT state,fence,current_employee,delivery_id FROM ONLY $task;",{task:taskRef}))[0]).toEqual({state:'ready',fence:0});
+  expect((await dbA.db.query("SELECT id FROM audit WHERE task=$task AND action='claim';",{task:taskRef}))[0]).toEqual([]);
+  await saveRoute(dbA.db,{type:DOT_TYPE,label:'fixture',executor_role:'engineering',reviewer_role:'owner',code:false,hold:false,enabled:true},'fixture');
+  const claim=await withTrees.claim(dot,a.id);
+  expect(claim.worktree).toBeUndefined();
   await expect(coreB.claim(dot2,b.id)).rejects.toMatchObject({code:'already_claimed'});
   const proof={taskId:a.id,deliveryId:claim.deliveryId,fence:claim.fence,expectedVersion:claim.task.version};
   expect(await coreA.dotRound(dot,proof,'open')).toEqual({accepted:false,outcome:null});
@@ -139,6 +169,19 @@ run('D64: disabled existing task cannot claim; one seat, stable offer, current a
   await dbA.db.query('UPDATE $t SET dot_accept=$accept', {t:task,accept:{...bound,handle:'fixture'}});
   expect((await coreA.dotRound(dot,proof,'open')).outcome?.text).toBe('isolated-receipt');
   expect((await dbA.db.query('RETURN $t.dot_offer.nonce',{t:task}))[0]).toBe(before.nonce);
+  await dbB.db.query('UPDATE $route SET enabled=false;', {route});
+  await expect(coreA.dotRound(dot,proof,'read')).rejects.toThrow();
+  await expect(coreA.mcpOutcome(dot,proof,'open')).rejects.toMatchObject({code:'forbidden'});
+  const [message] = await dbA.db.query<[RecordId[]]>("SELECT VALUE id FROM outbound_message WHERE task=$task AND step='execute';",{task});
+  const request = crypto.randomUUID();
+  const input = {request,employee,task:a.id,kind:'spawn' as const,delivery:claim.deliveryId,
+    fence:claim.fence,message:String(message[0]!.id),body:'fixture',bodyHash:'synthetic'};
+  await expect(wf.beginDispatchAttempt(input)).rejects.toThrow();
+  expect((await dbA.db.query('SELECT id FROM $attempt;', {attempt:new RecordId('dispatch_attempt',request)}))[0]).toEqual([]);
+  await expect(coreA.heartbeat(dot,proof)).rejects.toMatchObject({code:'lease_expired'});
+  await dbB.db.query('UPDATE $route SET enabled=true;', {route});
+  expect(await wf.beginDispatchAttempt(input)).toBe(request);
+  await wf.rejectDispatchAttempt(request,'synthetic no delivery');
   const heartbeat=await coreA.heartbeat(dot,proof);
   expect(Date.parse(heartbeat.leaseExpiresAt)).toBeLessThanOrEqual(before.deadline*1000);
   await expect(coreA.dotRound(dot,{...proof,fence:proof.fence+1},'read')).rejects.toThrow();

@@ -1,4 +1,4 @@
-import { dotLaneAdmits } from '../dot-lane.ts';
+import { dotLaneAdmits, DOT_TYPE } from '../dot-lane.ts';
 import { inWorkHours, workHoursText } from '../work-hours.ts';
 import { providerRetryBlock, unavailableProviderMessage } from './provider-failover.ts';
 
@@ -275,6 +275,7 @@ export function domainReuseAllowed(p: Pick<StaffingInput, 'role' | 'task' | 'exc
  */
 export function staffingPool(p: StaffingInput): StaffingEntry[] {
   const dotAllowed = (provider: string | undefined, def: EmployeeDef | undefined) =>
+    (p.task?.row?.type !== DOT_TYPE || (p.task.dotRouteOpen === true && p.task.executorRole === 'engineering' && p.task.reviewerRole === 'owner')) &&
     dotLaneAdmits(provider, def, p.task?.row?.type, p.task?.row?.project?.id?.toString(), !!p.excludeSubmitter);
   const resolveSlot = (def: EmployeeDef): string | undefined =>
     (def.model ?? '').startsWith('auto:') ? p.slots.get(`${def.provider}:${(def.model ?? '').slice(5)}`) : (def.model || undefined);

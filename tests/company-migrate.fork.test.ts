@@ -91,12 +91,13 @@ async function rootSession(namespace: string): Promise<Surreal> {
 }
 
 /**
- * 测试替身：用生产同一份渲染后的 055 重新定义六个访问方式，只把 JWKS 地址换成 HS512 共享密钥。
+ * 测试替身：用生产同一份渲染后的 055 重新定义 migrator，保留原样的 owner 供回读，只把 JWKS 地址换成 HS512 共享密钥。
  * 只在测试库上执行；生产里 055 只用 JWKS 地址。
  */
 async function standInAccesses(namespace: string): Promise<void> {
   const admin = await rootSession(namespace);
   const rendered = renderCompanyAccess(readFileSync(join(import.meta.dir, '..', 'schema', '055-access.surql'), 'utf8'), jwksUrl, idpIssuer, ['owner-1'])
+    .split(';').filter(x => x.includes('DEFINE ACCESS OVERWRITE migrator')).join(';')
     .replaceAll(`URL '${jwksUrl}'`, `ALGORITHM HS512 KEY '${HS_STAND_IN_SECRET}'`);
   await admin.query(rendered);
 }
@@ -216,13 +217,19 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
   const before = await countRows(admin);
 
   await admin.query('UPDATE company_meta:installation SET schema_version=76;');
-  await expect(runCompanyMigrate(configFor(MIGRATE_NS), {log:()=>{}})).rejects.toThrow('d64_requires_verified_schema_077');
+  await expect(runCompanyMigrate(configFor(MIGRATE_NS), {log:()=>{}})).rejects.toThrow('unmapped_schema_upgrade_manual_plan installed=76');
   expect((await admin.query('SELECT VALUE schema_version FROM ONLY company_meta:installation;'))[0]).toBe(76);
   await admin.query('UPDATE company_meta:installation SET schema_version=77;');
+  await admin.query('DEFINE FIELD scored ON employee TYPE int DEFAULT 0;');
+  await expect(runCompanyMigrate({...configFor(MIGRATE_NS), ownerSubjects:['other']}, {log:()=>{}})).rejects.toThrow('owner_access_not_tightened');
+  expect((await admin.query('RETURN (INFO FOR TABLE employee).fields.scored != NONE;'))[0]).toBe(true);
+  const migrated: string[] = [];
+  await runCompanyMigrate(configFor(MIGRATE_NS), {log: l => migrated.push(l)});
+  expect(migrated).toContain('migration delta=077_to_078 status=verified schema_version=78 retired_score_definitions=0 mutation_transactions=1');
   const secondLines: string[] = [];
   const second = await runCompanyMigrate(configFor(MIGRATE_NS), { log: line => secondLines.push(line) });
   expect(second.fresh).toBe(false);
-  expect(secondLines).toContain('migration status=current_marker_verified_readonly schema_version=77 release=0.13.98');
+  expect(secondLines).toContain('migration delta=078_to_078 status=verified schema_version=78 retired_score_definitions=0 mutation_transactions=0');
   expect(secondLines.some(line => line.startsWith('阶段 3/3'))).toBe(true);
   // 至少四个原先 OVERWRITE 的生产索引必须全程零 DDL。
   for (const index of ['dispatch_attempt_state', 'activity_expiry', 'activity_employee', 'runtime_execution_turn']) {
@@ -321,7 +328,7 @@ run('051 将非终态旧 gm 执行岗逐条迁移，只写一次审计并保留�
 });
 
 
-run('已经 076 但真实存活索引丢失，只有只读预检且不自动修复', async () => {
+run('已经 078 但真实存活索引丢失，只有只读预检且不自动修复', async () => {
   scope = { ns: BOOT_NS, db: DATABASE }; // 之前的 cloud-bootstrap 验证已完成。
   await standInAccesses(BOOT_NS);
   const admin = await rootSession(BOOT_NS);
