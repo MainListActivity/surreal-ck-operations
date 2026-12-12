@@ -1,3 +1,4 @@
+import { tickStep } from './tick-scope.ts';
 import { acquireNativeWriter } from './native-lock.ts';
 import { ActivityCollector, type AgentActivity } from '../agent-activity.ts';
 import { spawn as spawnProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -362,12 +363,12 @@ export class NativeRuntime implements AgentRuntime {
     // the whole turn. The close handler still awaits the actual start event.
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([started, new Promise<void>(resolve => {
+      await tickStep('start_wait', () => Promise.race([started, new Promise<void>(resolve => {
         timer = setTimeout(() => {
           console.warn('dispatch start mirror: outcome=wait_limit');
           resolve();
         }, this.options.startMirrorWaitMs ?? 5_000);
-      })]);
+      })]));
     } finally { clearTimeout(timer); }
   }
   /** Replay recorded ends after binding recovery, without starting another model process. */

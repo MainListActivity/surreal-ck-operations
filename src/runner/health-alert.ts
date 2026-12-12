@@ -10,11 +10,23 @@ export type RunnerAlert = { nodeId: string; openedAt: number; recoveredAt?: numb
   DispatchFault | { phase: 'update'; category: 'deferred' } | { phase: 'tick'; category: 'synthetic' }
 );
 
+export function dispatchCause(error: unknown) {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  if (/must be connected to a SurrealDB instance/i.test(message)) return 'not_connected';
+  if (/connection was closed/i.test(message)) return 'connection_closed';
+  if (error instanceof Error && ['ConnectionUnavailableError', 'CallTerminatedError',
+    'UnexpectedConnectionError', 'HttpConnectionError', 'TimeoutError'].includes(error.name)) return error.name;
+  return 'other';
+}
+
 export function dispatchCategory(error: unknown): FailureCategory {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   if (/couldn.t coerce|schemafull|type mismatch|field .* expected/i.test(message)) return 'schema';
   if (/transaction conflict|write conflict/i.test(message)) return 'conflict';
   if (/timeout|timed out|deadline/i.test(message)) return 'timeout';
+  const cause = dispatchCause(error);
+  if (cause === 'TimeoutError') return 'timeout';
+  if (cause !== 'other') return 'transport';
   if (/disconnect|socket|network|connection|ECONN/i.test(message)) return 'transport';
   if (/unauthori[sz]ed|permission|forbidden|authentication/i.test(message)) return 'authorization';
   return 'unknown';

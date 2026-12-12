@@ -199,6 +199,7 @@ try {
   await preview?.stop();
   stop?.();
   await stop?.done;
+  await ctx?.routineSweep?.drain();
   await runtime.close();
   ctx?.sidecar.close();
   await ctx?.db.close();
