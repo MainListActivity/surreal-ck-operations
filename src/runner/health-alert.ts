@@ -41,19 +41,39 @@ export async function publishRunnerAlert(db: Surreal, event: RunnerAlert): Promi
     event.phase === 'update' ? '节点更新持续暂缓（update/deferred）' : `调度异常（${event.phase}/${event.category}）`;
   await db.query(`BEGIN TRANSACTION;
     LET $prior = SELECT * FROM ONLY $cursor;
-    IF $restored AND ($prior = NONE OR $prior.opened_ms < $opened) {
-      THROW 'runner-alert:missing-opening';
-    };
-    IF $prior = NONE OR $prior.opened_ms < $opened OR
-       ($prior.opened_ms = $opened AND !$prior.recovered AND $restored) {
+    IF $restored {
+      IF $prior = NONE OR $prior.opened_ms < $opened { THROW 'runner-alert:missing-opening'; };
+      IF $prior.opened_ms = $opened AND !$prior.recovered {
+        LET $incident = SELECT * FROM ONLY $aggregate;
+        IF $incident = NONE OR $incident.task = NONE OR $incident.last_at < <datetime>$open_at {
+          THROW 'runner-alert:incident-pending';
+        };
+        -- Recovery never enters the generic alert outbox. During rolling upgrades
+        -- an older reconciler would otherwise interpret it as a new incident.
+        UPSERT ONLY $receipt CONTENT {
+          task: $incident.task, actor: 'system:ops-alert', action: 'incident_recovered',
+          alert_key: $key, evidence: '执行端恢复', at: <datetime>$at
+        } RETURN NONE;
+        UPDATE ONLY $aggregate SET severity = 'info', title = '执行端恢复', detail = {status:true},
+          occurred_at = <datetime>$at, last_at = <datetime>$at, received_at = time::now() RETURN NONE;
+        UPDATE ONLY $cursor SET recovered = true RETURN NONE;
+      };
+    } ELSE IF $prior = NONE OR $prior.opened_ms < $opened {
+      LET $route = SELECT * FROM ONLY route:incident;
+      IF $route.enabled != true OR $route.executor_role = NONE OR $route.executor_role = 'owner'
+         OR $route.reviewer_role = NONE OR $route.reviewer_role = 'owner' {
+        THROW 'runner-alert:route-unavailable';
+      };
       CREATE ops_alert SET source = 'surreal-ck-host', key = $key, title = $title,
-        severity = $severity, detail = { status: $restored },
+        severity = 'warning', detail = { status: false },
         occurred_at = <datetime>$at, received_at = time::now() RETURN NONE;
-      UPSERT $cursor CONTENT { opened_ms: $opened, recovered: $restored } RETURN NONE;
+      UPSERT $cursor CONTENT { opened_ms: $opened, recovered: false } RETURN NONE;
     };
     COMMIT TRANSACTION;`, {
     cursor: new RecordId('company_meta', ['runner-alert', key]), key,
-    title: (recovered ? '恢复：' : '') + subject, severity: recovered ? 'info' : 'warning',
-    opened: event.openedAt, restored: recovered, at: new Date(at).toISOString(),
+    aggregate: new RecordId('ops_alert', ['surreal-ck-host', key]),
+    receipt: new RecordId('audit', ['runner-alert-recovery', key, event.openedAt]),
+    title: subject, opened: event.openedAt, restored: recovered,
+    open_at: new Date(event.openedAt).toISOString(), at: new Date(at).toISOString(),
   }).retry(false).signal(AbortSignal.timeout(5000));
 }

@@ -27,21 +27,6 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
         ($route.executor_role != NONE AND $route.executor_role != 'owner'
           AND $route.reviewer_role != NONE AND $route.reviewer_role != 'owner')) {
         LET $prior = SELECT * FROM ONLY $aggregate;
-        IF $runner AND $incoming.severity = 'info' AND $incoming.detail.status = true {
-          -- Recovery is evidence, not a new incident or an automatic close. Never
-          -- overwrite the task title/requirement; an operator may have edited them.
-          UPSERT ONLY $recovery CONTENT {
-            task: IF $prior != NONE AND $incoming.occurred_at >= $prior.first_at { $prior.task } ELSE { NONE },
-            actor: 'system:ops-alert', action: 'incident_recovered',
-            alert_key: $incoming.key, evidence: '执行端恢复', at: $incoming.occurred_at
-          };
-          IF $prior != NONE AND $incoming.occurred_at >= $prior.last_at {
-            UPDATE ONLY $aggregate SET severity = 'info', title = '执行端恢复',
-              detail = $incoming.detail, occurred_at = $incoming.occurred_at, last_at = $incoming.occurred_at,
-              received_at = $incoming.received_at;
-          };
-          DELETE $delivery;
-        } ELSE {
         LET $task = SELECT id, state, requirement, context, incident_snapshot, incident_closed_at FROM ONLY $prior.task;
         LET $merge = $task != NONE AND ($task.state NOT IN ['done', 'void'] OR
           ($task.incident_closed_at != NONE AND $incoming.received_at <= $task.incident_closed_at));
@@ -83,14 +68,12 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
           count: $count, task: IF $merge { $task.id } ELSE { $next }
         };
         DELETE $delivery;
-        };
       };
       COMMIT TRANSACTION;`, {
       delivery: incoming.id,
       aggregate: new RecordId('ops_alert', [incoming.source, incoming.key]),
       runner: incoming.source === 'surreal-ck-host' && RUNNER_ALERT_KEY.test(incoming.key),
       smoke: incoming.source === 'surreal-ck-host' && /^runner:dispatch:[0-9a-f]{16}:tick:synthetic$/.test(incoming.key),
-      recovery: new RecordId('audit', ['runner-alert-recovery', String(incoming.id.id)]),
       next: new RecordId('task', randomUUID()),
       resources,
     }).retry();

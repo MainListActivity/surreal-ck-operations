@@ -28,4 +28,4 @@ echo "$probe"
 "$BUN" --no-env-file "$home/current/src/runner/alert-smoke.ts" status "$probe" company-incident-smoke
 ```
 
-回读 `recovered:true, incident:true, severity:"info", recoveryRecords:1` 才算恢复通路通过。相同命令重试不能多开单。恢复记录不会自动关单；只可用正常公司流程结束明确标为【演练】的单。
+回读 `recovered:true, incident:true, severity:"info", recoveryRecords:1` 才算恢复通路通过。相同命令重试不能多开单。恢复记录直接归档到原 incident，不经过待投递队列，以免旧版处理器误开新单；不会自动关单。只可用正常公司流程结束明确标为【演练】的单。
