@@ -3,10 +3,20 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // Scoped to one pass, never shared by concurrent owner/API or background work.
 import { registerTickContext, type Step, type Stat } from './tick-step.ts';
 export { tickStep } from './tick-step.ts';
-const context = new AsyncLocalStorage<{ started: number; active: boolean; steps: Partial<Record<Step, Stat>> }>();
+const context = new AsyncLocalStorage<{ started: number; active: boolean; queueRetried?: boolean; steps: Partial<Record<Step, Stat>> }>();
 registerTickContext(() => context.getStore());
 export const RPC_MS = 15_000;
 export function inTick() { return context.getStore()?.active === true; }
+
+// One recovery per pass, shared by all queue snapshots (including concurrent reads).
+export function takeQueueRecovery() {
+  const scope = context.getStore();
+  // At most 40s extra for reconnect/probe/read, leaving ~20s for persistence
+  // at the 180s SLO. No deadline is applied to a whole side-effecting tick.
+  if (!scope?.active || scope.queueRetried || performance.now() - scope.started >= 120_000) return false;
+  scope.queueRetried = true;
+  return true;
+}
 
 export async function scopedTick<T>(run: () => Promise<T>, report: (steps: Partial<Record<Step, Stat>>) => void) {
   const scope = { started: performance.now(), active: true, steps: {} };

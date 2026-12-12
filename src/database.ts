@@ -1,5 +1,5 @@
 import { dispatchCategory, dispatchCause } from './runner/health-alert.ts';
-import { inTick, RPC_MS } from './runner/tick-scope.ts';
+import { inTick, RPC_MS, takeQueueRecovery } from './runner/tick-scope.ts';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -520,6 +520,41 @@ export class CompanyDatabase {
       const teardown = this.current?.bound.get(binder);
       this.current?.bound.delete(binder);
       if (teardown) await CompanyDatabase.runTeardown(teardown);
+    };
+  }
+
+  // Capture the exact session before the queue SELECT. No query, callback, or
+  // arbitrary SQL is retried by this layer. In particular a lost write stays unknown.
+  runnerQueueRecovery() {
+    if (!this.config.cloud || this.role !== 'runner' || !inTick() || this.closing) return;
+    const original = this.session;
+    return (error: unknown) => {
+      if (!(error instanceof Error) || this.closing) return;
+      // Match SDK transport errors and the local AbortSignal deadline only.
+      // SQL messages containing "timeout" / "connection" are not evidence of either.
+      const cause = error.name === 'TimeoutError' ? 'timeout'
+        : error.name === 'CallTerminatedError' ? 'connection_closed'
+        : error.name === 'ConnectionUnavailableError' ? 'not_connected'
+        : error.name === 'UnexpectedConnectionError' ? 'connection_error' : undefined;
+      if (!cause) return;
+      if (!takeQueueRecovery()) {
+        console.warn(`queue retry cause=${cause} at=${new Date().toISOString()} outcome=budget`);
+        return;
+      }
+      return { cause, ready: this.recoverQueueSession(original) };
+    };
+  }
+
+  private async recoverQueueSession(original: Surreal) {
+    // onDisconnected/renewal may already have installed a replacement. Otherwise
+    // join their single flight, not the unbounded background backoff loop.
+    if (this.session === original) await CompanyDatabase.withTimeout(this.rebuild(), 15_000, 'queue reconnect');
+    const next = this.session;
+    if (this.closing || next === original) throw new Error('queue connection unavailable');
+    await probeRunnerScope(next, this.config); // 10s; no SELECT on an unproven session
+    // Check at the actual synchronous replay boundary, not a microtask before.
+    return () => {
+      if (this.closing || this.session !== next || !inTick()) throw new Error('queue connection changed');
     };
   }
 
