@@ -1,4 +1,4 @@
-export type Step = 'queue' | 'lease' | 'spawn' | 'activate' | 'wake' | 'start_wait' | 'finish' | 'reclaim'
+export type Step = 'queue_closed' | 'queue_supervise' | 'queue' | 'lease' | 'spawn' | 'activate' | 'wake' | 'start_wait' | 'finish' | 'reclaim'
   | 'reconcile' | 'refs' | 'authority' | 'git_status' | 'scene' | 'snapshot';
 export type Stat = { count: number; ms: number; maxMs: number; failed: number };
 type Scope = { started: number; active: boolean; steps: Partial<Record<Step, Stat>> };

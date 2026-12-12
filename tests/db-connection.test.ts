@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Surreal } from 'surrealdb';
 import { connectDb, openDb, queryDb, useDb, type DbTarget } from '../src/db-connection.ts';
-import { runSchemaQuery } from '../src/database.ts';
+import { cloudSocketOptions, probeRunnerScope, runSchemaQuery } from '../src/database.ts';
 
 setDefaultTimeout(60000);
 
@@ -101,6 +101,34 @@ test('runSchemaQuery retries SurrealDB transaction conflicts with exponential ba
   expect(exhaustedTries).toBe(3);
 });
 
+test('only runner WSS has a longer pong window; the scoped deadline is unchanged', () => {
+  expect(cloudSocketOptions('runner')).toEqual({ streaming: false, pongTimeout: 20_000 });
+  expect(cloudSocketOptions('migrator')).toEqual({ streaming: false });
+});
+
+test('cloud runner scope probe accepts only one true and never retries a failed statement', async () => {
+  const target = { namespace: 'fixture', database: 'db' };
+  for (const response of [[true], [false], [], ['true'], [1], [true, true], [undefined], undefined]) {
+    let calls = 0;
+    const client = { query: (sql: string, vars: unknown) => {
+      calls++;
+      expect(sql).toContain('(INFO FOR DB)');
+      expect(vars).toEqual({ probe_ns: 'fixture', probe_db: 'db' });
+      return { retry: (enabled: boolean) => {
+        expect(enabled).toBe(false);
+        return { signal: async (signal: AbortSignal) => {
+          expect(signal.aborted).toBe(false);
+          return response;
+        } };
+      } };
+    } } as unknown as Surreal;
+    const probed = probeRunnerScope(client, target);
+    if (response?.length === 1 && response[0] === true) await probed;
+    else await expect(probed).rejects.toThrow('db probe scope mismatch');
+    expect(calls).toBe(1);
+  }
+});
+
 // ---- Real server: an isolated fork on a private RocksDB store, like the other fork tests ----
 const run = process.env.RUN_SCK_DB_CONNECTION_TESTS === '1' ? test : test.skip;
 const ROOT_PASSWORD = 'fixture-only';
@@ -181,6 +209,17 @@ run('wrong root password and a rejected token both fail the login', async () => 
   } finally {
     await badToken.close();
   }
+});
+
+run('runner probe requires both actual namespace and database on the real fork', async () => {
+  const client = new Surreal(cloudSocketOptions('runner'));
+  const target = serverTarget({ kind: 'root', username: 'root', password: ROOT_PASSWORD });
+  try {
+    await openDb(client, target);
+    await probeRunnerScope(client, target);
+    await expect(probeRunnerScope(client, { ...target, namespace: 'other' })).rejects.toThrow('db probe scope mismatch');
+    await expect(probeRunnerScope(client, { ...target, database: 'other' })).rejects.toThrow('db probe scope mismatch');
+  } finally { await client.close(); }
 });
 
 run('the scoped runtime bounds a slow real RPC; the same connection remains usable', async () => {

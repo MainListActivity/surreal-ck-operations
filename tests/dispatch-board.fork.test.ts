@@ -392,3 +392,49 @@ run('lane preference: the preferred lane is spawned first, and the sent message 
     await w.close();
   }
 }, TIMEOUT_MS);
+
+run('queue projection keeps every eligible row, lease proof, routing and ordering without task bodies', async () => {
+  const w = await startFork('queue_projection');
+  try {
+    // Separate schemaless fixture allows historical goal rows and future arbitrary payloads.
+    await w.surreal.use({ namespace: 'isolated_board_queue_projection', database: 'queue_fixture' });
+    await w.surreal.query(`
+      CREATE employee:here SET runner_id='local';
+      CREATE employee:there SET runner_id='remote';
+      CREATE employee:old SET active=false;
+      CREATE project:surreal_ck SET repo_path='/fixture/project';
+      CREATE goal:legacy SET project=project:surreal_ck;
+      CREATE route:⟨ops-origin-backup-summary⟩ SET enabled=false, executor_role='engineering', reviewer_role='owner', code=false, hold=false;
+      CREATE task:b SET state='doing', created_at=1, current_employee='here', goal=goal:legacy, delivery_id='lease', fence=7,
+        lease_expires_at=20, progress_at=10, worktree={id:'scene',repo:'project'}, provider_failures=[{provider:'fixture'}];
+      CREATE task:a SET state='ready', created_at=1, type='ops-origin-backup-summary', project=project:surreal_ck, model_tier='opus';
+      CREATE task:c SET state='review', created_at=0, submitted_by='old', previous_employee='there', code_repo_path='/fixture/manual';
+      CREATE task:d SET state='blocked', created_at=2, blocked_to='owner', resume_state='review', resume_role='owner',
+        dispatch_blocked_phase='review', dispatch_blocked_since=1, quota_resets_at=2, owner_rerouted=true;
+      CREATE task:e SET state='doing', created_at=3, current_employee='old';
+      CREATE task:f SET state='doing', created_at=4, current_employee='there';
+      CREATE task:g SET state='closed', created_at=5;
+      UPDATE task SET title='fixture', version=3, executor_role='engineering', reviewer_role='owner', discipline='fixture', kind='task',
+        context=$body, requirement=$body, resources=$body, acceptance_text=$body, acceptance_criteria=[{body:$body}], future_payload=$body;
+    `, { body: '合成'.repeat(500) });
+    const local = new Workforce(w.database, undefined, {id:'local'});
+    const legacy = new Workforce(w.database, undefined, {id:'local', adoptLegacy:true});
+    const tasks = await local.tasks();
+    expect(tasks.map(t => t.id)).toEqual(['c','a','b','d']);
+    expect((await legacy.tasks()).map(t => t.id)).toEqual(['c','a','b','d','e']);
+    expect((await w.wf.tasks()).map(t => t.id)).toEqual(['c','a','b','d','e','f']);
+    expect(tasks[1]!.dotRouteOpen).toBe(false);
+    expect(tasks[2]!.projectId).toBe('surreal_ck');
+    const [wide] = await w.rawQuery<[Record<string,unknown>[]]>(`
+      SELECT *, NONE AS context, code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path,
+        goal.project AS goal_project, goal.tier AS goal_tier, goal.title AS goal_title FROM task
+      WHERE state IN ['ready','doing','review','blocked'] AND (current_employee = NONE OR current_employee IN
+        (SELECT VALUE record::id(id) FROM employee WHERE runner_id='local')) ORDER BY created_at,id;`);
+    const rows = tasks.map(t => t.row);
+    const omitted = new Set(['requirement','resources','acceptance_text','acceptance_criteria','future_payload','goal','goal_tier','goal_title']);
+    expect<unknown[]>(rows).toEqual(wide.map(row => Object.fromEntries(Object.entries(row).filter(([k]) => !omitted.has(k)))));
+    expect(JSON.stringify(rows).length).toBeLessThan(JSON.stringify(wide).length / 5);
+    await w.surreal.query("UPDATE task:b SET state='ready', current_employee=NONE, version=4;");
+    expect((await local.tasks()).find(t => t.id === 'b')).toMatchObject({state:'ready', version:4, currentEmployee:undefined});
+  } finally { await w.close(); }
+}, TIMEOUT_MS);

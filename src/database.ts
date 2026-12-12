@@ -301,6 +301,21 @@ export type SessionBinder = (client: Surreal) => Promise<() => Promise<void>>;
 /** 云端身份：runner 为执行端（默认）；migrator 只供 company-migrate 应用结构。 */
 export type CloudRole = 'runner' | 'migrator';
 
+// Keep the SDK's 30s ping. Its default 10s pong deadline could otherwise
+// tear down a runner socket before a 15s dispatch RPC gets its own answer.
+export function cloudSocketOptions(role: CloudRole) {
+  return role === 'runner' ? { streaming: false, pongTimeout: 20_000 } : { streaming: false };
+}
+
+/** Preserve INFO's permission check but return only a boolean over the shared WSS. */
+export async function probeRunnerScope(db: Surreal, target: Pick<DatabaseConfig, 'namespace' | 'database'>) {
+  const rows = await db.query<[boolean]>(
+    'RETURN session::ns() = $probe_ns AND session::db() = $probe_db AND (INFO FOR DB) != NONE;',
+    { probe_ns: target.namespace, probe_db: target.database },
+  ).retry(false).signal(AbortSignal.timeout(10_000));
+  if (!Array.isArray(rows) || rows.length !== 1 || rows[0] !== true) throw new Error('db probe scope mismatch');
+}
+
 export interface CompanyDatabaseOptions {
   role?: CloudRole;
   /** 令牌到期前多久换新会话，默认 60 秒（测试可调小）。 */
@@ -518,7 +533,7 @@ export class CompanyDatabase {
 
   private async rebuildNow(): Promise<void> {
     if (this.closing) throw new Error('数据库连接已关闭');
-    const client = new Surreal({ streaming: false });
+    const client = new Surreal(cloudSocketOptions(this.role));
     let expiresAt: number | undefined;
     // 关闭 SDK 自动重连：断线立即发出 'disconnected'，由 onDisconnected 的退避重建接管（SDK 重连不会恢复 ns/db/登录）。
     const opening = openDb(client, this.cloudTarget(issued => {
@@ -818,7 +833,8 @@ export class CompanyDatabase {
     this.reconnecting ??= (async () => {
       const probed = this.session;
       try {
-        await CompanyDatabase.withTimeout(probed.query('INFO FOR DB;'), 10_000, 'db probe');
+        if (this.config.cloud && this.role === 'runner') await probeRunnerScope(probed, this.config);
+        else await CompanyDatabase.withTimeout(probed.query('INFO FOR DB;'), 10_000, 'db probe');
       } catch (probeError) {
         if (this.session !== probed || this.closing) return; // stale probe after renewal
         try {
