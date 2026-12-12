@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { UpdateOutcome } from '../src/node-updater.ts';
+import { observeUpdateDelay } from '../src/runner/update-delay.ts';
 import { LEGACY_UPDATER_LABEL, retireLegacyUpdater, startSelfUpdate, summarize } from '../src/runner/self-update.ts';
 import { startPreviewHost } from '../src/runner/preview-host.ts';
 
@@ -128,4 +129,72 @@ test('预览服务：端口被占用时不改写状态文件，占用方释放�
   } finally {
     await host.stop();
   }
+});
+
+test('暂缓：两小时阈值跨重启、每节点只报一次；待确认、失败与未知均不算恢复', async () => {
+  const home = tempHome();
+  const limit = 7_200_000;
+  const events: unknown[] = [];
+  const observe = (kind: UpdateOutcome['kind'], now: number, node = 'test-node') =>
+    observeUpdateDelay(home, node, kind, now, async event => { events.push(event); });
+  await observe('deferred', 0);
+  await observe('deferred', limit - 1);
+  expect(events).toHaveLength(0);
+  await observe('deferred', limit);
+  await observe('deferred', limit + 1);
+  await observe('deferred', limit + 2, 'other');
+  await observe('switched', limit + 3);
+  await observe('failed', limit + 4);
+  await observe('refused', limit + 5);
+  await observe('no_release', limit + 6);
+  const open = { nodeId: 'test-node', phase: 'update', category: 'deferred', openedAt: limit };
+  expect(events).toEqual([open]);
+  await observe('current', limit + 7);
+  await observe('current', limit + 8);
+  expect(events).toEqual([open, { ...open, recoveredAt: limit + 7 }]);
+  await observe('deferred', limit + 9);
+  await observe('current', limit + 10);
+  await observe('deferred', 3 * limit);
+  expect(events).toHaveLength(2);
+});
+
+test('暂缓：投递失败重试固定事件；先补告警再补恢复', async () => {
+  const home = tempHome();
+  const delivered: unknown[] = [];
+  const observe = (kind: UpdateOutcome['kind'], now: number, fail: boolean) =>
+    observeUpdateDelay(home, 'test', kind, now, async event => {
+      delivered.push(event);
+      if (fail && (kind === 'deferred' || event.recoveredAt !== undefined)) throw new Error('synthetic');
+    });
+  await observe('deferred', 0, false);
+  await expect(observe('deferred', 7_200_000, true)).rejects.toThrow('synthetic');
+  await expect(observe('current', 7_300_000, true)).rejects.toThrow('synthetic');
+  await observe('current', 7_400_000, false);
+  await observe('current', 7_500_000, false);
+  const event = { nodeId: 'test', phase: 'update', category: 'deferred', openedAt: 7_200_000 };
+  const recovered = { ...event, recoveredAt: 7_300_000 };
+  expect(delivered).toEqual([event, event, recovered, recovered]);
+});
+
+
+test('uncertain updater results reset a pre-alert observation but never resolve an active delay', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'runner-update-continuity-'));
+  const events: Array<{openedAt:number; recoveredAt?:number}> = [];
+  const observe = (kind: 'deferred' | 'failed' | 'current', now: number) =>
+    observeUpdateDelay(home, 'fixture-continuity', kind, now, async event => { events.push(event); });
+  const t = 10_000;
+  const h = 60 * 60_000;
+  try {
+    await observe('deferred', t);
+    await observe('failed', t + h);
+    await observe('deferred', t + 2*h);
+    await observe('deferred', t + 3*h);
+    expect(events).toEqual([]);
+    await observe('deferred', t + 4*h);
+    await observe('failed', t + 4*h + 1);
+    expect(events).toHaveLength(1);
+    await observe('current', t + 4*h + 2);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ openedAt:t+4*h, recoveredAt:t+4*h+2 });
+  } finally { rmSync(home, {recursive:true,force:true}); }
 });

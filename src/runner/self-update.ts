@@ -9,6 +9,8 @@ import type { CompanyDatabase } from '../database.ts';
 import { DEFAULT_RELEASE_REPO, githubReleaseSource, nodeCloud, packageTools } from '../node-update-sources.ts';
 import { runNodeUpdate, updateLockHeld, type UpdateOutcome } from '../node-updater.ts';
 import { redactText } from '../ops/redact.ts';
+import { publishRunnerAlert } from './health-alert.ts';
+import { observeUpdateDelay } from './update-delay.ts';
 
 const execFileAsync = promisify(execFile);
 /** 首轮检查在启动后 2 分钟：先让派工与心跳稳定下来。 */
@@ -62,6 +64,8 @@ export function startSelfUpdate(options: SelfUpdateOptions): () => void {
       outcome = { kind: 'failed', reason: errorText(error) };
     }
     options.log(`[自更新] ${summarize(outcome)}`);
+    await observeUpdateDelay(options.home, options.nodeId, outcome.kind, Date.now(),
+      event => publishRunnerAlert(options.db.db, event)).catch(() => options.log('[自更新] 暂缓监控失败，下轮重试'));
     if (outcome.kind === 'switched') {
       stopped = true;
       options.onSwitched();

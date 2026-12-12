@@ -185,6 +185,44 @@ run('075 只写告警 RPC：脱敏、不可读写既有记录，合并并在关�
   expect(backup?.resources).toContain('surrealdb-offsite-backup.md');
 });
 
+run('fixed synthetic smoke uses the real runner writer and incident recovery path exactly once', async () => {
+  const { publishRunnerAlert, runnerAlertKey } = await import('../src/runner/health-alert.ts');
+  const { runnerAlertSmokeReceipt } = await import('../src/runner/alert-smoke.ts');
+  const runner = await session(tokenFor('runner', 'runner-smoke-fixture'));
+  const event = {nodeId:'fixture:runner-smoke-path', phase:'tick', category:'synthetic', openedAt:1720000000000} as const;
+  const key = runnerAlertKey(event);
+  const read = () => runnerAlertSmokeReceipt(runner, key, event.openedAt);
+  expect(await read()).toMatchObject({routeEnabled:true, emitted:false, incident:false, recoveryRecords:0});
+  await runner.query("UPDATE route:incident SET reviewer_role='owner';");
+  try {
+    await expect(publishRunnerAlert(runner,event)).rejects.toThrow();
+    await reconcileOpsAlerts(runner);
+    expect(await read()).toMatchObject({routeEnabled:false, emitted:false, incident:false, recoveryRecords:0});
+  } finally {
+    await runner.query("UPDATE route:incident SET reviewer_role='qa';");
+  }
+  await publishRunnerAlert(runner,event);
+  const recovered = {...event, recoveredAt:event.openedAt+10000};
+  await expect(publishRunnerAlert(runner,recovered)).rejects.toThrow(); // do not resolve before routed
+  await reconcileOpsAlerts(runner);
+  expect(await read()).toMatchObject({emitted:true, recovered:false, incident:true, severity:'warning', recoveryRecords:0});
+  await publishRunnerAlert(runner,event); // retry after original delivery was already consumed
+  await reconcileOpsAlerts(runner);
+  const [[open]] = await runner.query<[Array<{task:unknown}>]>(
+    'SELECT task FROM ops_alert WHERE key=$key AND task != NONE;', {key});
+  await runner.query("UPDATE $task SET state='done';", {task:open!.task});
+  await publishRunnerAlert(runner,recovered);
+  await publishRunnerAlert(runner,recovered);
+  expect((await runner.query<[unknown[]]>('SELECT id FROM ops_alert WHERE key=$key AND task=NONE;', {key}))[0]).toEqual([]); // old reconcilers have nothing to consume
+  await reconcileOpsAlerts(runner);
+  expect((await runner.query<[{state:string}]>('SELECT state FROM ONLY $task;', {task:open!.task}))[0]?.state).toBe('done');
+  expect(await read()).toMatchObject({emitted:true, recovered:true, incident:true, severity:'info', recoveryRecords:1});
+  const [[kept]] = await runner.query<[Array<{count:number; type:string; context:string}>]>(
+    'SELECT count, task.type AS type, task.context AS context FROM ops_alert WHERE key=$key AND task != NONE;', {key});
+  expect(kept).toMatchObject({count:1,type:'incident'});
+  expect(kept?.context).toContain('仅核对演练告警投递及恢复记录');
+});
+
 run('055 令牌：ac 与签发方校验通过；无 ac、签发方不符、签名错、带 id 声明都被拒', async () => {
   const runner = await session(tokenFor('runner', 'runner-1'));
   const [access] = await runner.query<[string]>('RETURN $access;');

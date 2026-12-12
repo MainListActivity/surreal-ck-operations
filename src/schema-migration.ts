@@ -207,10 +207,11 @@ export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> 
   '0.13.102': CERTIFIED_01397_PLAN_SHA256,
   '0.13.103': CERTIFIED_013103_PLAN_SHA256,
   '0.13.104': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
+  '0.13.105': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
 };
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
   const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];
-  const current = release === '0.13.104' ? 78 : 77;
+  const current = release === '0.13.104' || release === '0.13.105' ? 78 : 77;
   if (!certified || installed !== current || target !== current) fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
