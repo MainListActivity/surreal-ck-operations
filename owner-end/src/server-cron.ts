@@ -1,7 +1,9 @@
 import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
 import { execFile } from 'node:child_process';
+import { join } from 'node:path';
 import { DAILY_CRON, MINUTE_CRON, runScheduled } from './cron.ts';
 import { sessionsOf } from './db.ts';
+import { createFileMachineTokenStore } from './machine-token-file-store.ts';
 import { readConfig, type Env } from './env.ts';
 import { readServerEnvironment } from './server-env.ts';
 import type { ExecFn } from './landscape-observe.ts';
@@ -16,13 +18,24 @@ const hostExec: ExecFn = (command, args) => new Promise((resolve, reject) => {
   });
 });
 
+/** 文档审计 outbox 由事务保证不丢；空转巡检降为 5 分钟一轮，提交事件最坏延迟 5 分钟。 */
+export function shouldRelayDocsAudit(now: Date): boolean {
+  return now.getUTCMinutes() % 5 === 0;
+}
+
 /** 仅供服务管理器单次调用，不开放定时任务 HTTP 入口。 */
-export async function runServerCron(cron: string, env: Env, run: typeof runScheduled = runScheduled) {
+export async function runServerCron(cron: string, env: Env, run: typeof runScheduled = runScheduled, now: Date = new Date()) {
   if (cron !== MINUTE_CRON && cron !== DAILY_CRON) throw Error('仅支持已配置的分钟和每日 cron');
   const config = readConfig(env);
-  const sessions = sessionsOf(config);
+  const stateDirectory = process.env.STATE_DIRECTORY;
+  const sessions = sessionsOf(config, stateDirectory === undefined || stateDirectory.length === 0 ? {} : {
+    machineTokenStore: ({ tokenUrl, clientId }) => createFileMachineTokenStore(
+      join(stateDirectory, 'machine-tokens'),
+      `${tokenUrl}\n${clientId}`,
+    ),
+  });
   const result = await run(config, sessions, cron, { exec: hostExec, fetch });
-  if (cron !== MINUTE_CRON) return result;
+  if (cron !== MINUTE_CRON || !shouldRelayDocsAudit(now)) return result;
   const docsAudit = await relayDocsAuditOf(config, sessions);
   return docsAudit === 'disabled' ? result : { ...result, docsAudit };
 }

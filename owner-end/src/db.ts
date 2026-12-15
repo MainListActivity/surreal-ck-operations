@@ -7,7 +7,7 @@ import { Surreal } from 'surrealdb';
 import { CompanyError } from '../../src/core-errors.ts';
 import { openDb, type DbAuth } from '../../src/db-connection.ts';
 import type { ClientCredential, Config } from './env.ts';
-import { createMachineTokenCache, fetchMachineToken } from './idp/index.ts';
+import { createMachineTokenCache, fetchMachineToken, type MachineTokenStore } from './idp/index.ts';
 
 /** 每个调用方身份对应的一种会话。 */
 export interface Sessions {
@@ -34,16 +34,24 @@ async function open(cfg: Config, auth: DbAuth): Promise<Surreal> {
 
 const machineTokens = new Map<string, () => Promise<string>>();
 
-/** 机器客户端的令牌缓存，同一 isolate 内复用。 */
-export function machineTokenFor(cfg: Config, client: ClientCredential): () => Promise<string> {
-  const key = `${cfg.idp.tokenUrl} ${client.clientId}`;
+/** 可选的进程外机器令牌缓存工厂；key 不含 client secret。 */
+export type MachineTokenStoreFactory = (input: { tokenUrl: string; clientId: string }) => MachineTokenStore | undefined;
+
+export interface SessionsOptions {
+  machineTokenStore?: MachineTokenStoreFactory;
+}
+
+/** 机器客户端的令牌缓存，同一进程内复用；注入文件缓存时也跨单次 cron 进程复用未过期令牌。 */
+export function machineTokenFor(cfg: Config, client: ClientCredential, storeFactory?: MachineTokenStoreFactory): () => Promise<string> {
+  const store = storeFactory?.({ tokenUrl: cfg.idp.tokenUrl, clientId: client.clientId });
+  const key = `${cfg.idp.tokenUrl} ${client.clientId} ${store === undefined ? 'memory' : 'persistent'}`;
   let get = machineTokens.get(key);
   if (!get) {
     get = createMachineTokenCache(() => fetchMachineToken({
       tokenUrl: cfg.idp.tokenUrl,
       clientId: client.clientId,
       clientSecret: client.clientSecret,
-    }));
+    }), undefined, store);
     machineTokens.set(key, get);
   }
   return get;
@@ -60,14 +68,14 @@ function tokenAuth(token: string): DbAuth {
 }
 
 /** 按配置构造各身份的会话工厂。 */
-export function sessionsOf(cfg: Config): Sessions {
+export function sessionsOf(cfg: Config, options: SessionsOptions = {}): Sessions {
   const dev: DbAuth | undefined = cfg.devRoot
     ? { kind: 'root', username: cfg.devRoot.username, password: cfg.devRoot.password }
     : undefined;
   const machine = (client: ClientCredential | undefined, name: string) => async (): Promise<Surreal> => {
     if (dev) return open(cfg, dev);
     const credential = requireClient(client, name);
-    return open(cfg, tokenAuth(await machineTokenFor(cfg, credential)()));
+    return open(cfg, tokenAuth(await machineTokenFor(cfg, credential, options.machineTokenStore)()));
   };
   return {
     owner: (token) => open(cfg, dev ?? tokenAuth(token)),
