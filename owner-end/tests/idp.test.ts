@@ -375,6 +375,55 @@ describe('machine token: createMachineTokenCache', () => {
     expect(await get()).toBe('ok-after-retry');
     expect(loads).toBe(2);
   });
+
+  test('持久缓存跨缓存实例复用未过期令牌', async () => {
+    let stored: { accessToken: string; expiresAt: number } | undefined;
+    let writes = 0;
+    const store = {
+      read: async () => stored,
+      write: async (token: { accessToken: string; expiresAt: number }) => {
+        writes += 1;
+        stored = token;
+      },
+    };
+    let loads = 0;
+    const loader = async () => {
+      loads += 1;
+      return { accessToken: `tok-${loads}`, expiresAt: 2000 };
+    };
+
+    expect(await createMachineTokenCache(loader, () => 1000, store)()).toBe('tok-1');
+    expect(await createMachineTokenCache(loader, () => 1500, store)()).toBe('tok-1');
+    expect(loads).toBe(1);
+    expect(writes).toBe(1);
+  });
+
+  test('持久缓存过期后重新换取并覆盖', async () => {
+    let stored: { accessToken: string; expiresAt: number } | undefined = { accessToken: 'expired', expiresAt: 1200 };
+    const store = {
+      read: async () => stored,
+      write: async (token: { accessToken: string; expiresAt: number }) => {
+        stored = token;
+      },
+    };
+    const get = createMachineTokenCache(async () => ({ accessToken: 'fresh', expiresAt: 2000 }), () => 1200, store);
+
+    expect(await get()).toBe('fresh');
+    expect(stored).toEqual({ accessToken: 'fresh', expiresAt: 2000 });
+  });
+
+  test('持久缓存读写失败不阻断换取', async () => {
+    const store = {
+      read: async () => {
+        throw new Error('read failed');
+      },
+      write: async () => {
+        throw new Error('write failed');
+      },
+    };
+    const get = createMachineTokenCache(async () => ({ accessToken: 'usable', expiresAt: 2000 }), () => 1000, store);
+    expect(await get()).toBe('usable');
+  });
 });
 
 describe('claims and client spec', () => {

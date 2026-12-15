@@ -4,7 +4,7 @@ import { createOwnerServer, readServerEnvironment } from '../src/server.ts';
 import { handleFeedbackRequest } from '../src/feedback.ts';
 import { DAILY_CRON, MINUTE_CRON } from '../src/cron.ts';
 import { readConfig } from '../src/env.ts';
-import { runServerCron } from '../src/server-cron.ts';
+import { runServerCron, shouldRelayDocsAudit } from '../src/server-cron.ts';
 
 const proxyKey = 'local-fixture-proxy-key-32-characters-only';
 const publicOrigin = 'https://company.maplayer.top';
@@ -265,6 +265,14 @@ test('仅允许两个单次 cron，失败保持拒绝；不启动 HTTP 或定时
   expect(await cli.exited).not.toBe(0);
   expect(await new Response(cli.stdout).text()).toBe('');
   expect(await new Response(cli.stderr).text()).toBe('owner API cron 执行失败\n');
+});
+
+test('文档审计巡检只在 5 分钟边界运行', () => {
+  expect(shouldRelayDocsAudit(new Date('2026-12-15T01:00:00Z'))).toBe(true);
+  expect(shouldRelayDocsAudit(new Date('2026-12-15T01:05:59Z'))).toBe(true);
+  for (const minute of [1, 2, 3, 4, 6, 59]) {
+    expect(shouldRelayDocsAudit(new Date(`2026-12-15T01:${String(minute).padStart(2, '0')}:30Z`))).toBe(false);
+  }
 });
 
 test('申请清理仅在显式设置 TRIAL_RETENTION_DELETE=1 时可删除', () => {

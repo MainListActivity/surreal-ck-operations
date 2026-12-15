@@ -110,25 +110,48 @@ export async function fetchMachineToken(
   return { accessToken, expiresAt: now() + validity };
 }
 
+export interface MachineToken {
+  accessToken: string;
+  expiresAt: number;
+}
+
+/** 进程外令牌缓存；实现方负责选择受保护位置，读写失败按没有缓存处理。 */
+export interface MachineTokenStore {
+  read(): Promise<MachineToken | undefined>;
+  write(token: MachineToken): Promise<void>;
+}
+
 /**
  * 创建机器令牌缓存。
  * - 未过期时直接返回缓存令牌；expiresAt 之后重新获取。
+ * - 可选持久缓存只复用仍在原有效期内的令牌，不延长任何令牌寿命。
  * - 并发调用合并为一次 loader 调用。
  * - loader 失败不缓存，下次调用会重新获取。
  */
 export function createMachineTokenCache(
-  loader: () => Promise<{ accessToken: string; expiresAt: number }>,
+  loader: () => Promise<MachineToken>,
   now: () => number = defaultNow,
+  store?: MachineTokenStore,
 ): () => Promise<string> {
-  let cached: { accessToken: string; expiresAt: number } | null = null;
-  let inflight: Promise<{ accessToken: string; expiresAt: number }> | null = null;
+  let cached: MachineToken | null = null;
+  let inflight: Promise<MachineToken> | null = null;
+
+  const load = async (): Promise<MachineToken> => {
+    if (store !== undefined) {
+      const persisted = await store.read().catch(() => undefined);
+      if (persisted !== undefined && now() < persisted.expiresAt) return persisted;
+    }
+    const result = await loader();
+    if (store !== undefined) await store.write(result).catch(() => undefined);
+    return result;
+  };
 
   return async () => {
     if (cached !== null && now() < cached.expiresAt) {
       return cached.accessToken;
     }
     if (inflight === null) {
-      inflight = loader()
+      inflight = load()
         .then((result) => {
           cached = result;
           return result;
