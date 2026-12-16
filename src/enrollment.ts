@@ -20,8 +20,12 @@ export class LocalEnrollmentAdmin implements EnrollmentAdmin {
     // The gm post is retired. Legacy callers still pass 'gm'; it enrols the owner control-plane principal.
     const role: Role = requestedRole === 'gm' ? 'owner' : requestedRole;
     if (!ROLES.includes(role) && role !== 'owner') throw new CompanyError('invalid', 'Invalid role');
-    if (capabilities.some(value => !['execute', 'review', 'manage'].includes(value))) {
+    if (capabilities.some(value => !['execute', 'review', 'manage', 'coordinate'].includes(value))) {
       throw new CompanyError('invalid', 'Invalid capability');
+    }
+    // #2356: a seat that coordinates never also reviews, so the seat that judges a self-test report cannot accept the work.
+    if (capabilities.includes('coordinate') && capabilities.includes('review')) {
+      throw new CompanyError('invalid', 'Coordinator seat cannot hold review');
     }
     const employee = new RecordId('employee', employeeId);
     if (await this.database.db.select(employee)) throw new CompanyError('conflict', 'Employee already enrolled');

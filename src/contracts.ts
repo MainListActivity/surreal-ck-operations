@@ -154,7 +154,7 @@ export interface WriteScopeHolder {
 export interface Principal {
   employeeId: EmployeeId;
   role: Role;
-  capabilities: readonly ('execute' | 'review' | 'manage')[];
+  capabilities: readonly ('execute' | 'review' | 'manage' | 'coordinate')[];
   /** Discipline tracks of the employee's definition; empty/absent accepts every track. */
   tracks?: string[];
 }
@@ -600,6 +600,33 @@ export interface Evidence {
 }
 
 /**
+ * #2356 coordinator verdict on one submitted self-test report. `forward` leaves the task in review for the independent
+ * reviewer and accepts nothing; `supplement` returns it for missing or unverifiable evidence; `rework` returns it for
+ * contradictions, unmet goals or evidence outside the task's directory.
+ */
+export type SelfTestVerdict = 'forward' | 'supplement' | 'rework';
+/** One reason behind a verdict, bound to the acceptance items it bears on (an empty list means all of them). */
+export interface SelfTestReason {
+  code: string;
+  verdict: 'supplement' | 'rework';
+  acIds: string[];
+  detail: string;
+}
+/** The coordinator's recorded answer for one submission; a repeated question reads this answer back. */
+export interface SelfTestAdjudication {
+  taskId: TaskId;
+  verdict: SelfTestVerdict;
+  reasons: SelfTestReason[];
+  /** Identical for one (task, submission, report bytes, head) from any coordinator session. */
+  key: string;
+  head?: string;
+  rawSha256: string | null;
+  /** True when this call only read back an answer an earlier call or session had already recorded. */
+  replayed: boolean;
+  state: TaskState;
+}
+
+/**
  * SYS05: typed wait entry. The employee hands over why it stops; the core normalizes, stores the progress and
  * releases the lease in one transaction. Times must carry an explicit offset.
  */
@@ -702,6 +729,11 @@ export interface CompanyCore {
   recordAcceptanceEvidence?(credential: Credential, input: AcceptanceEvidenceInput): Promise<AcceptanceEvidenceRecord>;
   /** SYS02: read the gate and the current verdict for one task (its holder, reviewer, or owner). */
   acceptanceStatus?(credential: Credential, input: { taskId: TaskId }): Promise<AcceptanceStatusView>;
+  /**
+   * #2356 coordinator seat (`coordinate`): adjudicate the self-test report of a task awaiting review. Reads only that
+   * task's evidence directory. Forward changes nothing; supplement and rework return the task to ready. Accepts nothing.
+   */
+  adjudicateSelfTest?(credential: Credential, input: { taskId: TaskId }): Promise<SelfTestAdjudication>;
   /** SYS02: owner read of the versioned gate record. */
   acceptanceGate?(credential: Credential): Promise<AcceptanceGateView>;
   /** SYS02: owner versioned change of the gate; the reason and before/after are audited. */

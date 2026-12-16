@@ -102,6 +102,7 @@ export function company(): Promise<Company> {
     const { OwnerDesk } = await import("../owner.ts");
     const { Workforce } = await import("../workforce.ts");
     const { SurrealCompanyCore } = await import("../core.ts");
+    const { selfTestReaderFor } = await import("../self-test-files.ts");
     const { ProjectStore, loadSecretKey } = await import("../projects.ts");
     const { CompanyProofStore } = await import("../ops/proof-store.ts");
     const { OpsBroker } = await import("../ops/broker.ts");
@@ -171,9 +172,10 @@ export function company(): Promise<Company> {
     // The build-cost line for paged snapshot reads, so a build stays diagnosable from the plugin's service log.
     const snapshotObserve = (stats: { outcome: string; kind: string; rows: number; bytes: number; batches: number; loadMs: number; reserveMs: number; writeMs: number; commitMs: number; totalMs: number; serverMs: number; loadAttempts: number; release: string; releaseMs: number }) =>
       console.log(`snapshot build ${stats.kind} ${stats.outcome} rows=${stats.rows} bytes=${stats.bytes} batches=${stats.batches} load=${Math.round(stats.loadMs)} reserve=${Math.round(stats.reserveMs)} write=${Math.round(stats.writeMs)} commit=${Math.round(stats.commitMs)} server=${Math.round(stats.serverMs)} total=${Math.round(stats.totalMs)} reads=${stats.loadAttempts} release=${stats.release} releaseMs=${Math.round(stats.releaseMs)}`);
-    const core = new SurrealCompanyCore(db, { workforce, snapshotObserve, worktrees: worktreeOpts, nodeId, submitCheck: process.env.SCK_PR_GATE === "0" ? undefined : createSubmitCheck(),
-      systemCheck: process.env.SCK_SUBMIT_CHECKS === "0" ? undefined : createSystemCheck({ serviceHome: serviceHome(), home: homedir() }) });
     const runDir = process.env.SCK_COMM_ROOT ?? `${process.env.HOME}/Library/Application Support/SurrealCKCompany/comm`;
+    const core = new SurrealCompanyCore(db, { workforce, snapshotObserve, worktrees: worktreeOpts, nodeId, submitCheck: process.env.SCK_PR_GATE === "0" ? undefined : createSubmitCheck(),
+      systemCheck: process.env.SCK_SUBMIT_CHECKS === "0" ? undefined : createSystemCheck({ serviceHome: serviceHome(), home: homedir() }),
+      selfTestReader: selfTestReaderFor(join(dirname(runDir), "evidence")) });
     // Provider keys (ElevenLabs, sync, OCI) live only in sck-vault (Keychain-bound); this side never sees them.
     const vault = new VaultClient(join(serviceHome(), "vault", "vault.sock"));
     // Sealed credentials, login tokens and the Cloudflare token live only in this process; agents

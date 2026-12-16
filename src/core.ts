@@ -43,6 +43,8 @@ import {
 type FaultReportOutcome = FaultReportResult;
 
 import { CompanyError } from './core-errors.ts';
+import { adjudicationKey, adjudicationText, judgeSelfTest, type ReportFacts } from './self-test.ts';
+import type { SelfTestAdjudication, SelfTestReason, SelfTestVerdict } from './contracts.ts';
 import { hostIO } from './host-io.ts';
 import { parseBrokerConfig } from './ops/config.ts';
 import { assertEmployeeCiBlockAllowed, createCiBillingCheck, isCiBlockCause, refuseEmployeeCiBlock, type CiBillingCheck } from './github-ci-control.ts';
@@ -120,7 +122,7 @@ export const ACTIVATE_PLANNED_SQL = `
 interface EmployeeRow {
   id: RecordId;
   role: Role;
-  capabilities: Array<'execute' | 'review' | 'manage'>;
+  capabilities: Array<'execute' | 'review' | 'manage' | 'coordinate'>;
   credential_digest: string;
   credential_hash: string;
   revoked: boolean;
@@ -408,6 +410,50 @@ const defaultRunLister: AcceptanceRunLister = async (slug, sha, run = ghCli) => 
   return parseActionRuns(out);
 };
 
+/** A coordinator verdict as the audit keeps it, so a repeated question reads the same answer back without the files. */
+interface StoredAdjudication {
+  key: string;
+  verdict: SelfTestVerdict;
+  reasons: SelfTestReason[];
+  head: string | null;
+  rawSha256: string | null;
+  submitId: string;
+}
+interface AdjudicationAuditRow { adjudication?: StoredAdjudication }
+/**
+ * Shared guards of the two coordinator writes (#2356): the seat must hold `coordinate` but not `review`, and must not have submitted the
+ * task, and the task must still be in review at the version the verdict was read at. The audit id derives from the key,
+ * so a second writer of the same answer collides on it and reads the first answer back instead of recording it twice.
+ */
+const ADJUDICATE_GUARDS = `BEGIN;
+  LET $now = time::unix(time::now());
+  LET $who = SELECT * FROM ONLY $actor;
+  LET $t = SELECT * FROM ONLY $task;
+  IF $who = NONE OR $who.revoked = true OR $who.retired = true OR 'coordinate' NOT IN $who.capabilities OR 'review' IN $who.capabilities OR $t = NONE { THROW 'coordinate denied' };
+  IF $t.state != 'review' OR $t.version != $expected { THROW 'version moved' };
+  LET $excluded = SELECT VALUE <string>record::id(actor) FROM audit WHERE task = $task AND action IN ['submit', 'owner_submit'];
+  IF $t.submitted_by = $employee OR ($excluded CONTAINS $employee) { THROW 'self review denied' };`;
+/** Forward: the verdict is recorded and the task stays in review for the independent reviewer. */
+const ADJUDICATE_FORWARD_SQL = `${ADJUDICATE_GUARDS}
+  CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'coordinator_adjudication', evidence: $evidence, version: $t.version, at: time::now(), phase: 'review', adjudication: $adjudication };
+  SELECT * FROM ONLY $task;
+  COMMIT;`;
+/** Supplement or rework: the task goes back to ready the way a reviewer's return sends it, with the reasons in the audit. */
+const ADJUDICATE_RETURN_SQL = `${ADJUDICATE_GUARDS}
+  IF $t.current_employee != NONE AND $t.lease_expires_at > $now { THROW 'leased by another' };
+  UPDATE lane_note SET state = 'removed', updated_at = time::now() WHERE source_task = $task AND state = 'proposed' AND phase = 'execute';
+  LET $sid = SELECT VALUE <string>record::id(id) FROM audit WHERE task = $task AND action = 'submit' ORDER BY at DESC LIMIT 1;
+  LET $proposal_rows = SELECT * FROM task WHERE parent = $task AND proposed_in IN ($sid ?? []) AND state = 'planned';
+  UPDATE task SET state = 'void', version += 1 WHERE parent = $task AND proposed_in IN ($sid ?? []) AND state = 'planned';
+  FOR $c IN $proposal_rows {
+    CREATE audit CONTENT { task: $c.id, actor: $actor, action: 'proposal_voided', evidence: '提交被退回，提议任务作废', version: $c.version + 1, at: time::now() };
+  };
+  UPDATE ONLY $task SET state = 'ready', current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE,
+    previous_employee = NONE, handover = NONE, version = $t.version + 1;
+  UPDATE employee SET active_task = NONE WHERE active_task = $task;
+  CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'return', evidence: $evidence, version: $t.version + 1, at: time::now(), phase: 'review', adjudication: $adjudication };
+  SELECT * FROM ONLY $task;
+  COMMIT;`;
 export class SurrealCompanyCore implements CompanyCore {
   readonly leaseSeconds: number;
   readonly checkpointLimit: number;
@@ -422,11 +468,14 @@ export class SurrealCompanyCore implements CompanyCore {
   /** Test seam (SYS-DISP AC06): runs after a contribution view is read and before the lease transaction that checks it. */
   private readonly contributionReadHook?: (taskId: string) => Promise<void>;
   private readonly companyReleaseRepo?:string;
+  /** #2356: reads one task's self-test report and the evidence it indexes; the runner injects the reader for its evidence root. */
+  private readonly selfTestReader?: (taskId: string) => Promise<ReportFacts>;
   /** 本执行端的节点 ID（见 node-identity.ts）；认领租约时写入 task.lease_node，供节点更新器判断本节点的租约。 */
   readonly nodeId?: string;
   constructor(readonly database: CompanyDatabase, options?: { companyReleaseRepo?:string; nodeId?: string; leaseSeconds?: number; checkpointLimit?: number; workforce?: Workforce; worktrees?: RegistryOptions; submitCheck?: SubmitCheck; systemCheck?: SystemCheck; ciBillingCheck?: CiBillingCheck; snapshots?: Partial<SnapshotLimits>; snapshotObserve?: (stats: SnapshotBuildStats) => void; contributionReadHook?: (taskId: string) => Promise<void>; acceptance?: { adapter?: AcceptanceSourceAdapter; runs?: AcceptanceRunLister };
-    faults?: { limits?: FaultBudgetLimits; clock?: () => number } }) {
+    faults?: { limits?: FaultBudgetLimits; clock?: () => number }; selfTestReader?: (taskId: string) => Promise<ReportFacts> }) {
     this.companyReleaseRepo=options?.companyReleaseRepo;
+    this.selfTestReader = options?.selfTestReader;
     this.nodeId=options?.nodeId;
     this.submitCheck = options?.submitCheck;
     this.systemCheck = options?.systemCheck;
@@ -485,7 +534,7 @@ export class SurrealCompanyCore implements CompanyCore {
     return { employeeId: asId(row.id), role: row.role, capabilities: row.capabilities, tracks: row.tracks ?? undefined };
   }
 
-  private async authorized(credential: Credential, capability?: 'execute' | 'review' | 'manage'): Promise<Principal> {
+  private async authorized(credential: Credential, capability?: 'execute' | 'review' | 'manage' | 'coordinate'): Promise<Principal> {
     const actor = await this.authenticate(credential);
     if (capability && !actor.capabilities.includes(capability)) throw new CompanyError('forbidden', 'Capability denied');
     return actor;
@@ -2661,6 +2710,63 @@ export class SurrealCompanyCore implements CompanyCore {
       if (replayed) return replayed;
       throw error;
     }
+  }
+  /**
+   * #2356 coordinator seat. A seat that holds `coordinate` reads one submitted self-test report and the evidence it cites,
+   * inside that task's evidence directory and nothing else, and records one verdict. Forward changes nothing: the task
+   * stays in review for the independent reviewer. Supplement and rework return the task to ready, with the reasons and
+   * the acceptance items they bear on in the audit. Nothing is accepted here, so independent review and the acceptance
+   * gate still decide. One submission is adjudicated once: a retry, or another coordinator session, reads the answer back.
+   */
+  async adjudicateSelfTest(credential: Credential, input: { taskId: TaskId }): Promise<SelfTestAdjudication> {
+    const actor = await this.authorized(credential, 'coordinate');
+    if (actor.capabilities.includes('review')) throw new CompanyError('forbidden', 'Coordinator seat cannot also hold review');
+    const taskId = input?.taskId;
+    if (typeof taskId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) throw new CompanyError('invalid', 'Invalid task id');
+    const before = await this.db.select<TaskRow>(id('task', taskId));
+    if (!before) throw new CompanyError('not_found', 'Task not found');
+    if (before.submitted_by === actor.employeeId) throw new CompanyError('self_review', 'Employee cannot adjudicate its own submission');
+    const reader = this.selfTestReader;
+    if (!reader) throw new CompanyError('not_configured', 'Self-test report reader is not configured');
+    const [submits] = await this.db.query<[Array<{ id: RecordId }>]>(
+      "SELECT id, at FROM audit WHERE task = $task AND action IN ['submit', 'owner_submit'] ORDER BY at DESC LIMIT 1;",
+      { task: id('task', taskId) },
+    );
+    // The latest submission names the answer: a reviewer's claim moves the version but not the submission.
+    const submitId = submits?.[0] ? String(submits[0].id.id) : 'unsubmitted';
+    const facts = await reader(taskId);
+    const head = before.acceptance_head;
+    const rawSha256 = facts.status === 'missing' ? null : facts.rawSha256;
+    const key = adjudicationKey({ taskId, submitId, rawSha256, head: head ?? '' });
+    const auditId = id('audit', `adjudication-${key}`);
+    const replyWith = async (stored: StoredAdjudication, replayed: boolean): Promise<SelfTestAdjudication> => {
+      const now = await this.db.select<TaskRow>(id('task', taskId));
+      if (!now) throw new CompanyError('not_found', 'Task not found');
+      return { taskId, verdict: stored.verdict, reasons: stored.reasons, key: stored.key, head: stored.head ?? undefined, rawSha256: stored.rawSha256, replayed, state: now.state };
+    };
+    const prior = await this.db.select<AdjudicationAuditRow>(auditId);
+    if (prior?.adjudication) return replyWith(prior.adjudication, true);
+    if (before.state !== 'review') throw new CompanyError('conflict', 'Task is not awaiting review');
+    const judged = judgeSelfTest({ taskId, head, criteria: (before.acceptance_criteria ?? []).map(criterion => criterion.id), facts });
+    const stored: StoredAdjudication = { key, verdict: judged.verdict, reasons: judged.reasons, head: head ?? null, rawSha256, submitId };
+    let row: TaskRow;
+    try {
+      row = await this.txTask(judged.verdict === 'forward' ? ADJUDICATE_FORWARD_SQL : ADJUDICATE_RETURN_SQL, {
+        actor: id('employee', actor.employeeId), employee: actor.employeeId, task: id('task', taskId), expected: before.version,
+        audit: auditId, adjudication: stored,
+        evidence: adjudicationText(judged.verdict, judged.reasons, head ?? '未绑定', rawSha256),
+      });
+    } catch (error) {
+      // Another session may have written this same answer first: it holds the same audit id, so read it back.
+      const written = await this.db.select<AdjudicationAuditRow>(auditId);
+      if (written?.adjudication) return replyWith(written.adjudication, true);
+      throw error;
+    }
+    if (judged.verdict !== 'forward') {
+      const returned = view(row);
+      if (returned.worktree && this.worktrees) await this.worktrees.reclaimEvent(returned.worktree.id, 'return').catch(() => undefined);
+    }
+    return { taskId, verdict: judged.verdict, reasons: judged.reasons, key, head, rawSha256, replayed: false, state: row.state };
   }
   /**
    * owner/product only: retire a task to the terminal 'void' state. Duplicate or obsolete work
