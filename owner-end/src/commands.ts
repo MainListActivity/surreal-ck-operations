@@ -189,6 +189,7 @@ export function runOwnerCommandOn(deps: DispatchDeps, db: Surreal, actor: string
 
 /** 按命令分派。老板与员工共用，差别只在 who：执行端作业的身份与任务、核心写入的标签。 */
 async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: string, input: Input): Promise<unknown> {
+  if (command.startsWith('coordination.') && who.actorKind !== 'owner') throw new CompanyError('forbidden', '老板端协调视图仅供老板；协调身份请使用公司工具');
   if (documentAuditName(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden', '文档操作未获授权');
     if (!deps.cfg?.docsGrants?.length || !deps.docs) throw new CompanyError('unavailable', '文档服务不可用');

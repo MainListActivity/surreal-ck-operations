@@ -413,8 +413,8 @@ export function noteLanes(notes: ReadonlyArray<{ lane: string }>): string[] {
 
 // ---- 路由：#page[/id][?k=v] ----
 
-export type PageId = 'today' | 'projects' | 'overview' | 'requirements' | 'tasks' | 'messages' | 'notes' | 'staff' | 'ops';
-export const PAGES: readonly PageId[] = ['today', 'projects', 'overview', 'requirements', 'tasks', 'messages', 'notes', 'staff', 'ops'];
+export type PageId = 'today' | 'projects' | 'overview' | 'requirements' | 'tasks' | 'messages' | 'notes' | 'staff' | 'ops' | 'coordination';
+export const PAGES: readonly PageId[] = ['today', 'projects', 'overview', 'requirements', 'tasks', 'messages', 'notes', 'staff', 'ops', 'coordination'];
 /** 「系统」分区里的低频页面；左侧导航只显示一个入口。 */
 export const SYSTEM_PAGES: readonly PageId[] = ['messages', 'notes', 'staff', 'ops'];
 
