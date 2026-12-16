@@ -27,7 +27,7 @@ export interface PromptTask {
   acceptance?: string;
   /** 这一步必须守的流程约束（如“不要合并 PR”），紧跟在“做什么”后面；需求再长也留在消息里。 */
   note?: string;
-  /** 上一轮受阻后老板给的答复，还没被下一次工作结果消化：放在消息最前面，原话带给员工。 */
+  /** 上一轮受阻后的答复（老板，或协调席），还没被下一次工作结果消化：放在消息最前面，原话带给员工。 */
   answer?: OwnerAnswer;
   /** 老板在上一轮进行中插的话，还没有随任何消息发出：放在消息最前面（老板答复之后），原话带给员工。 */
   notes?: string[];
@@ -35,18 +35,19 @@ export interface PromptTask {
   analysisLead?: string;
 }
 
-/** 一次受阻与老板的答复。 */
-export interface OwnerAnswer { blocker?: string; reply: string }
+/** 一次受阻与答复。source 为 coordinator 时答复出自协调席（协调身份解阻），不是老板。 */
+export interface OwnerAnswer { blocker?: string; reply: string; source?: 'coordinator' }
 
 /** 答复内联进消息的上限；更长的指向 answer.md（执行端领取时落盘，云端与网页通道内联）。 */
 export const ANSWER_LIMIT = 2000;
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}…` : text;
-/** 恢复受阻任务的开头：员工上轮缺什么、老板怎么答的。 */
+/** 恢复受阻任务的开头：员工上轮缺什么、谁怎么答的（老板，或协调席）。 */
 export function answerLead(answer: OwnerAnswer | undefined): string | undefined {
   const reply = answer?.reply.trim();
   if (!reply) return undefined;
+  const who = answer?.source === 'coordinator' ? '协调席' : '老板';
   return [answer!.blocker?.trim() ? `上一轮你报告受阻：${clip(answer!.blocker.trim().replace(/\s+/g, ' '), 300)}` : '上一轮你报告受阻。',
-    reply.length <= ANSWER_LIMIT ? `老板答复：\n${reply}` : '老板已答复，答复较长，全文在 answer.md，先读。', '按答复接着做。'].join('\n');
+    reply.length <= ANSWER_LIMIT ? `${who}答复：\n${reply}` : `${who}已答复，答复较长，全文在 answer.md，先读。`, '按答复接着做。'].join('\n');
 }
 
 /**

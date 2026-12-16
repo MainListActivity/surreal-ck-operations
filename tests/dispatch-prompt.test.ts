@@ -138,6 +138,18 @@ test('老板对受阻的答复放在消息最前面；太长时指向 answer.md�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('协调席的解阻答复标明来源：消息写“协调席答复”，答复文件与老板答复分开；有了新的工作结果就不再转达', async () => {
+  const { answerFile, latestAnswer } = await import('../src/dispatcher/brief.ts');
+  const entry = (action: string, evidence: string) => ({ action, actor: 'x', at: '2026-11-14T00:00:00Z', evidence });
+  const history = [entry('block', '工作结果：受阻\n缺测试账号。'),
+    entry('coordination_unblock', '协调席答复（coord-a，分类：missing_tool）：\n账号用 test_kit 领，角色选 admin。\n补充：先读审计再做。')];
+  const answer = latestAnswer(history);
+  expect(answer).toEqual({ blocker: '缺测试账号。', reply: '账号用 test_kit 领，角色选 admin。\n补充：先读审计再做。', source: 'coordinator' });
+  expect(composeMessage('rework', { ...card, answer }, true)).toStartWith('上一轮你报告受阻：缺测试账号。\n协调席答复：\n账号用 test_kit 领，角色选 admin。\n补充：先读审计再做。\n按答复接着做。');
+  expect(answerFile(answer!)).toBe('## 上一轮受阻\n\n缺测试账号。\n\n## 协调席答复\n\n账号用 test_kit 领，角色选 admin。\n补充：先读审计再做。\n');
+  expect(latestAnswer([...history, entry('submit', '新结果')])).toBeUndefined();
+});
+
 test('完工分析的模型输出要过校验：枚举、长度、条数', async () => {
   const { turnAnalysis } = await import('../src/turn-analysis.ts');
   const ok = { status: 'partial', summary: '做了导出，没贴测试输出', needs: ['测试账号'], next: '先补单元测试的输出。', confidence: 'low' };
