@@ -1298,31 +1298,34 @@ export class SidecarPool {
     if (tool === "heartbeat") return { ok: true }; // the sidecar owns keepalive
     // 本机公司工具：绑定、校验、错误映射全在 src/runner/company-tools.ts；内层工具调用递归回本
     // dispatch（同一 request 租约），company_tool 自身不可递归。租约取本次请求对应的 claim，与 live() 同义。
-    if (tool === "company_tool") {
-      const claim = this.claims.get(instId);
-      const name = typeof args.name === "string" ? args.name : "";
-      const inner = args.args !== undefined ? args.args : args.arguments;
-      const face: CompanyToolFace = {
-        lease: () => claim && claim === requestLease
-          ? { taskId: claim.taskId, phase: claim.phase, leaseExpiresAt: claim.leaseExpiresAt }
-          : undefined,
-        call: async (innerTool, innerArgs): Promise<CommResponse> => {
-          if (innerTool === "company_tool") return { ok: false, error: "forbidden: 公司工具不能递归调用" };
-          try {
-            return { ok: true, data: await this.dispatch(instId, innerTool, innerArgs, forceRotate, request) };
-          } catch (error) {
-            // 鉴权失败交给外层 respond() 换凭证重试一次，不在这里吞掉。
-            if (SidecarPool.isAuthError(error)) throw error;
-            const e = error as Error & { code?: string };
-            return { ok: false, error: `${e.code ?? "error"}: ${e.message}` };
-          }
-        },
-        capabilityTools: () => this.capabilityTools(),
-        ...(this.deps.landscape ? { landscape: this.deps.landscape } : {}),
-      };
-      const res = await runCompanyTool(name, inner ?? {}, face);
-      if (!res.ok) throw Object.assign(new Error(res.message), { code: res.code });
-      return res.value;
+    // 它不取本层凭证（内层调用各自取），所以分发留在凭证阶段之前；路由写成 case，与表内其它工具一致。
+    switch (tool) {
+      case "company_tool": {
+        const claim = this.claims.get(instId);
+        const name = typeof args.name === "string" ? args.name : "";
+        const inner = args.args !== undefined ? args.args : args.arguments;
+        const face: CompanyToolFace = {
+          lease: () => claim && claim === requestLease
+            ? { taskId: claim.taskId, phase: claim.phase, leaseExpiresAt: claim.leaseExpiresAt }
+            : undefined,
+          call: async (innerTool, innerArgs): Promise<CommResponse> => {
+            if (innerTool === "company_tool") return { ok: false, error: "forbidden: 公司工具不能递归调用" };
+            try {
+              return { ok: true, data: await this.dispatch(instId, innerTool, innerArgs, forceRotate, request) };
+            } catch (error) {
+              // 鉴权失败交给外层 respond() 换凭证重试一次，不在这里吞掉。
+              if (SidecarPool.isAuthError(error)) throw error;
+              const e = error as Error & { code?: string };
+              return { ok: false, error: `${e.code ?? "error"}: ${e.message}` };
+            }
+          },
+          capabilityTools: () => this.capabilityTools(),
+          ...(this.deps.landscape ? { landscape: this.deps.landscape } : {}),
+        };
+        const res = await runCompanyTool(name, inner ?? {}, face);
+        if (!res.ok) throw Object.assign(new Error(res.message), { code: res.code });
+        return res.value;
+      }
     }
     if (tool === "claim_next") throw Object.assign(new Error("任务由调度通道代领，无需手动 claim"), { code: "forbidden" });
     // 云端路由（只在注入 cloud 时启用）：先核对租约，再去换令牌；无租约直接拒绝，不碰身份服务。
