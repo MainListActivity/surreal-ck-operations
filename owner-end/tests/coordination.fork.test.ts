@@ -4,9 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
 import { CompanyDatabase } from '../../src/database.ts';
-import { CoordinationDesk, coordinationRecord, readCoordinationSnapshot } from '../../src/coordination.ts';
+import { CoordinationDesk, buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, coordinationTaskOf, readCoordinationSnapshot } from '../../src/coordination.ts';
 import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 import { mcpPrincipalUpsert } from '../../src/mcp-principals.ts';
+import { SurrealCompanyCore } from '../../src/core.ts';
+import { LocalEnrollmentAdmin } from '../../src/enrollment.ts';
+import { installNodeHost } from '../../src/host-node.ts';
+import { latestAnswer } from '../../src/dispatcher/brief.ts';
 import { handleCompanyMcp } from '../src/mcp.ts';
 import { keyFixture, signToken, testConfig, type KeyFixture } from './_support.ts';
 
@@ -69,6 +73,8 @@ async function seed(more: Record<string, unknown> = {}, block = true): Promise<s
 }
 beforeAll(async () => {
   if (process.env.RUN_COORDINATION_FORK_TESTS !== '1') return;
+  // 与根目录 bunfig 的 tests/host-preload.ts 相同：从 owner-end 目录单独运行时也要有执行端（enroll 计算口令哈希）。
+  installNodeHost();
   const socket = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('fixture') });
   port = socket.port!;
   socket.stop(true);
@@ -101,7 +107,7 @@ run('AC2：真实 CAS 首次登记、幂等重放、新会话交接、并发接�
   await desk.takeover(args({ expectedRevision: 2 }));
 });
 
-run('缺工具与经核验模型限制分类：未经核验不得写入，真实机器证据可引用且可复盘', async () => {
+run('缺工具分类可用；模型能力归因没有可信探针时一律拒绝，自报与任意证据行都不能通过', async () => {
   const special = 'synthetic-reason-check';
   await mcpPrincipalUpsert(company.db, { sub: special, providers: ['company-coordinator'], enabled: true, label: '分类验证' },
     { subject: special, enabled: true, projects: ['coordination_test'], tasks: [], roles: ['engineering'] });
@@ -109,17 +115,35 @@ run('缺工具与经核验模型限制分类：未经核验不得写入，真实
   await reasons.takeover(args({ seat: 'reason' }));
   const missing = await seed();
   expect(await reasons.unblock(unblock(missing, { seat: 'reason', reason: 'missing_tool' }))).toMatchObject({ reason: 'missing_tool' });
-  const id = await seed(), verification = crypto.randomUUID();
-  const input = unblock(id, { seat: 'reason', reason: 'verified_model_limit', verification });
-  await company.db.query(`CREATE $record CONTENT { task: $task, ac_id: 'AC-model-probe', kind: 'machine', sha: $sha,
-    evidence_type: 'probe', source: { coordination_reason: 'model_capability' }, verified: false, verifier: 'fixture-verifier',
-    actor: 'fixture-independent-check', at: time::now(), criteria_version: 1, task_version: 3, digest: $digest };`,
-  { record: new RecordId('acceptance_evidence', verification), task: new RecordId('task', id), sha: 'a'.repeat(40), digest: crypto.randomUUID() });
-  await expect(reasons.unblock(input)).rejects.toMatchObject({ code: 'forbidden' });
-  expect(await reasons.resolutions(id)).toHaveLength(0);
-  await company.db.query('UPDATE ONLY $record SET verified = true;', { record: new RecordId('acceptance_evidence', verification) });
-  expect(await reasons.unblock(input)).toMatchObject({ reason: 'verified_model_limit', afterVersion: 4 });
-  expect(await reasons.resolutions(id)).toHaveLength(1);
+  const bare = await seed();
+  await expect(reasons.unblock(unblock(bare, { seat: 'reason', reason: 'verified_model_limit' }))).rejects.toMatchObject({ code: 'forbidden' });
+  expect(await company.db.select(new RecordId('task', bare))).toMatchObject({ state: 'blocked', version: 3 });
+  const forge = async (source: Record<string, unknown>, verifier = 'github-actions') => {
+    const id = await seed(), verification = crypto.randomUUID();
+    await company.db.query(`CREATE $record CONTENT { task: $task, ac_id: 'AC-model-probe', kind: 'machine', sha: $sha,
+      evidence_type: 'probe', source: $source, verified: true, verifier: $verifier,
+      actor: 'fixture-independent-check', at: time::now(), criteria_version: 1, task_version: 3, digest: $digest };`,
+    { record: new RecordId('acceptance_evidence', verification), task: new RecordId('task', id), sha: 'a'.repeat(40),
+      source, verifier, digest: crypto.randomUUID() });
+    return { id, verification };
+  };
+  // 自称的 coordination_reason，或真实 node-packed 探针附带自称字段：都没有可信模型能力探针种类，必须拒绝。
+  for (const source of [{ coordination_reason: 'model_capability' },
+    { provider: 'github-actions', probe: { kind: 'node-packed', probeVersion: 'acceptance-probe/2' }, coordination_reason: 'model_capability' }]) {
+    const { id, verification } = await forge(source);
+    await expect(reasons.unblock(unblock(id, { seat: 'reason', reason: 'verified_model_limit', verification }))).rejects.toMatchObject({ code: 'forbidden' });
+    expect(await reasons.resolutions(id)).toHaveLength(0);
+  }
+  // 测试注入一个可信探针种类：只有探针产出的形状（adapter 来源、核验方为 github-actions）才能通过；自报核验方不行。
+  const trusted = new CoordinationDesk(company.db, special, ['fixture-model-probe']);
+  const shaped = await forge({ provider: 'github-actions', probe: { kind: 'fixture-model-probe', probeVersion: 'acceptance-probe/2' } });
+  expect(await trusted.unblock(unblock(shaped.id, { seat: 'reason', reason: 'verified_model_limit', verification: shaped.verification })))
+    .toMatchObject({ reason: 'verified_model_limit', afterVersion: 4 });
+  expect(await trusted.resolutions(shaped.id)).toHaveLength(1);
+  const selfVerified = await forge({ provider: 'github-actions', probe: { kind: 'fixture-model-probe', probeVersion: 'acceptance-probe/2' } }, 'self-declared');
+  await expect(trusted.unblock(unblock(selfVerified.id, { seat: 'reason', reason: 'verified_model_limit', verification: selfVerified.verification })))
+    .rejects.toMatchObject({ code: 'forbidden' });
+  expect(await trusted.resolutions(selfVerified.id)).toHaveLength(0);
 });
 
 run('AC3/4：真实阻塞原子恢复且重复不多写，下一棒读具体补充，完成后只读复盘', async () => {
@@ -138,8 +162,44 @@ run('AC3/4：真实阻塞原子恢复且重复不多写，下一棒读具体补�
   await company.db.query("UPDATE $task SET state = 'done', version = 5;", { task: new RecordId('task', id) });
   expect(await desk.resolutions(id)).toHaveLength(1);
   await expect(desk.unblock(unblock(id, { seatRevision: 3, expectedVersion: 5 }))).rejects.toMatchObject({ code: 'conflict' });
-  const view = await readCoordinationSnapshot(company.db);
-  expect(view.tasks.find(t => t.id === id)?.stage).toBe('unknown');
+  const view = await readCoordinationSnapshot(company.db, { kind: 'owner' });
+  expect(view.tasks.find(t => t.id === id)?.stage).toBe('unaccepted');
+});
+
+run('解阻后下一棒认领：认领交接窗口带上协调席补充，作为上一轮答复交给新一棒', async () => {
+  const next = await new LocalEnrollmentAdmin(company).enroll('coord-next-eng', 'engineering', ['execute', 'review']);
+  const id = await seed();
+  const input = unblock(id, { seatRevision: 3 });
+  await desk.unblock(input);
+  const claim = await new SurrealCompanyCore(company).claim(next, id);
+  expect(claim.history.map(entry => entry.action)).toEqual(expect.arrayContaining(['block', 'coordination_unblock']));
+  expect(latestAnswer(claim.history)).toEqual({ blocker: '缺少调用参数说明', reply: input.supplement, source: 'coordination' });
+});
+
+run('MCP 解阻后重算草稿：未发出的执行草稿正文带上协调席补充，复核草稿不带', async () => {
+  const gm = await new LocalEnrollmentAdmin(company).enroll('coord-draft-gm', 'owner', ['execute', 'review', 'manage']);
+  const created = await new SurrealCompanyCore(company).createTask(gm, { title: '协调草稿夹具', context: '合成需求',
+    executorRole: 'engineering', reviewerRole: 'qa', idempotencyKey: crypto.randomUUID() } as never);
+  const task = new RecordId('task', created.id);
+  // core.createTask 只建任务卡；执行与复核草稿与派工一样由 createTaskDrafts 生成（composed 标记，之后才随任务卡重算）。
+  const seeded = await new OutboundMessageStore(company.db).createTaskDrafts(created.id, 'engineering', 'qa', false);
+  expect(seeded.map(draft => draft.step).sort()).toEqual(['execute', 'review']);
+  const version = (await company.db.select<{ version: number }>(task))!.version;
+  await company.db.query(`UPDATE $task SET project = $project, state = 'blocked', blocked_to = 'owner', resume_state = 'doing',
+      current_employee = NONE, lease_expires_at = NONE, dispatch_attempt = NONE;
+    CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-draft⟩, action: 'block', evidence: '缺少调用参数说明',
+      version: $version, at: time::now() };`, { task, project: new RecordId('project', 'coordination_test'), version });
+  await desk.takeover(args({ seat: 'draft' }));
+  const input = unblock(created.id, { seat: 'draft', seatRevision: 1, expectedVersion: version });
+  const result = await mcp('coordination_unblock', input);
+  expect(result.body.result.isError).toBeUndefined();
+  const [drafts] = await company.db.query<[Array<{ step: string; state: string; body: string; answer_lead?: string }>]>(
+    'SELECT step, state, body, answer_lead FROM outbound_message WHERE task = $task;', { task });
+  const execute = drafts.find(draft => draft.step === 'execute');
+  expect(execute).toMatchObject({ state: 'draft' });
+  expect(execute!.body).toContain(input.supplement);
+  expect(execute!.answer_lead).toContain('协调席补充');
+  expect(drafts.find(draft => draft.step === 'review')?.body ?? '').not.toContain(input.supplement);
 });
 
 run('AC3：审计失败则任务与复盘一起回滚；并发相同提交只落一条真实事实', async () => {
@@ -164,14 +224,15 @@ run('AC1：实际数据库独立验收与活动投影，不将自报或未知当
     CREATE audit CONTENT { task: $task, actor: employee:worker, action: 'checkpoint', evidence: '自报 100%', version: 2, at: time::now() };`,
   { task: new RecordId('task', id) });
   const view = await desk.snapshot();
-  expect(view.tasks.find(t => t.id === id)).toMatchObject({ stage: 'accepted', percent: null, acceptance: { actor: 'qa-reader' },
+  expect(view.tasks.find(t => t.id === id)).toMatchObject({ stage: 'accepted', acceptance: { actor: 'qa-reader' },
     selfReport: { text: '自报 100%' } });
-  const active = await seed({ state: 'doing', current_employee: 'worker', lease_expires_at: Math.floor(Date.now() / 1000) + 60 }, false);
+  const clock = Math.floor(Date.now() / 1000) - 300;
+  const active = await seed({ state: 'doing', current_employee: 'worker', lease_expires_at: Math.floor(Date.now() / 1000) + 60, progress_at: clock }, false);
   await company.db.query(`CREATE agent_activity CONTENT { task: $task, employee: 'worker',
     activity: { state: 'running', lastActivityAt: $now }, expires_at: time::now() + 1m };`,
   { task: new RecordId('task', active), now: Date.now() });
   expect((await desk.snapshot()).tasks.find(t => t.id === active)).toMatchObject({
-    holder: 'worker', lease: 'active', activity: { action: 'agent_activity', text: 'running' }, percent: null,
+    holder: 'worker', lease: 'active', activity: { action: 'agent_activity' }, progressAt: new Date(clock * 1000).toISOString(),
   });
 });
 
@@ -217,6 +278,8 @@ run('正式 MCP：老板退出后仍独立读进度、交接、解阻和复盘�
   const result = await mcp('coordination_unblock', input);
   expect(result.body.result.isError).toBeUndefined();
   expect(result.body.result.structuredContent).toMatchObject({ subject, afterVersion: 4 });
+  // MCP 解阻与直接调用共用同一事务；下一次派工读到的答复来源仍是协调席。
+  expect((await new OutboundMessageStore(company.db).promptTask(id)).answer).toMatchObject({ reply: input.supplement, source: 'coordination' });
   const replay = await mcp('coordination_unblock', input);
   expect(replay.body.result.isError).toBeUndefined();
   expect(await desk.resolutions(id)).toHaveLength(1);
@@ -244,4 +307,39 @@ run('未知分类不归罪模型；未授权和已撤销主体不能读取或写
   await expect(desk.takeover(args({ expectedRevision: 3 }))).rejects.toMatchObject({ code: 'forbidden' });
   await expect(desk.snapshot()).rejects.toMatchObject({ code: 'forbidden' });
   expect((await mcp('coordination_progress', {})).body.result.isError).toBe(true);
+});
+
+run('SQL 快照与对全部审计和活动事实的完整重放一致；同一时间戳的乱序事实不改变结果', async () => {
+  const clock = Math.floor(Date.now() / 1000) - 60;
+  const id = await seed({ state: 'doing', current_employee: 'synthetic-replay', delivery_id: 'replay', version: 6,
+    lease_expires_at: Math.floor(Date.now() / 1000) + 600, progress_at: clock }, false);
+  const at = '2026-12-01T00:00:00.000Z';
+  await company.db.query(`CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'checkpoint',
+      evidence: '同时间戳旧版本自报', version: 4, at: <datetime>$at };
+    CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'checkpoint',
+      evidence: '同时间戳新版本自报', version: 6, at: <datetime>$at };
+    CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'claim', version: 5, at: <datetime>$at };
+    CREATE agent_activity CONTENT { task: $task, employee: 'synthetic-replay', activity: { state: 'running', lastActivityAt: $now },
+      expires_at: time::now() + 1m };`,
+  { task: new RecordId('task', id), at, now: Date.now() });
+  const now = Date.now();
+  const taskKey = (value: unknown) => value instanceof RecordId ? String(value.id) : String(value);
+  const fromSql = await readCoordinationSnapshot(company.db, { kind: 'owner' }, now);
+  const [taskRows] = await company.db.query<[Array<Record<string, unknown>>]>(
+    'SELECT id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by FROM task;');
+  const [auditRows] = await company.db.query<[Array<Record<string, unknown>>]>(
+    'SELECT id, task, action, actor, version, at, evidence FROM audit;');
+  const [liveRows] = await company.db.query<[Array<Record<string, unknown>>]>(
+    'SELECT id, task, employee, activity.lastActivityAt AS last_at FROM agent_activity WHERE expires_at > $now;', { now: new Date(now) });
+  const facts = [
+    ...(auditRows ?? []).map(row => coordinationFactOf(taskKey(row.task), row)),
+    ...(liveRows ?? []).flatMap(row => { const fact = coordinationLiveOf(taskKey(row.task), row); return fact ? [fact] : []; }),
+  ];
+  const tasks = (taskRows ?? []).map(coordinationTaskOf);
+  const replay = buildCoordinationSnapshot(tasks, facts, now, { kind: 'owner' });
+  expect(fromSql).toEqual(replay);
+  expect(buildCoordinationSnapshot(tasks, [...facts].reverse(), now, { kind: 'owner' })).toEqual(replay);
+  expect(fromSql.tasks.find(t => t.id === id)).toMatchObject({ holder: 'synthetic-replay', lease: 'active',
+    progressAt: new Date(clock * 1000).toISOString(), progress: { action: 'checkpoint', version: 6 }, activity: { action: 'agent_activity' },
+    selfReport: { text: '同时间戳新版本自报', current: true } });
 });

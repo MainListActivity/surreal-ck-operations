@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import type { CoordinationResolution, CoordinationSeat, CoordinationSnapshot, CoordinationStage } from '../../../../src/coordination.ts';
+import type { CoordinationLease, CoordinationResolution, CoordinationScope, CoordinationSeat, CoordinationSnapshot, CoordinationStage } from '../../../../src/coordination.ts';
 import { outcomeText, runCommand } from '../api.ts';
 import { Empty, Loading, PageHeader, Panel, Pre, timeText } from '../common.tsx';
 import { hrefOf } from '../model.ts';
 import { useLiveRefresh } from '../realtime.ts';
 
+/** 与服务端投影的计数顺序一致；只用类型导入，避免把服务端模块打进老板端包。 */
+const STAGE_ORDER: readonly CoordinationStage[] = ['blocked', 'review', 'doing', 'unaccepted', 'waiting', 'unknown', 'accepted'];
 export const STAGE_LABEL: Record<CoordinationStage, string> = {
-  accepted: '独立验收通过', doing: '执行中', review: '待复核', blocked: '阻塞', waiting: '待执行', unknown: '未知／缺验收事实',
+  accepted: '独立验收通过', unaccepted: '已提交未独立验收（不计为完成）', doing: '执行中', review: '待复核', blocked: '阻塞', waiting: '待执行', unknown: '状态未知',
 };
 export const REASON_LABEL: Record<string, string> = {
   missing_tool: '缺工具', unclear_context: '上下文不清', verified_model_limit: '经核验的模型能力不足', unknown: '未知',
 };
+const LEASE_LABEL: Record<CoordinationLease, string> = { active: '有效', expired: '已过期', none: '无（未被领取）', unknown: '未知' };
+const PROGRESS_LABEL: Record<string, string> = { claim: '领取', checkpoint: '检查点' };
+const ACTIVITY_LABEL: Record<string, string> = { claim: '领取', agent_activity: '运行时活动' };
+const scopeText = (scope: CoordinationScope): string => scope.kind === 'owner' ? '全公司（老板视图）'
+  : `项目 ${scope.projects.join('、') || '无'}；任务 ${scope.tasks.join('、') || '无'}；岗位 ${scope.roles.join('、')}`;
 
 /** 老板专属可观测面。协调员工使用正式公司工具，不因打开此页获得老板权限。 */
 export function CoordinationPage() {
@@ -50,10 +57,10 @@ export function CoordinationPage() {
     <PageHeader title="协调席" description="以任务、有效租约与独立验收为准；活动和模型自报不代表完成。" />
     {error ? <p role="alert" class="notice err">{error}（旧快照不代表当前状态）</p> : null}
     {!snapshot && !error ? <Loading label="正在读取协调事实…" rows={3} /> : null}
-    {snapshot ? <Panel title="总体实际进度" hint={`快照：${timeText(snapshot.at)}。已验收占比是任务数量比例，不是员工工作完成度。`}>
-      <p>任务总数：{snapshot.total}；已验收占比：{snapshot.acceptedRatio === null ? '未知' : `${(snapshot.acceptedRatio * 100).toFixed(1)}%`}</p>
-      <div class="button-row">{Object.entries(snapshot.counts).map(([stage, count]) =>
-        <span class="tag" key={stage}>{STAGE_LABEL[stage as CoordinationStage]}：{count}</span>)}</div>
+    {snapshot ? <Panel title="总体实际进度" hint={`快照：${timeText(snapshot.at)}；范围：${scopeText(snapshot.scope)}。没有完成百分比：只有独立验收事实计为完成。`}>
+      <p>非作废任务：{snapshot.total}</p>
+      <div class="button-row">{STAGE_ORDER.map(stage =>
+        <span class="tag" key={stage}>{STAGE_LABEL[stage]}：{snapshot.counts[stage]}</span>)}</div>
     </Panel> : null}
     <Panel title="当前负责会话与交接" hint="协调席接管只更新席位修订，不中断在途员工。正式协调身份在授权范围内通过公司工具自主交接，不借用老板登录。">
       {!seats.length ? <Empty>尚无协调席登记；未知不等于无人工作。</Empty> : <ul class="list">{seats.map(s =>
@@ -63,14 +70,24 @@ export function CoordinationPage() {
           <Pre value={s.handoff} />
         </li>)}</ul>}
     </Panel>
-    <Panel title="员工当前任务进度" hint="不生成任务完成百分比。租约失效或无进展记录时明确显示未知。">
+    <Panel title="员工当前任务进度" hint="进展、活动、模型自报、独立验收分别列出；没有记录的项显示未知，不推算百分比。">
       {snapshot?.tasks.length === 0 ? <Empty>没有任务记录。</Empty> : null}
       <ul class="list">{snapshot?.tasks.map(t => <li class="row" key={t.id}>
         <a href={hrefOf('tasks', t.id)}>{t.title || t.id}</a> <span class="tag">{STAGE_LABEL[t.stage]}</span>
-        <p>有效负责人：{t.holder ?? '未知'}；租约：{t.lease === 'active' ? '有效' : t.lease === 'expired' ? '已过期' : '未知'}；任务完成度：未知</p>
-        <p>员工活动：{t.activity ? `${t.activity.action} · ${timeText(t.activity.at)}` : '未知'}</p>
-        <p>模型自报：{t.selfReport ? `${t.selfReport.action} · ${t.selfReport.text ?? '无正文'}` : '未知'}</p>
-        <p>验收事实：{t.acceptance ? `${t.acceptance.actor} · ${timeText(t.acceptance.at)}` : '未取得独立验收事实'}</p>
+        <p>负责人：{t.holder ?? '无有效租约'}；租约：{LEASE_LABEL[t.lease]}</p>
+        <p>进展时钟：{t.progressAt ? timeText(t.progressAt) : '未知（任务没有进展时钟）'}</p>
+        <p>最近进展：{t.progress
+          ? `${PROGRESS_LABEL[t.progress.action] ?? t.progress.action} · ${timeText(t.progress.at)}（版本 ${t.progress.version ?? '未知'}）`
+          : '未知（没有领取或检查点记录）'}</p>
+        <p>员工活动：{t.activity
+          ? `${ACTIVITY_LABEL[t.activity.action] ?? t.activity.action} · ${t.activity.actor} · ${timeText(t.activity.at)}（机器观测，不代表完成）`
+          : '未知（没有有效租约下的活动记录）'}</p>
+        <p>模型自报：{t.selfReport
+          ? `${t.selfReport.current ? '本版本' : `版本 ${t.selfReport.version ?? '未知'}（非当前版本）`} · ${t.selfReport.text ?? '无正文'}（未经验收，不代表完成）`
+          : '无自报记录'}</p>
+        <p>独立验收：{t.acceptance
+          ? `${t.acceptance.actor} · ${timeText(t.acceptance.at)}`
+          : t.stage === 'unaccepted' ? '已提交但没有独立验收事实，不计为完成' : '未取得独立验收事实'}</p>
         <button type="button" onClick={() => setTask(t.id)}>只读解阻复盘</button>
       </li>)}</ul>
     </Panel>

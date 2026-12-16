@@ -20,57 +20,137 @@ export interface CoordinationTask {
   role?: string;
   employee?: string;
   leaseExpiresAt?: number;
+  /** tasks.progress_at，Unix 秒：领取新租约或记录检查点时更新，是调度器的进展时钟。 */
+  progressAt?: number;
   submittedBy?: string;
   acceptedBy?: string;
 }
+/** 一条服务端事实（审计行或运行时活动行）。id 唯一，同一时间戳下用它定序，结果不依赖读取顺序。 */
 export interface CoordinationFact {
+  id: string;
   task: string;
   action: string;
   actor: string;
   version?: number;
+  /** ISO 时间；无法解析的时间排在最前，不会被当成最新事实。 */
   at: string;
+  /** 只有模型自报会携带正文（已脱敏、截断）。 */
   text?: string;
 }
-export type CoordinationStage = 'accepted' | 'doing' | 'review' | 'blocked' | 'waiting' | 'unknown';
+/** 投影输出的事实引用只含元数据；正文只出现在 selfReport 里。 */
+export type CoordinationEvent = Omit<CoordinationFact, 'text'>;
+export type CoordinationStage = 'accepted' | 'unaccepted' | 'doing' | 'review' | 'blocked' | 'waiting' | 'unknown';
+export type CoordinationLease = 'active' | 'expired' | 'none' | 'unknown';
+export type CoordinationScope = { kind: 'owner' } | { kind: 'grant'; projects: string[]; tasks: string[]; roles: string[] };
+/** 计数与界面的固定顺序：先看卡住与待复核的，独立验收通过排最后。 */
+export const COORDINATION_STAGES: readonly CoordinationStage[] = ['blocked', 'review', 'doing', 'unaccepted', 'waiting', 'unknown', 'accepted'];
+
 export interface CoordinationSnapshot {
   at: number;
+  scope: CoordinationScope;
+  /** 非作废任务数。不给百分比：完成只以独立验收事实计入。 */
   total: number;
   counts: Record<CoordinationStage, number>;
-  /** 这是有验收事实的任务占比，不是模型或员工的工作完成度。空集为未知。 */
-  acceptedRatio: number | null;
-  tasks: Array<CoordinationTask & {
+  tasks: Array<Omit<CoordinationTask, 'progressAt'> & {
     stage: CoordinationStage;
+    /** 有效租约的负责人；租约过期或没有租约时为 null。 */
     holder: string | null;
-    lease: 'active' | 'expired' | 'unknown';
-    activity: CoordinationFact | null;
-    selfReport: CoordinationFact | null;
-    acceptance: CoordinationFact | null;
-    percent: null;
+    lease: CoordinationLease;
+    /** 进展时钟（ISO）；任务没有该时钟时为 null，界面显示未知。 */
+    progressAt: string | null;
+    /** 最近一次服务端记录的领取或检查点；无记录为 null，界面显示未知。 */
+    progress: CoordinationEvent | null;
+    /** 当前有效负责人的机器观测（领取或运行时活动）；与自报、验收分列。 */
+    activity: CoordinationEvent | null;
+    /** 最近一次模型自报；current 表示属于任务当前版本。自报不计入完成。 */
+    selfReport: (CoordinationEvent & { current: boolean; text?: string }) | null;
+    /** 独立验收：当前版本，且验收人是任务记录的验收人、不是提交人。 */
+    acceptance: CoordinationEvent | null;
   }>;
 }
 
-/** 纯投影：重放相同任务/审计/时钟必得相同结果。模型 checkpoint、活动和 submit 都不是验收。 */
-export function buildCoordinationSnapshot(tasks: CoordinationTask[], facts: CoordinationFact[], now: number): CoordinationSnapshot {
-  const counts: CoordinationSnapshot['counts'] = { accepted: 0, doing: 0, review: 0, blocked: 0, waiting: 0, unknown: 0 };
-  const ordered = [...facts].sort((a, b) => a.at.localeCompare(b.at));
-  const rows = tasks.filter(t => t.state !== 'void').map(t => {
-    const history = ordered.filter(f => f.task === t.id);
-    const latest = (...actions: string[]) => history.filter(f => actions.includes(f.action)).at(-1) ?? null;
-    const accepted = latest('accept', 'owner_approve');
-    // 当前终态 + 验收人匹配 + 提交人与验收人不同 + 当前版本验收审计，不能用陈旧签署冒充本轮通过。
-    const acceptance = t.state === 'done' && t.submittedBy && t.acceptedBy && t.acceptedBy !== t.submittedBy && accepted &&
-      accepted.actor.replace(/^employee:/, '') === t.acceptedBy && accepted.version === t.version ? accepted : null;
-    const stage: CoordinationStage = acceptance ? 'accepted'
-      : t.state === 'doing' ? 'doing' : t.state === 'review' ? 'review'
-      : t.state === 'blocked' ? 'blocked' : ['ready', 'planned'].includes(t.state) ? 'waiting' : 'unknown';
+const EVENT_ACTIONS = ['claim', 'checkpoint', 'submit', 'block', 'accept', 'owner_approve'];
+const PROGRESS_ACTIONS = ['claim', 'checkpoint'];
+const REPORT_ACTIONS = ['checkpoint', 'submit', 'block'];
+const ACCEPT_ACTIONS = ['accept', 'owner_approve'];
+const ACTIVITY_ACTIONS = ['claim', 'agent_activity'];
+
+const cmp = <T extends number | string>(a: T, b: T): number => (a < b ? -1 : a > b ? 1 : 0);
+const timeOf = (fact: CoordinationFact): number => {
+  const ms = Date.parse(fact.at);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+};
+/** 全序：时间、任务版本、记录标识。只取决于事实本身，与读取顺序无关。 */
+const compareFacts = (a: CoordinationFact, b: CoordinationFact): number =>
+  cmp(timeOf(a), timeOf(b)) || cmp(a.version ?? -1, b.version ?? -1) || cmp(a.id, b.id);
+const latest = (facts: readonly CoordinationFact[]): CoordinationFact | null =>
+  facts.reduce<CoordinationFact | null>((best, fact) => (best === null || compareFacts(fact, best) > 0 ? fact : best), null);
+/** 同一记录只留一份，带正文的副本优先；重复输入不改变结果。 */
+const distinct = (facts: readonly CoordinationFact[]): CoordinationFact[] => {
+  const byId = new Map<string, CoordinationFact>();
+  for (const fact of facts) {
+    const kept = byId.get(fact.id);
+    if (kept === undefined || (kept.text === undefined && fact.text !== undefined)) byId.set(fact.id, fact);
+  }
+  return [...byId.values()];
+};
+const groupByTask = (facts: readonly CoordinationFact[]): Map<string, CoordinationFact[]> => {
+  const groups = new Map<string, CoordinationFact[]>();
+  for (const fact of distinct(facts)) {
+    const group = groups.get(fact.task) ?? [];
+    group.push(fact);
+    groups.set(fact.task, group);
+  }
+  return groups;
+};
+const meta = ({ id, task, action, actor, version, at }: CoordinationFact): CoordinationEvent => ({ id, task, action, actor, version, at });
+/** 独立验收：任务已完成，存在当前版本、由任务记录的验收人签署的 accept/owner_approve；验收人不得是提交人。 */
+const independentAcceptance = (task: CoordinationTask, history: readonly CoordinationFact[]): CoordinationFact | null => {
+  if (task.state !== 'done' || !task.submittedBy || !task.acceptedBy || task.acceptedBy === task.submittedBy) return null;
+  const accept = latest(history.filter(f => ACCEPT_ACTIONS.includes(f.action) && f.version === task.version));
+  return accept !== null && accept.actor === task.acceptedBy ? accept : null;
+};
+
+/** Unix 秒转 ISO；缺失或超出 Date 范围都视为未知，不编造时间。 */
+const clockOf = (seconds: number | undefined): string | null => {
+  if (seconds === undefined) return null;
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+};
+
+/**
+ * 纯投影：同一任务与事实集合重放必得同一结果，与事实的读取顺序无关。
+ * 进展由任务的进展时钟与服务端记录的领取、检查点共同给出；活动只属于当前有效租约的负责人；自报与独立验收各自独立，互不推算完成。
+ */
+export function buildCoordinationSnapshot(tasks: CoordinationTask[], facts: CoordinationFact[], now: number,
+  scope: CoordinationScope): CoordinationSnapshot {
+  const groups = groupByTask(facts);
+  const counts = Object.fromEntries(COORDINATION_STAGES.map(stage => [stage, 0])) as Record<CoordinationStage, number>;
+  const rows = tasks.filter(task => task.state !== 'void').map(task => {
+    const history = groups.get(task.id) ?? [];
+    const acceptance = independentAcceptance(task, history);
+    const stage: CoordinationStage = task.state === 'done' ? (acceptance ? 'accepted' : 'unaccepted')
+      : task.state === 'doing' ? 'doing' : task.state === 'review' ? 'review' : task.state === 'blocked' ? 'blocked'
+      : task.state === 'ready' || task.state === 'planned' ? 'waiting' : 'unknown';
+    const lease: CoordinationLease = !task.employee ? 'none'
+      : !Number.isFinite(task.leaseExpiresAt) ? 'unknown' : task.leaseExpiresAt! > now / 1000 ? 'active' : 'expired';
+    const holder = lease === 'active' ? task.employee! : null;
+    const progress = latest(history.filter(f => PROGRESS_ACTIONS.includes(f.action)));
+    const activity = holder === null ? null : latest(history.filter(f => f.actor === holder && ACTIVITY_ACTIONS.includes(f.action)));
+    const report = latest(history.filter(f => REPORT_ACTIONS.includes(f.action)));
     counts[stage]++;
-    const lease: 'active' | 'expired' | 'unknown' = !t.employee || !Number.isFinite(t.leaseExpiresAt) ? 'unknown'
-      : t.leaseExpiresAt! > now / 1000 ? 'active' : 'expired';
-    return { ...t, stage, holder: lease === 'active' ? t.employee! : null, lease,
-      activity: latest('claim', 'heartbeat', 'agent_activity'), selfReport: latest('checkpoint', 'submit', 'block'),
-      acceptance, percent: null };
+    const { progressAt: clock, ...base } = task;
+    return {
+      ...base, stage, holder, lease, progressAt: clockOf(clock),
+      progress: progress === null ? null : meta(progress),
+      activity: activity === null ? null : meta(activity),
+      selfReport: report === null ? null : { ...meta(report), current: report.version === task.version,
+        ...(report.text !== undefined ? { text: report.text } : {}) },
+      acceptance: acceptance === null ? null : meta(acceptance),
+    };
   });
-  return { at: now, total: rows.length, counts, acceptedRatio: rows.length ? counts.accepted / rows.length : null, tasks: rows };
+  rows.sort((a, b) => COORDINATION_STAGES.indexOf(a.stage) - COORDINATION_STAGES.indexOf(b.stage) || cmp(a.id, b.id));
+  return { at: now, scope, total: rows.length, counts, tasks: rows };
 }
 
 export const coordinationRecord = (kind: string, key: string) =>
@@ -78,6 +158,13 @@ export const coordinationRecord = (kind: string, key: string) =>
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keyOf = (value: unknown): string | undefined => value instanceof RecordId ? String(value.id)
   : typeof value === 'string' ? value.replace(/^(task|project|employee):/, '') : undefined;
+const recordText = (value: unknown): string => value instanceof RecordId ? value.toString() : String(value ?? '');
+const isoOf = (value: unknown): string => {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : '';
+  if (typeof value === 'string' && Number.isFinite(Date.parse(value))) return new Date(value).toISOString();
+  return '';
+};
+const bodyOf = (evidence: string): string => redactText(evidence).slice(0, 2000);
 const text = (value: unknown, field: string, max = 4000): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new CompanyError('invalid', `${field} 无效`);
   return value.trim();
@@ -96,7 +183,41 @@ const safe = (value: unknown, field: string, max = 4000) => {
   if (redactText(result) !== result) throw new CompanyError('invalid', `${field} 不得含凭证`);
   return result;
 };
-const dateOf = (value: unknown): string => String(value ?? '');
+
+/** 任务行 → 投影输入。SQL 读取与测试重放共用这一映射。 */
+export function coordinationTaskOf(row: Record<string, unknown>): CoordinationTask {
+  return {
+    id: keyOf(row.id) ?? '', title: String(row.title ?? ''), state: String(row.state ?? ''), version: Number(row.version),
+    project: keyOf(row.project), role: typeof row.executor_role === 'string' ? row.executor_role : undefined,
+    employee: keyOf(row.current_employee),
+    leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : undefined,
+    progressAt: typeof row.progress_at === 'number' ? row.progress_at : undefined,
+    submittedBy: keyOf(row.submitted_by), acceptedBy: keyOf(row.accepted_by),
+  };
+}
+/** 审计行 → 事实。 */
+export function coordinationFactOf(task: string, row: Record<string, unknown>): CoordinationFact {
+  return {
+    id: recordText(row.id), task, action: String(row.action ?? ''), actor: keyOf(row.actor) ?? '',
+    version: typeof row.version === 'number' ? row.version : undefined, at: isoOf(row.at),
+    ...(typeof row.evidence === 'string' ? { text: bodyOf(row.evidence) } : {}),
+  };
+}
+/** 运行时活动行 → 事实；没有观测时间的记录无法定序，直接不计入。 */
+export function coordinationLiveOf(task: string, row: Record<string, unknown>): CoordinationFact | null {
+  if (typeof row.last_at !== 'number' || !Number.isFinite(row.last_at)) return null;
+  const at = new Date(row.last_at);
+  if (!Number.isFinite(at.getTime())) return null;
+  return { id: recordText(row.id), task, action: 'agent_activity', actor: keyOf(row.employee) ?? '', at: at.toISOString() };
+}
+/** 读取正文前先定位每个任务的最新自报，规则与投影完全相同。 */
+export function selfReportIds(tasks: readonly CoordinationTask[], facts: readonly CoordinationFact[]): string[] {
+  const groups = groupByTask(facts);
+  return tasks.filter(task => task.state !== 'void').flatMap(task => {
+    const report = latest((groups.get(task.id) ?? []).filter(f => REPORT_ACTIONS.includes(f.action)));
+    return report === null ? [] : [report.id];
+  });
+}
 
 export interface CoordinationSeat {
   kind: 'coordination_seat';
@@ -109,6 +230,12 @@ export interface CoordinationSeat {
 }
 export const UNBLOCK_REASONS = ['missing_tool', 'unclear_context', 'verified_model_limit', 'unknown'] as const;
 export type UnblockReason = typeof UNBLOCK_REASONS[number];
+/**
+ * 服务端核验的模型能力探针种类。仓库里目前没有这类探针，所以列表为空：verified_model_limit 不可用，
+ * 自报、任意 acceptance_evidence 行与自称的 coordination_reason 都不能让它通过。
+ */
+export const MODEL_LIMIT_PROBE_KINDS: readonly string[] = [];
+const MODEL_LIMIT_REFUSED = '没有服务端可核验的模型能力探针，不能以模型能力归因；请改选 missing_tool、unclear_context 或 unknown';
 export interface CoordinationResolution {
   kind: 'coordination_resolution';
   task: RecordId;
@@ -169,7 +296,8 @@ const NO_OWNER_GATE = `
 
 /** 所有调用使用已验签主体。没有服务端授权行即拒绝，不能借普通员工/MCP provider 或老板令牌代行。 */
 export class CoordinationDesk {
-  constructor(private readonly db: Surreal, private readonly subject: string) {}
+  constructor(private readonly db: Surreal, private readonly subject: string,
+    private readonly modelLimitProbes: readonly string[] = MODEL_LIMIT_PROBE_KINDS) {}
 
   private vars() {
     return { subject: key(this.subject, 'subject'), grant: coordinationRecord('grant', this.subject) };
@@ -189,6 +317,7 @@ export class CoordinationDesk {
       return receipt as T;
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
+      if (/coordination model limit unverified/.test(message)) throw new CompanyError('forbidden', MODEL_LIMIT_REFUSED);
       if (/coordination forbidden|reserved boundary/.test(message)) throw new CompanyError('forbidden', '超出协调授权或属于保留决策边界');
       if (/coordination .*conflict|transaction conflict|already exists/i.test(message)) throw new CompanyError('conflict', '席位、任务或幂等键已更新；请重读后重试');
       throw error;
@@ -236,9 +365,10 @@ export class CoordinationDesk {
       COMMIT;`, { seat_record: seatRecord, seat_id: seat, session_id: session, expected, handoff, digest, receipt });
   }
 
+  /** 只读快照，经由同一投影；协调主体只能读授权范围。 */
   async snapshot(): Promise<CoordinationSnapshot> {
-    const g = await this.grant();
-    return readCoordinationSnapshot(this.db, g);
+    const grant = await this.grant();
+    return readCoordinationSnapshot(this.db, { kind: 'grant', grant });
   }
 
   async resolutions(taskId: string): Promise<CoordinationResolution[]> {
@@ -260,6 +390,10 @@ export class CoordinationDesk {
     if (!Array.isArray(input.references) || input.references.length > 20 || input.references.some(x => typeof x !== 'string')) throw new CompanyError('invalid', 'references 无效');
     const references = input.references.map(x => safe(x, 'reference', 500));
     const verification = input.verification === undefined ? undefined : key(input.verification, 'verification');
+    // 没有可信探针种类时，模型能力归因在查库前就拒绝，不接受任何自报或任意证据行。
+    if (reason === 'verified_model_limit' && (verification === undefined || this.modelLimitProbes.length === 0)) {
+      throw new CompanyError('forbidden', MODEL_LIMIT_REFUSED);
+    }
     const requestKey = key(input.requestKey, 'requestKey');
     const digest = hash({ task: String(task), seat, session, seatRevision, expected, reason, explanation, supplement, references, verification });
     const receipt = coordinationRecord('resolution', hash([this.subject, requestKey]));
@@ -282,9 +416,10 @@ export class CoordinationDesk {
         IF array::len($blocks) != 1 { THROW 'coordination task conflict' };
         IF $reason = 'verified_model_limit' {
           LET $v = SELECT * FROM ONLY $verification;
-          IF $v.kind != 'machine' OR $v.verified != true OR $v.task != $task OR
-            $v.source.coordination_reason != 'model_capability' OR $v.task_version != $expected {
-            THROW 'coordination forbidden'
+          IF $v = NONE OR $v.kind != 'machine' OR $v.verified != true OR $v.evidence_type != 'probe' OR
+            $v.verifier != 'github-actions' OR $v.task != $task OR $v.task_version != $expected OR
+            $v.source.probe.kind NOT IN $model_probes {
+            THROW 'coordination model limit unverified'
           };
         };
         LET $state = IF $t.resume_state IN ['doing', 'review', 'ready'] THEN $t.resume_state ELSE 'ready' END;
@@ -302,46 +437,60 @@ export class CoordinationDesk {
       };
       COMMIT;`, { task, seat_record: coordinationRecord('seat', `${this.subject}:${seat}`), seat_id: seat, session_id: session,
       seat_revision: seatRevision, expected, reason, explanation, supplement, references, digest, receipt,
+      model_probes: [...this.modelLimitProbes],
       verification: verification ? new RecordId('acceptance_evidence', verification) : undefined });
   }
 }
 
-/** 老板视图只读：不以老板身份调用 CoordinationDesk 写动作。范围为空的任务也会显示为未知而非“已完成”。 */
-export async function readCoordinationSnapshot(db: Surreal, grant?: CoordinationGrant): Promise<CoordinationSnapshot> {
-  const results = await db.query<unknown[]>(`BEGIN;
-    LET $tasks = SELECT id, title, state, version, project, executor_role, current_employee, lease_expires_at,
-      submitted_by, accepted_by,
-      (SELECT task, action, actor, version, at FROM audit WHERE task = $parent.id
-        AND action IN ['accept', 'owner_approve'] ORDER BY at DESC LIMIT 1) AS acceptance_fact,
-      (SELECT task, action, actor, version, at FROM audit WHERE task = $parent.id
-        AND action IN ['claim', 'heartbeat'] ORDER BY at DESC LIMIT 1) AS activity_fact,
-      (SELECT task, action, actor, version, at, string::slice(evidence ?? '', 0, 2000) AS evidence FROM audit WHERE task = $parent.id
-        AND action IN ['checkpoint', 'submit', 'block'] ORDER BY at DESC LIMIT 1) AS self_report_fact,
-      (SELECT task, employee, activity.state AS state, activity.lastActivityAt AS last_at FROM agent_activity
-        WHERE task = $parent.id AND employee = $parent.current_employee AND expires_at > time::now()
-        ORDER BY last_at DESC LIMIT 1) AS live_activity
-      FROM task WHERE state != 'void' AND
-      ($owner OR (executor_role IN $roles AND (record::id(id) IN $tasks_scope OR project IN $projects)));
-    RETURN $tasks;
-    COMMIT;`, { owner: !grant, roles: grant?.roles ?? [], tasks_scope: grant?.tasks ?? [],
-    projects: (grant?.projects ?? []).map(p => new RecordId('project', p)) });
-  const tasks = results.at(-2) as Array<Record<string, unknown>>;
-  const facts = tasks.flatMap(t => ['acceptance_fact', 'activity_fact', 'self_report_fact']
-    .flatMap(k => Array.isArray(t[k]) ? t[k] as Array<Record<string, unknown>> : []));
-  for (const t of tasks) for (const a of (t.live_activity ?? []) as Array<Record<string, unknown>>) {
-    if (typeof a.last_at === 'number' && Number.isFinite(a.last_at)) facts.push({
-      task: a.task, action: 'agent_activity', actor: a.employee,
-      at: new Date(a.last_at).toISOString(), evidence: typeof a.state === 'string' ? a.state : '',
-    });
+/** 快照的读取范围。老板是公司唯一真人，老板视图读全公司未作废任务，并在快照的 scope 中明示；协调主体视图只读授权范围。 */
+export type CoordinationView = { kind: 'owner' } | { kind: 'grant'; grant: CoordinationGrant };
+
+/**
+ * 只读快照：一条语句取出任务、其审计事实与未过期的运行时活动，正文只为每个任务的最新自报读取，
+ * 然后交给同一纯投影。与对全部事实的完整重放结果一致（见 fork 测试）。
+ */
+export async function readCoordinationSnapshot(db: Surreal, view: CoordinationView, now = Date.now()): Promise<CoordinationSnapshot> {
+  const grant = view.kind === 'grant' ? view.grant : undefined;
+  const scope: CoordinationScope = grant
+    ? { kind: 'grant', projects: grant.projects, tasks: grant.tasks, roles: grant.roles } : { kind: 'owner' };
+  const [rows] = await db.query<[Array<Record<string, unknown>>]>(`
+    SELECT id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by,
+      (SELECT id, action, actor, version, at FROM audit WHERE task = $parent.id AND action IN $event_actions) AS events,
+      (SELECT id, employee, activity.lastActivityAt AS last_at FROM agent_activity
+        WHERE task = $parent.id AND expires_at > $now) AS live
+    FROM task WHERE state != 'void' AND
+      ($owner OR (executor_role IN $roles AND (record::id(id) IN $tasks_scope OR project IN $projects)));`, {
+    owner: view.kind === 'owner', roles: grant?.roles ?? [], tasks_scope: grant?.tasks ?? [],
+    projects: (grant?.projects ?? []).map(project => new RecordId('project', project)),
+    event_actions: EVENT_ACTIONS, now: new Date(now),
+  });
+  const tasks: CoordinationTask[] = [];
+  const facts: CoordinationFact[] = [];
+  const records = new Map<string, unknown>();
+  for (const row of rows ?? []) {
+    const task = coordinationTaskOf(row);
+    tasks.push(task);
+    for (const event of (Array.isArray(row.events) ? row.events : []) as Array<Record<string, unknown>>) {
+      const fact = coordinationFactOf(task.id, event);
+      facts.push(fact);
+      records.set(fact.id, event.id);
+    }
+    for (const live of (Array.isArray(row.live) ? row.live : []) as Array<Record<string, unknown>>) {
+      const fact = coordinationLiveOf(task.id, live);
+      if (fact !== null) facts.push(fact);
+    }
   }
-  return buildCoordinationSnapshot((tasks ?? []).map(t => ({
-    id: keyOf(t.id)!, title: String(t.title ?? ''), state: String(t.state ?? ''), version: Number(t.version),
-    project: keyOf(t.project), role: typeof t.executor_role === 'string' ? t.executor_role : undefined,
-    employee: keyOf(t.current_employee), leaseExpiresAt: typeof t.lease_expires_at === 'number' ? t.lease_expires_at : undefined,
-    submittedBy: keyOf(t.submitted_by), acceptedBy: keyOf(t.accepted_by),
-  })), (facts ?? []).map(f => ({ task: keyOf(f.task)!, action: String(f.action), actor: keyOf(f.actor) ?? '',
-    version: typeof f.version === 'number' ? f.version : undefined, at: dateOf(f.at),
-    text: typeof f.evidence === 'string' ? redactText(f.evidence).slice(0, 2000) : undefined })), Date.now());
+  const reports = selfReportIds(tasks, facts).flatMap(id => records.has(id) ? [records.get(id)] : []);
+  if (reports.length > 0) {
+    const [bodies] = await db.query<[Array<Record<string, unknown>>]>(
+      "SELECT id, string::slice(evidence ?? '', 0, 10000) AS evidence FROM $ids;", { ids: reports });
+    const byId = new Map((bodies ?? []).map(row => [recordText(row.id), row.evidence] as const));
+    for (const fact of facts) {
+      const body = byId.get(fact.id);
+      if (typeof body === 'string') fact.text = bodyOf(body);
+    }
+  }
+  return buildCoordinationSnapshot(tasks, facts, now, scope);
 }
 
 export async function readCoordinationResolutions(db: Surreal, task: RecordId): Promise<CoordinationResolution[]> {

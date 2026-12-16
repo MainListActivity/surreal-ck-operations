@@ -538,7 +538,9 @@ function buildServer(ctx: ToolContext): McpServer {
       else if (tool.name === 'coordination_resolutions') value = { resolutions: await desk.resolutions(String(args.taskId ?? '')) };
       else {
         value = await desk.unblock(args);
-        await new OutboundMessageStore(ctx.db).refreshDrafts(String(args.taskId).replace(/^task:/, '')).catch(() => undefined);
+        const taskId = String(args.taskId).replace(/^task:/, '');
+        // 解阻已落库并留痕；草稿重算失败只记日志，下一次派工仍按审计事实组装补充。
+        await new OutboundMessageStore(ctx.db).refreshDrafts(taskId).catch(error => console.warn(`draft refresh failed for ${taskId}: ${(error as Error).message}`));
       }
       return { actor: ctx.token.sub,
         ...(typeof args.taskId === 'string' ? { task: args.taskId.replace(/^task:/, '') } : {}), value };

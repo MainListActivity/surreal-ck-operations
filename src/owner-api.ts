@@ -315,7 +315,7 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       return withSessionCheck(ctx.db, () => taskDetail(db, taskId));
     }
     case 'progress': return readProgress(db);
-    case 'coordination.snapshot': return readCoordinationSnapshot(db);
+    case 'coordination.snapshot': return readCoordinationSnapshot(db, { kind: 'owner' });
     case 'coordination.seats.list': {
       const [seats] = await db.query<[unknown[]]>("SELECT * FROM company_meta WHERE kind = 'coordination_seat' ORDER BY at DESC;");
       return { seats };
