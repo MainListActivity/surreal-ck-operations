@@ -35,7 +35,7 @@ import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { observationRecordId } from './landscape-report.ts';
-import { readCoordinationSnapshot, readCoordinationResolutions, parseCoordinationGrant } from './coordination.ts';
+import { parseCoordinationGrant, parseOwnerProjects, readCoordinationResolutions, readCoordinationSeats, readCoordinationSnapshot } from './coordination.ts';
 import type { NodeSteward } from './steward/steward.ts';
 
 export type OwnerVia = string;
@@ -315,11 +315,8 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       return withSessionCheck(ctx.db, () => taskDetail(db, taskId));
     }
     case 'progress': return readProgress(db);
-    case 'coordination.snapshot': return readCoordinationSnapshot(db, { kind: 'owner' });
-    case 'coordination.seats.list': {
-      const [seats] = await db.query<[unknown[]]>("SELECT * FROM company_meta WHERE kind = 'coordination_seat' ORDER BY at DESC;");
-      return { seats };
-    }
+    case 'coordination.snapshot': return readCoordinationSnapshot(db, { kind: 'owner', projects: parseOwnerProjects(input.projects) });
+    case 'coordination.seats.list': return { seats: await readCoordinationSeats(db) };
     case 'coordination.resolutions.list':
       return { resolutions: await readCoordinationResolutions(db, new RecordId('task', text(input.taskId, 'taskId'))) };
     case 'task.list': { const [rows] = await db.query<[unknown[]]>('SELECT * FROM task ORDER BY created_at DESC LIMIT 300;'); return { tasks: rows }; }

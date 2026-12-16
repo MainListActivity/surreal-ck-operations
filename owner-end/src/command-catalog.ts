@@ -56,7 +56,7 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
   c('requirement.approve', '产品与需求', '老板确认需求修订并开始实施', 'id, revision, expectedPolicy?', { risk: 'high' }),
   c('status', '看板与状态', '公司状态摘要（任务数、是否暂停、草稿数）', '无', { readOnly: true }),
   c('progress', '看板与状态', '公司进度概览', '无', { readOnly: true }),
-  c('coordination.snapshot', '看板与状态', '协调席事实进度（仅老板视图）', '无', { readOnly: true }),
+  c('coordination.snapshot', '看板与状态', '协调席事实进度（仅老板视图；默认全部项目）', 'projects?', { readOnly: true }),
   c('coordination.seats.list', '看板与状态', '协调席当前负责会话与交接（仅老板视图）', '无', { readOnly: true }),
   c('coordination.resolutions.list', '看板与状态', '任务实际解阻的只读复盘（仅老板视图）', 'taskId', { readOnly: true }),
   c('brief', '看板与状态', '老板简报', '无', { readOnly: true }),

@@ -79,7 +79,7 @@ export class DemoStore {
       case 'coordination.snapshot':return buildCoordinationSnapshot(this.data.tasks.map(t=>({
         id:String(t.id),title:String(t.title),state:String(t.state),version:Number(t.version??0),
         project:t.project,role:t.executor_role,
-      })),[],Date.now(),{kind:'owner'});
+      })),[],Date.now(),{kind:'owner',projects:'all'});
       case 'coordination.seats.list':return{seats:[]};
       case 'coordination.resolutions.list':return{resolutions:[]};
       case 'task.detail':return{task:this.find(this.data.tasks,input.taskId),audit:[{at:new Date().toISOString(),actor:'本地示例',action:'create',evidence:'用于设计预览'}],messages:this.messages.filter(m=>m.taskId===input.taskId)};

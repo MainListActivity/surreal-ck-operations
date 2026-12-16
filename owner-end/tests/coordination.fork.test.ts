@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
 import { CompanyDatabase } from '../../src/database.ts';
-import { CoordinationDesk, buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, coordinationTaskOf, readCoordinationSnapshot } from '../../src/coordination.ts';
+import { COORDINATION_LIVE_FIELDS, COORDINATION_TASK_FIELDS, CoordinationDesk, buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, coordinationTaskOf, readCoordinationSeats, readCoordinationSnapshot } from '../../src/coordination.ts';
 import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 import { mcpPrincipalUpsert } from '../../src/mcp-principals.ts';
 import { SurrealCompanyCore } from '../../src/core.ts';
@@ -53,6 +53,8 @@ async function start() {
   desk = new CoordinationDesk(company.db, subject);
 }
 const subject = 'synthetic-dots', seat = 'coordination';
+/** 毫秒 ISO：数据库 datetime 取回后的时间必须非空且可按时间排序；空串即回归。 */
+const ISO_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const args = (more: Record<string, unknown> = {}) => ({ seat, session: 'session-a', expectedRevision: 0,
   handoff: '任务仍在执行，先读审计；不要中断员工。', requestKey: crypto.randomUUID(), ...more });
 const unblock = (taskId: string, more: Record<string, unknown> = {}) => ({ taskId, seat, session: 'session-a',
@@ -101,10 +103,33 @@ run('AC2：真实 CAS 首次登记、幂等重放、新会话交接、并发接�
   const next = await new CoordinationDesk(company.db, subject).seat(seat);
   expect(next.current?.handoff).toContain('具体待办');
   expect(next.history).toHaveLength(2);
+  // 同一主体逐棒复用：第二棒记录带上第一棒的交接原文，不只剩会话编号。
+  expect(next.history.find(h => h.revision === 2)).toMatchObject({ session: 'session-next', previousSession: 'session-a',
+    previousHandoff: '任务仍在执行，先读审计；不要中断员工。' });
   await expect(desk.takeover(input)).rejects.toMatchObject({ code: 'conflict' });
   await expect(desk.takeover(args({ expectedRevision: 1 }))).rejects.toMatchObject({ code: 'conflict' });
   expect(await company.db.select(new RecordId('task', before))).toMatchObject({ state: 'doing', current_employee: 'synthetic-worker', delivery_id: 'delivery' });
   await desk.takeover(args({ expectedRevision: 2 }));
+});
+
+run('协调席按签发主体隔离：另一主体读不到、也接续不了本席位，修订从零开始；历史只含本主体', async () => {
+  const other = 'synthetic-dots-second';
+  await mcpPrincipalUpsert(company.db, { sub: other, providers: ['company-coordinator'], enabled: true, label: '第二协调身份' },
+    { subject: other, enabled: true, projects: ['coordination_test'], tasks: [], roles: ['engineering'] });
+  const mine = await desk.seat(seat);
+  expect(mine.current).toMatchObject({ revision: 3, session: 'session-a' });
+  const second = new CoordinationDesk(company.db, other);
+  expect(await second.seat(seat)).toEqual({ current: null, history: [] });
+  expect(await second.takeover(args({ session: 'session-second', handoff: '第二身份的独立交接。' })))
+    .toMatchObject({ revision: 1, subject: other, session: 'session-second' });
+  const theirs = await second.seat(seat);
+  expect(theirs.current).toMatchObject({ revision: 1, subject: other });
+  expect(theirs.history.every(h => h.subject === other)).toBe(true);
+  expect(theirs.history.some(h => h.handoff.includes('具体待办'))).toBe(false);
+  expect(await desk.seat(seat)).toEqual(mine);
+  const all = await readCoordinationSeats(company.db);
+  expect(all.map(s => `${s.subject}:${s.seat}:${s.revision}`)).toEqual(expect.arrayContaining([`${subject}:${seat}:3`, `${other}:${seat}:1`]));
+  expect(all.every(s => ISO_MS.test(s.at))).toBe(true);
 });
 
 run('缺工具分类可用；模型能力归因没有可信探针时一律拒绝，自报与任意证据行都不能通过', async () => {
@@ -152,7 +177,7 @@ run('AC3/4：真实阻塞原子恢复且重复不多写，下一棒读具体补�
   const result = await desk.unblock(input);
   expect(result).toMatchObject({ task: new RecordId('task', id), subject, reason: 'unclear_context',
     beforeVersion: 3, afterVersion: 4, beforeState: 'blocked', afterState: 'doing' });
-  expect(result.at).toBeDefined();
+  expect(result.at).toMatch(ISO_MS);
   expect(await desk.unblock(input)).toEqual(result);
   expect(await desk.resolutions(id)).toHaveLength(1);
   await expect(desk.unblock({ ...input, supplement: '同键篡改正文' })).rejects.toMatchObject({ code: 'conflict' });
@@ -231,9 +256,26 @@ run('AC1：实际数据库独立验收与活动投影，不将自报或未知当
   await company.db.query(`CREATE agent_activity CONTENT { task: $task, employee: 'worker',
     activity: { state: 'running', lastActivityAt: $now }, expires_at: time::now() + 1m };`,
   { task: new RecordId('task', active), now: Date.now() });
-  expect((await desk.snapshot()).tasks.find(t => t.id === active)).toMatchObject({
-    holder: 'worker', lease: 'active', activity: { action: 'agent_activity' }, progressAt: new Date(clock * 1000).toISOString(),
-  });
+  // 运行中：最近进展取当前负责人的运行时活动（比领取更新）；调度时钟陈旧不等于没有进展。
+  const running = (await desk.snapshot()).tasks.find(t => t.id === active);
+  expect(running).toMatchObject({ holder: 'worker', lease: 'active', progressAt: new Date(clock * 1000).toISOString(),
+    progress: { action: 'agent_activity', actor: 'worker' }, activity: { action: 'agent_activity', observed: { state: 'running' } } });
+  expect(running?.progress?.at).toMatch(ISO_MS);
+});
+
+run('老板视图按项目过滤：省略即全部项目；所选项目只含其任务，范围写进快照；空列表拒绝', async () => {
+  const mine = await seed({ state: 'doing', current_employee: 'synthetic-scope', lease_expires_at: Math.floor(Date.now() / 1000) + 600 }, false);
+  const elsewhere = await seed({ project: new RecordId('project', 'other') }, false);
+  const all = await readCoordinationSnapshot(company.db, { kind: 'owner' });
+  expect(all.scope).toEqual({ kind: 'owner', projects: 'all' });
+  expect(all.tasks.some(t => t.id === mine)).toBe(true);
+  expect(all.tasks.some(t => t.id === elsewhere)).toBe(true);
+  const only = await readCoordinationSnapshot(company.db, { kind: 'owner', projects: ['coordination_test'] });
+  expect(only.scope).toEqual({ kind: 'owner', projects: ['coordination_test'] });
+  expect(only.tasks.some(t => t.id === mine)).toBe(true);
+  expect(only.tasks.some(t => t.id === elsewhere)).toBe(false);
+  expect(only.tasks.every(t => t.project === 'coordination_test')).toBe(true);
+  await expect(readCoordinationSnapshot(company.db, { kind: 'owner', projects: [] })).rejects.toMatchObject({ code: 'invalid' });
 });
 
 run('AC2/4：fork 进程重启后新连接仍能取回席位和不可重复的实际解阻事实', async () => {
@@ -309,37 +351,44 @@ run('未知分类不归罪模型；未授权和已撤销主体不能读取或写
   expect((await mcp('coordination_progress', {})).body.result.isError).toBe(true);
 });
 
-run('SQL 快照与对全部审计和活动事实的完整重放一致；同一时间戳的乱序事实不改变结果', async () => {
+run('SQL 快照与对全部审计和活动事实的完整重放一致；同一时间戳的乱序事实不改变结果；时间先于版本定序', async () => {
   const clock = Math.floor(Date.now() / 1000) - 60;
   const id = await seed({ state: 'doing', current_employee: 'synthetic-replay', delivery_id: 'replay', version: 6,
     lease_expires_at: Math.floor(Date.now() / 1000) + 600, progress_at: clock }, false);
-  const at = '2026-12-01T00:00:00.000Z';
+  const at = '2020-01-01T00:00:00.000Z';
   await company.db.query(`CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'checkpoint',
       evidence: '同时间戳旧版本自报', version: 4, at: <datetime>$at };
     CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'checkpoint',
       evidence: '同时间戳新版本自报', version: 6, at: <datetime>$at };
     CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'claim', version: 5, at: <datetime>$at };
+    CREATE audit CONTENT { task: $task, actor: employee:⟨synthetic-replay⟩, action: 'checkpoint',
+      evidence: '更早时间的更高版本自报', version: 9, at: <datetime>$earlier };
     CREATE agent_activity CONTENT { task: $task, employee: 'synthetic-replay', activity: { state: 'running', lastActivityAt: $now },
       expires_at: time::now() + 1m };`,
-  { task: new RecordId('task', id), at, now: Date.now() });
+  { task: new RecordId('task', id), at, earlier: '2019-06-01T00:00:00.000Z', now: Date.now() });
   const now = Date.now();
+  const scope = { kind: 'owner', projects: 'all' } as const;
   const taskKey = (value: unknown) => value instanceof RecordId ? String(value.id) : String(value);
   const fromSql = await readCoordinationSnapshot(company.db, { kind: 'owner' }, now);
-  const [taskRows] = await company.db.query<[Array<Record<string, unknown>>]>(
-    'SELECT id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by FROM task;');
+  const [taskRows] = await company.db.query<[Array<Record<string, unknown>>]>(`SELECT ${COORDINATION_TASK_FIELDS} FROM task;`);
   const [auditRows] = await company.db.query<[Array<Record<string, unknown>>]>(
     'SELECT id, task, action, actor, version, at, evidence FROM audit;');
   const [liveRows] = await company.db.query<[Array<Record<string, unknown>>]>(
-    'SELECT id, task, employee, activity.lastActivityAt AS last_at FROM agent_activity WHERE expires_at > $now;', { now: new Date(now) });
+    `SELECT task, ${COORDINATION_LIVE_FIELDS} FROM agent_activity WHERE expires_at > $now;`, { now: new Date(now) });
   const facts = [
     ...(auditRows ?? []).map(row => coordinationFactOf(taskKey(row.task), row)),
     ...(liveRows ?? []).flatMap(row => { const fact = coordinationLiveOf(taskKey(row.task), row); return fact ? [fact] : []; }),
   ];
   const tasks = (taskRows ?? []).map(coordinationTaskOf);
-  const replay = buildCoordinationSnapshot(tasks, facts, now, { kind: 'owner' });
+  const replay = buildCoordinationSnapshot(tasks, facts, now, scope);
   expect(fromSql).toEqual(replay);
-  expect(buildCoordinationSnapshot(tasks, [...facts].reverse(), now, { kind: 'owner' })).toEqual(replay);
+  expect(buildCoordinationSnapshot(tasks, [...facts].reverse(), now, scope)).toEqual(replay);
+  // 时间先于版本：较早时间的版本 9 不胜出；同一时间的版本 6 胜出；运行时活动更晚，成为最近进展。
   expect(fromSql.tasks.find(t => t.id === id)).toMatchObject({ holder: 'synthetic-replay', lease: 'active',
-    progressAt: new Date(clock * 1000).toISOString(), progress: { action: 'checkpoint', version: 6 }, activity: { action: 'agent_activity' },
-    selfReport: { text: '同时间戳新版本自报', current: true } });
+    progressAt: new Date(clock * 1000).toISOString(), progress: { action: 'agent_activity' }, activity: { action: 'agent_activity' },
+    selfReport: { text: '同时间戳新版本自报', current: true, version: 6, at } });
+  // 每条投影事实的时间都是毫秒 ISO，不得为空串。
+  for (const row of fromSql.tasks) for (const event of [row.progress, row.activity, row.selfReport, row.acceptance]) {
+    if (event) expect(event.at).toMatch(ISO_MS);
+  }
 });
