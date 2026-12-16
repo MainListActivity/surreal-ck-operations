@@ -19,6 +19,7 @@ import { nodeCloud } from '../node-update-sources.ts';
 import { startSelfUpdate } from './self-update.ts';
 import { startPreviewHost, type PreviewHost } from './preview-host.ts';
 import { createOwnerHttp } from './owner-http.ts';
+import { createCoordHttp } from './coord-http.ts';
 import { remapLegacyRuntimePaths } from './legacy-layout.ts';
 
 installNodeHost();
@@ -184,10 +185,10 @@ try {
     stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, idle: runtimeIdle,
       onSwitched: () => { draining = true; }, log: line => console.log(line) });
   }
-  // 交付预览与老板接口（18777/18778）：sck owner、交付链接与公网隧道都指向这里。
+  // 交付预览、老板接口与协调身份接口（18777/18778）：sck owner、sck coord、交付链接与公网隧道都指向这里。
   if (installed && process.env.SCK_PREVIEW_HOST !== '0') {
     const owner = createOwnerHttp({ home: serviceHome(), company });
-    preview = startPreviewHost({ home: serviceHome(), ownerFetch: owner,
+    preview = startPreviewHost({ home: serviceHome(), ownerFetch: owner, coordFetch: createCoordHttp({ company }),
       statusFetch: async request => (await company()).ops.proofStatus(request) });
   }
   await runtime.recoverFinishedTurns();

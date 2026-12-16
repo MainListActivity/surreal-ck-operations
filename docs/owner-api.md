@@ -74,3 +74,22 @@
 | 登记或更新一个 MCP 主体（仅老板；providers 为允许的员工 provider 列表，enabled=false 即停用） | `sck owner mcp.principal.set '{"sub":"devin-cloud-user","providers":["devin-cloud"],"label":"Devin Cloud","enabled":true}'` |
 | 近 7 天「令牌有效但主体未登记/已停用」的 MCP 尝试（仅老板；按 sub 聚合，最多 20 条） | `sck owner mcp.principal.pending '{}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
+| 签发协调身份（仅老板；一次完成：令牌只写入 `private/coord/<sub>.token`（0600），结果只返回路径） | `sck owner coord.principal.issue '{"sub":"coord-01","label":"协调席","projects":["surreal_ck"],"tasks":[],"roles":[],"capabilities":["read"],"ttlDays":30}'` |
+| 协调身份登记（仅老板；不含令牌） | `sck owner coord.principal.list '{}'` |
+| 撤销协调身份（仅老板；令牌立即失效，登记保留供审计） | `sck owner coord.principal.revoke '{"sub":"coord-01"}'` |
+
+## 协调身份（#2357）
+
+协调身份是公司签发的服务主体：既不是老板登录，也不是员工。令牌以 `sckc_` 开头，明文只在 `private/coord/<sub>.token` 中存在，库里只存摘要。
+协调身份只访问 `/api/coord/*`，够不到 `/api/owner/*`；老板令牌与员工凭证也不能访问 `/api/coord/*`。
+
+`bin/sck coord <sub> <命令> '<JSON>'`（读令牌文件路径、调用本机 HTTP 接口；令牌不打印）。
+
+| 命令 | 说明 |
+|---|---|
+| `coord.whoami` | 查看本身份的范围与能力 |
+| `coord.progress` | 授权范围内任务的阶段、有效负责人（租约有效时）、最后进展与阻塞；`limit` 为 1–100，超出时 `truncated` 为真 |
+| `coord.task` | 单个任务：进度，加执行者最近的提交与阻塞报告（最多 5 条）与验收证据引用（最多 20 条） |
+| `coord.dispatch`、`coord.return`、`coord.unblock`、`coord.takeover` | 需要同名能力；动作本身待 #2355、#2356 验收后开放，在此之前持有能力也只返回 `not_configured` |
+
+越范围的任务与不存在的任务返回同一条 `forbidden`。每次调用（含拒绝与失败）写入审计，actor 为 `coordinator:<sub>`。
