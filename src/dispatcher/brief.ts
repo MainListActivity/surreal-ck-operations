@@ -6,6 +6,7 @@
  * credentials, so restating them only buries the requirement. Pure: the sidecar writes the files.
  */
 import type { ClaimResult, HistoryEntry } from '../contracts.ts';
+import type { OwnerAnswer } from '../outbound-render.ts';
 
 /** Returns that send work back to its author: a reviewer's return and an owner's reject. */
 const RETURNS = new Set(['return', 'owner_reject']);
@@ -32,19 +33,20 @@ const stripHead = (text: string) => text.replace(/^执行端自动收集的工�
  * The owner's answer to the newest block, while no work result has followed it. Before this, an owner reply only put the task back
  * in its phase: the employee was sent the same message again and never read the answer. Pure, over the handover history.
  */
-export function latestAnswer(history: readonly HistoryEntry[] | undefined): { blocker?: string; reply: string } | undefined {
-  let blocker: string | undefined, answer: { blocker?: string; reply: string } | undefined;
+export function latestAnswer(history: readonly HistoryEntry[] | undefined): OwnerAnswer | undefined {
+  let blocker: string | undefined, answer: OwnerAnswer | undefined;
   for (const entry of history ?? []) {
     if (entry.action === 'block') { blocker = stripHead(entry.evidence ?? '') || undefined; answer = undefined; }
     else if (entry.action === 'owner_reply') { const reply = stripHead(entry.evidence ?? ''); answer = reply ? { blocker, reply } : undefined; }
+    else if (entry.action === 'coordination_unblock') { const reply = stripHead(entry.evidence ?? ''); answer = reply ? { blocker, reply, source: 'coordination' } : undefined; }
     else if (ANSWER_CONSUMED.has(entry.action)) { blocker = undefined; answer = undefined; }
   }
   return answer;
 }
 
 /** answer.md: the block and the owner's answer verbatim, for an answer too long to inline and for lanes that only read files. */
-export function answerFile(answer: { blocker?: string; reply: string }): string {
-  return `${answer.blocker ? `## 上一轮受阻\n\n${answer.blocker}\n\n` : ''}## 老板答复\n\n${answer.reply}\n`;
+export function answerFile(answer: OwnerAnswer): string {
+  return `${answer.blocker ? `## 上一轮受阻\n\n${answer.blocker}\n\n` : ''}## ${answer.source === 'coordination' ? '协调席补充' : '老板答复'}\n\n${answer.reply}\n`;
 }
 
 /** Acceptance amendments are appended to the end of a task's context (core.taskAcceptanceAmend). */

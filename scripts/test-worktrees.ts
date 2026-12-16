@@ -56,6 +56,7 @@ try {
     'tests/owner-aging.fork.test.ts', 'tests/story-author.fork.test.ts', 'tests/cinematography.fork.test.ts', 'tests/owner-reassign.fork.test.ts', 'tests/pr-gate.fork.test.ts', 'tests/owner-commands.fork.test.ts',
     // 老板回复受阻任务：经真实接口与 OwnerDesk 事务；会话失去身份后恢复或明确暂时不可用，不把权限失败报成任务不存在（自建隔离库，RUN_SCK_OWNER_REPLY_TESTS）。
     'tests/owner-reply.fork.test.ts',
+    'tests/coordination.test.ts', 'tests/coordination.fork.test.ts',
     // 同一组：令牌过期降为匿名、服务端会话到期（4 秒会话）两种真实服务端行为，并与“任务确实不存在”对照。
     'tests/owner-session-identity.fork.test.ts',
     // #2356 协调席自测裁决：隔离库验证放行、退回、去重、自审与证据边界。
@@ -88,7 +89,7 @@ try {
     'tests/dual-node-lease.fork.test.ts',
     ];
   const test = Bun.spawn([process.execPath, 'test', ...targets], { detached: true, stdout: 'inherit', stderr: 'inherit', env: {
-    ...process.env, SCK_PRODUCT_ENV: '/dev/null', SURREAL_URL: `ws://127.0.0.1:${port}/rpc`, SURREAL_ROOT_USER: 'root', SURREAL_ROOT_PASS: rootPassword,
+    ...process.env, RUN_COORDINATION_FORK_TESTS: '1', SCK_PRODUCT_ENV: '/dev/null', SURREAL_URL: `ws://127.0.0.1:${port}/rpc`, SURREAL_ROOT_USER: 'root', SURREAL_ROOT_PASS: rootPassword,
     // 隔离运行一律连本次自建的 fork：清掉调用方带来的云端地址（例如云端模式下调用的安装脚本）。
     COMPANY_DB_URL: '',
     RUN_SCK_WORKTREE_FORK_TESTS: '1', RUN_SCK_CHANNEL_FORK_TESTS: '1', RUN_SCK_OWNER_AGING_TESTS: '1', RUN_SCK_STORY_AUTHOR_TESTS: '1', RUN_SCK_CINEMATOGRAPHY_TESTS: '1', RUN_SCK_REASSIGN_TESTS: '1', RUN_SCK_PR_GATE_TESTS: '1', RUN_SCK_OWNER_COMMANDS_TESTS: '1', RUN_SCK_NODE_RELEASE_TESTS: '1', RUN_SCK_DUAL_NODE_LEASE_TESTS: '1', RUN_SCK_ARTIFACT_FORK_TESTS: '1', RUN_SCK_TASK_ROUTES_TESTS: '1', RUN_SCK_DB_CONNECTION_TESTS: '1', RUN_SCK_COMPANY_ACCESS_TESTS: '1', RUN_SCK_OWNER_END_TESTS: '1', RUN_SCK_CLOUD_RUNNER_TESTS: '1', RUN_SCK_OWNER_REPLY_TESTS: '1',

@@ -35,6 +35,7 @@ import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { observationRecordId } from './landscape-report.ts';
+import { readCoordinationSnapshot, readCoordinationResolutions, parseCoordinationGrant } from './coordination.ts';
 import type { NodeSteward } from './steward/steward.ts';
 
 export type OwnerVia = string;
@@ -314,6 +315,13 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       return withSessionCheck(ctx.db, () => taskDetail(db, taskId));
     }
     case 'progress': return readProgress(db);
+    case 'coordination.snapshot': return readCoordinationSnapshot(db);
+    case 'coordination.seats.list': {
+      const [seats] = await db.query<[unknown[]]>("SELECT * FROM company_meta WHERE kind = 'coordination_seat' ORDER BY at DESC;");
+      return { seats };
+    }
+    case 'coordination.resolutions.list':
+      return { resolutions: await readCoordinationResolutions(db, new RecordId('task', text(input.taskId, 'taskId'))) };
     case 'task.list': { const [rows] = await db.query<[unknown[]]>('SELECT * FROM task ORDER BY created_at DESC LIMIT 300;'); return { tasks: rows }; }
     case 'task.reassign': return ctx.owner.reassign({ taskId: text(input.taskId, 'taskId'),
       executorRole: optionalText(input.executorRole) as Role | undefined,
@@ -391,7 +399,12 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     // ---- 公司 MCP 主体登记 ----
     // 哪些授权主体可以用公司 MCP 工具、各自允许的员工 provider；默认拒绝。仅老板（HARD_OWNER_ONLY）。
     case 'mcp.principal.list': return { principals: await mcpPrincipalsOf(db) };
-    case 'mcp.principal.set': return { principals: await mcpPrincipalUpsert(db, parseMcpPrincipal(input)) };
+    case 'mcp.principal.set': {
+      const scope = input.coordination;
+      if (scope !== undefined && (!scope || typeof scope !== 'object' || Array.isArray(scope))) throw new CompanyError('invalid', 'coordination 必须为对象');
+      const grant = scope === undefined ? undefined : parseCoordinationGrant({ ...(scope as Record<string, unknown>), subject: input.sub, enabled: input.enabled });
+      return { principals: await mcpPrincipalUpsert(db, parseMcpPrincipal(input), grant, a) };
+    }
     case 'mcp.principal.pending': return { pending: await mcpPendingPrincipals(db) };
     case 'mcp.budget.set': return mcpBudgetSet(db, input);
 

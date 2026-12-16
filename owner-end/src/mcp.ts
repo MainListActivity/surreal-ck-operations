@@ -32,6 +32,8 @@ import type { Config } from './env.ts';
 import { enqueueJob, jobFailure, readJob, waitForJob, type JobRecord } from './jobs.ts';
 import { isRecord } from './rows.ts';
 import { runOwnerApi } from './commands.ts';
+import { CoordinationDesk, UNBLOCK_REASONS } from '../../src/coordination.ts';
+import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 
 /** 公司 MCP 白名单（唯一权威在 src/mcp-ops.ts，owner-api 的 mcp.budget.set 也要用它）：company_ops 只允许这几个只读运维命令。 */
 export { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
@@ -354,10 +356,12 @@ interface ToolContext {
 }
 
 /** 登记主体：未登记或 enabled=false 即拒绝（令牌有效，工具禁用）；每次调用重读，停用立即生效。 */
-async function principalOf(ctx: ToolContext): Promise<McpPrincipal> {
+async function principalOf(ctx: ToolContext, coordination = false): Promise<McpPrincipal> {
   const principals = await mcpPrincipalsOf(ctx.db);
   const principal = principals.find((item) => item.sub === ctx.token.sub);
   if (!principal || !principal.enabled) throw forbidden('该主体没有登记或已停用');
+  const dedicated = principal.providers.length === 1 && principal.providers[0] === 'company-coordinator';
+  if (coordination ? !dedicated : principal.providers.includes('company-coordinator')) throw forbidden('该身份只能使用已授权的协调工具');
   if (principal.providers.includes(DOT_PROVIDER) && (principal.providers.length !== 1 || principals.filter(p=>p.enabled && p.providers.includes(DOT_PROVIDER)).length !== 1)) throw forbidden('Dot 须使用专属主体');
   return principal;
 }
@@ -504,6 +508,42 @@ function buildServer(ctx: ToolContext): McpServer {
       instructions: '读用 task_current / task_context / company_landscape / company_job；交卷用 task_submit（执行阶段）、task_review（复核阶段）、task_block（受阻）；只读运维用 company_ops。需要任务的工具要求任务派给你（员工 provider 在你主体的 providers 内）且租约未过期。',
     },
   );
+
+  // #2355 领域工具；正式身份签发与范围授权由 #2357 的公司工具配置。
+  // 不复用老板会话，不扩充普通员工的 owner-api 权限。
+  const coordinationKey = z.string().min(1).max(128);
+  const coordinationTools = [
+    { name: 'coordination_progress', input: z.object({}).strict(), description: '读取授权范围内事实进度；活动、自报、独立验收分开，无记录为未知。' },
+    { name: 'coordination_seat', input: z.object({ seat: coordinationKey }).strict(), description: '读取当前协调会话和可复用交接，换会话前先读修订号。' },
+    { name: 'coordination_takeover', input: z.object({ seat: coordinationKey, session: coordinationKey,
+      expectedRevision: z.number().int().nonnegative(), handoff: z.string().min(1).max(8000), requestKey: coordinationKey }).strict(),
+      description: 'CAS 登记或交接协调席；不改员工租约，不中断在途执行。' },
+    { name: 'coordination_unblock', input: z.object({ taskId: coordinationKey, seat: coordinationKey, session: coordinationKey,
+      seatRevision: z.number().int().nonnegative(), expectedVersion: z.number().int().nonnegative(), reason: z.enum(UNBLOCK_REASONS).default('unknown'),
+      explanation: z.string().min(1).max(4000), supplement: z.string().min(1).max(8000),
+      references: z.array(z.string().min(1).max(500)).max(20).default([]), verification: coordinationKey.optional(), requestKey: coordinationKey }).strict(),
+      description: '授权内原子恢复真实阻塞并留痕；不代生产批准、高影响操作或独立 QA。无已核验模型依据时分类为 unknown。' },
+    { name: 'coordination_resolutions', input: z.object({ taskId: coordinationKey }).strict(), description: '只读实际成功解阻记录（含已完工任务），不生成模型推断的复盘。' },
+  ] as const;
+  for (const tool of coordinationTools) {
+    server.registerTool(tool.name, { description: tool.description,
+      inputSchema: tool.input,
+    }, guard<Record<string, unknown>>(ctx, `mcp.${tool.name}`, async args => {
+      await principalOf(ctx, true);
+      const desk = new CoordinationDesk(ctx.db, ctx.token.sub);
+      let value: unknown;
+      if (tool.name === 'coordination_progress') value = await desk.snapshot();
+      else if (tool.name === 'coordination_seat') value = await desk.seat(String(args.seat ?? ''));
+      else if (tool.name === 'coordination_takeover') value = await desk.takeover(args);
+      else if (tool.name === 'coordination_resolutions') value = { resolutions: await desk.resolutions(String(args.taskId ?? '')) };
+      else {
+        value = await desk.unblock(args);
+        await new OutboundMessageStore(ctx.db).refreshDrafts(String(args.taskId).replace(/^task:/, '')).catch(() => undefined);
+      }
+      return { actor: ctx.token.sub,
+        ...(typeof args.taskId === 'string' ? { task: args.taskId.replace(/^task:/, '') } : {}), value };
+    }));
+  }
 
   server.registerTool(
     'company_landscape',

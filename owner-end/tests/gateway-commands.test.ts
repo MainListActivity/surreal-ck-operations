@@ -448,7 +448,8 @@ describe('员工调用的命令守卫与审计', () => {
     const deps = { ...depsWith(fakeSessions(owner.db)), cfg: testConfig({ IDP_TENANT_ID: '46aa29a6-9ee8-4052-bccd-7923f98220d7' }) };
     const result = await runCommand(deps, ownerCaller, 'guard.list', {}) as Record<string, unknown>;
     expect(result.hardOwnerOnly).toEqual(['guard.*', 'agent.*', 'owner.login.*', 'owner.settings.*', 'def.*', 'db.write', 'mcp.*', 'docs.*']);
-    expect(result.ownerOnlyForAgents).toEqual(['ops.job.list', 'audit.list', ...ITERATION_COMMANDS, ...LIFECYCLE_COMMANDS]);
+    expect(result.ownerOnlyForAgents).toEqual(['ops.job.list', 'audit.list',
+      'coordination.snapshot', 'coordination.seats.list', 'coordination.resolutions.list', ...ITERATION_COMMANDS, ...LIFECYCLE_COMMANDS]);
     expect(result.lockedTargets).toMatchObject({
       companyTenantId: '46aa29a6-9ee8-4052-bccd-7923f98220d7',
       companyHost: 'company.maplayer.top',
@@ -497,6 +498,15 @@ describe('命令目录（cmd.catalog）与员工的任务范围', () => {
       await expect(runCommand(depsWith(fakeSessions(gateway.db)), agentCaller, command, { messageId: 'm1', taskId: 't1' })).rejects.toThrow();
     }
     expect(gateway.calls.some(call => call.sql.startsWith('UPDATE $msg'))).toBe(false);
+  });
+
+  test('老板端协调事实视图不能被普通员工经租约借道读取', async () => {
+    for (const command of ['coordination.snapshot', 'coordination.seats.list', 'coordination.resolutions.list']) {
+      const gateway = agentGateway({ identity: IDENTITY_ALICE, task: VALID_LEASE });
+      await expect(runCommand(depsWith(fakeSessions(gateway.db)), agentCaller, command, { taskId: 't1' }))
+        .rejects.toMatchObject({ code: 'forbidden' });
+      expect(gateway.calls.some(call => call.sql.includes("kind = 'coordination_"))).toBe(false);
+    }
   });
 
 });

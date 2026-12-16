@@ -21,6 +21,7 @@ export const HARD_OWNER_ONLY: readonly string[] = ['guard.*', 'agent.*', 'owner.
 
 /** 老板接口（owner-api.ts）的全部命令。运行器与自动化不能直接调用；tests/command-guard.test.ts 核对它与 owner-api.ts 一致。 */
 export const OWNER_API_COMMANDS: readonly string[] = [
+  'coordination.snapshot', 'coordination.seats.list', 'coordination.resolutions.list',
   'approve', 'audit.list', 'board.snapshot', 'brief', 'decide', 'def.disable', 'def.enable', 'def.ensure', 'def.list', 'direction.add',
   'fault.grant', 'inbox', 'instruct', 'landscape.get', 'mcp.budget.set', 'mcp.principal.list', 'mcp.principal.pending', 'mcp.principal.set', 'message.draft', 'message.edit', 'message.edit_rendered', 'message.chains', 'message.hold', 'message.list', 'message.plan', 'message.records', 'message.release', 'message.send',
   'note.activate', 'note.add', 'note.consolidate', 'note.consolidation.undo', 'note.consolidations', 'note.edit', 'note.list', 'note.pin', 'note.preview', 'note.remove', 'notice.list',

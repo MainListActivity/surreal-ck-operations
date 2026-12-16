@@ -36,7 +36,7 @@ export interface PromptTask {
 }
 
 /** 一次受阻与老板的答复。 */
-export interface OwnerAnswer { blocker?: string; reply: string }
+export interface OwnerAnswer { blocker?: string; reply: string; source?: 'coordination' }
 
 /** 答复内联进消息的上限；更长的指向 answer.md（执行端领取时落盘，云端与网页通道内联）。 */
 export const ANSWER_LIMIT = 2000;
@@ -45,8 +45,10 @@ const clip = (text: string, max: number) => text.length > max ? `${text.slice(0,
 export function answerLead(answer: OwnerAnswer | undefined): string | undefined {
   const reply = answer?.reply.trim();
   if (!reply) return undefined;
+  const who = answer?.source === 'coordination' ? '协调席补充' : '老板答复';
   return [answer!.blocker?.trim() ? `上一轮你报告受阻：${clip(answer!.blocker.trim().replace(/\s+/g, ' '), 300)}` : '上一轮你报告受阻。',
-    reply.length <= ANSWER_LIMIT ? `老板答复：\n${reply}` : '老板已答复，答复较长，全文在 answer.md，先读。', '按答复接着做。'].join('\n');
+    reply.length <= ANSWER_LIMIT ? `${who}：\n${reply}`
+      : answer?.source === 'coordination' ? '协调席补充较长，全文在 answer.md，先读。' : '老板已答复，答复较长，全文在 answer.md，先读。', '按答复接着做。'].join('\n');
 }
 
 /**

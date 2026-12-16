@@ -29,6 +29,9 @@
 | 任务详情/审计/消息记录 | `sck owner task.detail '{"taskId":"t1"}'` |
 | 列出任务 | `sck owner task.list '{}'` |
 | 目标进度 | `sck owner progress '{}'`（每条任务链的完成情况、预计剩余时间、缺陷与修复方案） |
+| 协调事实进度（老板只读；活动、自报、独立验收分列，无事实为未知） | `sck owner coordination.snapshot '{}'` |
+| 协调席当前会话与交接（老板只读；接管不触及员工租约） | `sck owner coordination.seats.list '{}'` |
+| 实际解阻复盘（含完工任务；不补写推断记录） | `sck owner coordination.resolutions.list '{"taskId":"t1"}'` |
 | 改派 | `sck owner task.reassign '{"taskId":"t1","executorRole":"engineering","reviewerRole":"qa","note":"换人"}'` |
 | 作废 | `sck owner task.void '{"taskId":"t1","note":"重复"}'` |
 | 撤销租约 | `sck owner task.revoke '{"taskId":"t1","note":"终止在途"}'` |
@@ -74,3 +77,15 @@
 | 登记或更新一个 MCP 主体（仅老板；providers 为允许的员工 provider 列表，enabled=false 即停用） | `sck owner mcp.principal.set '{"sub":"devin-cloud-user","providers":["devin-cloud"],"label":"Devin Cloud","enabled":true}'` |
 | 近 7 天「令牌有效但主体未登记/已停用」的 MCP 尝试（仅老板；按 sub 聚合，最多 20 条） | `sck owner mcp.principal.pending '{}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
+
+## 协调席工具契约（#2355 / #2357 集成）
+老板页面始终仅由老板访问。协调主体经公司 MCP 验签后，只能读取服务端显式授予的项目/任务和岗位范围，不使用老板令牌或老板登录会话。
+身份签发由 #2357 负责；其签发流程可调用现有 `mcp.principal.set`，以 `providers: ["company-coordinator"]` 和 `coordination: { projects: ["project-id"], tasks: [], roles: ["engineering"] }` 一次事务完成主体登记和本单范围绑定。项目与任务为并集，岗位为额外必要条件；无通配、无全公司默认权限。`enabled: false` 或移除协调范围时，同一事务撤销授权。不得设计分阶段人工放行或逐动作找老板确认。
+本单工具：
+- `coordination_progress`：事实快照，验收比例只表示有独立验收事实的任务数量比例；任务自身完成百分比始终未知。只读活动摘要，不读取员工调试会话。
+- `coordination_seat`：传 `seat`，返回当前席位与最近 25 次交接（同一签发主体跨会话复用）。
+- `coordination_takeover`：传 `seat`、`session`、`expectedRevision`、`handoff`、`requestKey`；初始修订为 0。成功后修订加一。先读交接再接管；旧修订及旧会话重放不得覆盖新席位。员工任务和租约不受影响。
+- `coordination_unblock`：传 `taskId`、`seat`、`session`、`seatRevision`、`expectedVersion`、`reason`、`explanation`、`supplement`、`references`、`requestKey`；`reason` 为 `missing_tool`、`unclear_context`、`verified_model_limit` 或 `unknown`。仅恢复当前版本有真实阻塞审计、无有效员工租约且非保留关口的任务。分类为模型能力不足时，`verification` 必须引用同任务/版本且服务端已核验的机器证据，其 `source.coordination_reason` 为 `model_capability`；普通自报或无此证据时拒绝该分类，不自动归罪模型。
+- `coordination_resolutions`：传 `taskId`，只读实际成功解阻记录；完工后仍可复盘。
+本次具体补充与任务状态、阻塞审计引用在同一事务落库，后续消息标为“协调席补充”，不冒充老板答复。原审批、独立验收、发布/高影响保护保持不变。#2356 的报告裁决和 #2357 的身份签发、派工/退回工具不在本单冒充实现；完整自主协调闭环由其调用这些领域接口集成。
+验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。

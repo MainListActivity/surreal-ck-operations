@@ -241,7 +241,7 @@ run('空库上 company-migrate 应用全部 schema 到 CLOUD_SCHEMA_VERSION；�
 
   // 101 历史 DEFINE 中，052/060/062 之后只剩 62 个当前索引；已退役的 39 个不重建。
   expect(secondLines.filter(l => l.includes('phase=preflight') && l.includes('status=skip_match'))).toHaveLength(62);
-  expect(secondLines).toContain('migration status=current_schema_verified_readonly verified_indexes=62 required_tables=22 mutation_statements=0');
+  expect(secondLines).toContain('migration status=current_schema_verified_readonly verified_indexes=62 required_tables=23 mutation_statements=0');
   expect(secondLines.filter(l => l.startsWith('migration file=')).every(l => l.includes('phase=preflight'))).toBe(true);
   const [sentinel, legacyIndexes] = await admin.query<[string,Record<string,string>]>(
     'SELECT VALUE value FROM ONLY goal:preserve; RETURN (INFO FOR TABLE goal).indexes;');
