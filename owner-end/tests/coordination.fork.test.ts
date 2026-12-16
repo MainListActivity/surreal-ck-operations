@@ -183,7 +183,7 @@ run('AC3/4：真实阻塞原子恢复且重复不多写，下一棒读具体补�
   await expect(desk.unblock({ ...input, supplement: '同键篡改正文' })).rejects.toMatchObject({ code: 'conflict' });
   const prompt = await new OutboundMessageStore(company.db).promptTask(id);
   expect(prompt.answer?.reply).toBe(input.supplement);
-  expect(prompt.answer?.source).toBe('coordination');
+  expect(prompt.answer?.source).toBe('coordinator');
   await company.db.query("UPDATE $task SET state = 'done', version = 5;", { task: new RecordId('task', id) });
   expect(await desk.resolutions(id)).toHaveLength(1);
   await expect(desk.unblock(unblock(id, { seatRevision: 3, expectedVersion: 5 }))).rejects.toMatchObject({ code: 'conflict' });
