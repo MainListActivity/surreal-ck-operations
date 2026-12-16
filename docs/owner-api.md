@@ -88,4 +88,4 @@
 - `coordination_unblock`：传 `taskId`、`seat`、`session`、`seatRevision`、`expectedVersion`、`reason`、`explanation`、`supplement`、`references`、`requestKey`；`reason` 为 `missing_tool`、`unclear_context`、`verified_model_limit` 或 `unknown`。仅恢复当前版本有真实阻塞审计、无有效员工租约且非保留关口的任务。分类为模型能力不足时，`verification` 必须引用同任务/版本且服务端已核验的机器证据，其 `source.coordination_reason` 为 `model_capability`；普通自报或无此证据时拒绝该分类，不自动归罪模型。
 - `coordination_resolutions`：传 `taskId`，只读实际成功解阻记录；完工后仍可复盘。
 本次具体补充与任务状态、阻塞审计引用在同一事务落库，后续消息标为“协调席补充”，不冒充老板答复。原审批、独立验收、发布/高影响保护保持不变。#2356 的报告裁决和 #2357 的身份签发、派工/退回工具不在本单冒充实现；完整自主协调闭环由其调用这些领域接口集成。
-验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。
+验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。

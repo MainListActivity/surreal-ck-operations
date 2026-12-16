@@ -3,12 +3,12 @@ import { homedir, tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
-import { CompanyDatabase } from '../src/database.ts';
-import { CoordinationDesk, coordinationRecord, readCoordinationSnapshot } from '../src/coordination.ts';
-import { OutboundMessageStore } from '../src/outbound-messages.ts';
-import { mcpPrincipalUpsert } from '../src/mcp-principals.ts';
-import { handleCompanyMcp } from '../owner-end/src/mcp.ts';
-import { keyFixture, signToken, testConfig, type KeyFixture } from '../owner-end/tests/_support.ts';
+import { CompanyDatabase } from '../../src/database.ts';
+import { CoordinationDesk, coordinationRecord, readCoordinationSnapshot } from '../../src/coordination.ts';
+import { OutboundMessageStore } from '../../src/outbound-messages.ts';
+import { mcpPrincipalUpsert } from '../../src/mcp-principals.ts';
+import { handleCompanyMcp } from '../src/mcp.ts';
+import { keyFixture, signToken, testConfig, type KeyFixture } from './_support.ts';
 
 const run = test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS !== '1');
 let server: ReturnType<typeof Bun.spawn>, company: CompanyDatabase, desk: CoordinationDesk;
