@@ -60,6 +60,13 @@ test('tool wiring names sidecar tools missing from dispatch and test lists namin
   expect(wiringProblems(root)).toContain('sidecar 分发了未列入工具表的工具：beta');
 });
 
+test('company_tool dispatched through the native lease path is not flagged as unwired', () => {
+  const root = repo('1.0.0');
+  write(root, 'src/runner/sidecar.ts', 'const BASE_TOOLS = [\n  "alpha",\n  "company_tool",\n];\nswitch (x) { case "alpha": break; }\nif (tool === "company_tool") { reply(); }');
+  write(root, 'package.json', JSON.stringify({ version: '1.0.0', scripts: {} }));
+  expect(wiringProblems(root)).toEqual([]);
+});
+
 test('the sidecar tool table is read from the text, never by importing the employee sidecar', () => {
   expect(sidecarToolTable('const BASE_TOOLS = ["get_context", "heartbeat"];\nconst X = ["not_a_tool"];')).toEqual(['get_context', 'heartbeat']);
   expect(sidecarToolTable('no table here')).toEqual([]);
