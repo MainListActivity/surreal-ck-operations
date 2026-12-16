@@ -259,7 +259,11 @@ export function App() {
 
   // 登录期间只建一次实时连接；切换菜单、刷新当前页都复用它。
   const signedIn = session.kind === 'in';
-  useEffect(() => (signedIn ? holdLive() : undefined), [signedIn]);
+  useEffect(() => (signedIn ? holdLive((message) => {
+    // 令牌能本地解码不代表已通过公司库授权；保留会话，允许用户重试或主动退出。
+    resetShared();
+    setSession({ kind: 'error', message });
+  }) : undefined), [signedIn]);
 
   const setDraft = useCallback((messageId: string, value: string) => setDrafts(d => withDraft(d, messageId, value)), []);
   const dropDraft = useCallback((messageId: string) => setDrafts(d => withoutDraft(d, messageId)), []);

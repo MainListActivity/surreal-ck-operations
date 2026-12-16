@@ -5,14 +5,14 @@
  * - 大盘与看板用共享核心在浏览器里计算，结果过一次 JSON 序列化，和原 HTTP 接口的形状逐字段一致。
  * 本地设计模式（demo/server.ts）把本模块替换为 demo/source.ts，不连接任何数据库。
  */
-import { AuthenticationError, InvalidSessionError, NotAllowedError, RecordId, Surreal, Table } from 'surrealdb';
+import { AuthenticationError, InvalidSessionError, NotAllowedError, RecordId, Surreal, Table, ThrownError } from 'surrealdb';
 import { readBoard } from '../../../src/board.ts';
 import type { Requirement } from '../../../src/iteration/requirements.ts';
 import { readMessageChains, type MessageChain } from '../../../src/message-chain.ts';
 import { readRuntimeDashboard, type HostMetrics, type RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
 import { BACKEND_OWNER_COMMANDS } from '../command-routing.ts';
 import { LIVE_TABLES } from '../live-tables.ts';
-import { accessToken, currentSession, loadConfig, refreshSession } from './auth.ts';
+import { accessToken, clearConfigCache, currentSession, loadConfig, refreshSession } from './auth.ts';
 import { SessionKeeper } from './session-keeper.ts';
 import type { OwnerBoard } from './types.ts';
 
@@ -22,13 +22,13 @@ export interface LiveHandlers {
   change(tables: string[]): void;
   state(state: LiveState): void;
   unauthorized(): void;
-  /** 首次建立失败（不含 SDK 自动重连期间）；调用方关闭后按退避重新打开。 */
-  failed(): void;
+  /** 明确拒绝老板身份时停止重连、提示切换账号；其余首次建立失败按退避重新打开。 */
+  failed(accessDenied?: string): void;
 }
 
 /** 数据读取失败的分类：unauthorized 走重新登录，network 显示连接问题，其余显示原因。 */
 export class SourceError extends Error {
-  constructor(readonly code: 'unauthorized' | 'network' | 'unavailable', message = '') {
+  constructor(readonly code: 'unauthorized' | 'forbidden' | 'network' | 'unavailable', message = '') {
     super(message);
   }
 }
@@ -110,9 +110,27 @@ export function isAuthFailure(error: unknown): boolean {
   return error instanceof NotAllowedError && (error.isTokenExpired || error.isInvalidAuth);
 }
 
+/**
+ * 只识别建连阶段 055 AUTHENTICATE 的明确拒绝。业务 THROW、表权限和网络错误不能
+ * 清空登录态；也不能把库返回的其它原文、地址或令牌交给页面。
+ */
+export function ownerAdmissionError(error: unknown): SourceError | undefined {
+  if (!(error instanceof ThrownError)) return undefined;
+  if (error.message === 'An error occurred: 老板身份不在部署名单内') {
+    return new SourceError('forbidden', '当前账号未获老板端授权，请核对登录账号和部署名单。');
+  }
+  if (error.message === 'An error occurred: 令牌签发方不属于公司库') {
+    return new SourceError('forbidden', '登录签发方与公司库配置不一致，请核对登录配置。');
+  }
+  return undefined;
+}
+
 async function open(channel: DbChannel): Promise<Surreal> {
   const cfg = await loadConfig();
-  if (!cfg.db) throw new SourceError('unavailable', '登录配置缺少公司库地址');
+  if (!cfg.db?.url || !cfg.db.namespace || !cfg.db.database) {
+    clearConfigCache();
+    throw new SourceError('unavailable', '登录配置缺少公司库地址或库名');
+  }
   const db = new Surreal({ streaming: false, pingInterval: PING_INTERVAL_MS, pongTimeout: PONG_TIMEOUT_MS });
   rejected = false;
   const session = new SessionKeeper(async () => {
@@ -122,17 +140,23 @@ async function open(channel: DbChannel): Promise<Surreal> {
   });
   db.subscribe('connected', () => session.authenticated());
   try {
-    await db.connect(cfg.db.url, {
+    // SDK 在首次握手前也会无限重连；共享首读不能一直等在同一个未决 Promise。
+    await withTimeout(db.connect(cfg.db.url, {
       namespace: cfg.db.namespace,
       database: cfg.db.database,
       // 每次建会话、续期、断线重连都会重新取令牌；auth.ts 负责用 refresh_token 续期。
       authentication: token,
       expiryMargin: 30,
       reconnect: { enabled: true, attempts: -1, retryDelay: 1000, retryDelayMax: 30_000 },
-    });
+    }), READ_TIMEOUT_MS, '连接公司库超时，请稍后重试');
   } catch (error) {
     await db.close().catch(() => undefined);
-    throw error;
+    const denied = ownerAdmissionError(error);
+    if (denied) throw denied;
+    if (isAuthFailure(error)) throw error;
+    // 启动失败后下次从同源重新取公开配置，避免继续复用本标签页里失效的旧地址。
+    clearConfigCache();
+    throw error instanceof SourceError ? error : new SourceError('network', '公司库连接或身份校验失败，请稍后重试');
   }
   session.authenticated();
   channel.keeper = session;
@@ -436,7 +460,7 @@ export function openLive(handlers: LiveHandlers): () => void {
     if (closed) return;
     handlers.state('offline');
     if (isAuthFailure(error)) handlers.unauthorized();
-    else handlers.failed();
+    else handlers.failed(error instanceof SourceError && error.code === 'forbidden' ? error.message : undefined);
   };
 
   void (async () => {
