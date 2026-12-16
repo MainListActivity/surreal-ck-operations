@@ -28,7 +28,7 @@ export const runProcess: Runner = (cmd, args, opts) => new Promise(resolve => {
 
 const SOURCE = /^(src|scripts)\//;
 /** Sidecar tools answered through its own lease path instead of a dispatch `case`. */
-const SIDECAR_NATIVE = new Set(['claim_next', 'heartbeat']);
+const SIDECAR_NATIVE = new Set(['claim_next', 'heartbeat', 'company_tool']);
 const SIDECAR = 'src/runner/sidecar.ts';
 
 const version = (text: string | undefined): string | undefined => {
