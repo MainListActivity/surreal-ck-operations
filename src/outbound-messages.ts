@@ -132,7 +132,7 @@ export class OutboundMessageStore {
     const [rows] = await this.db.query<[Array<{ title?: string; context?: string; requirement?: string; resources?: string; acceptance_text?: string }>]>(
       'SELECT title, context, requirement, resources, acceptance_text FROM $task;', { task: this.task(taskId) });
     const row = rows?.[0];
-    // 老板对上次受阻的答复：只要还没有新的工作结果跟上，就随下一条消息带给员工。
+    // 老板（或协调席）对上次受阻的答复：只要还没有新的工作结果跟上，就随下一条消息带给员工，并标明来源。
     const [events] = await this.db.query<[Array<{ action: string; evidence?: unknown; at: unknown }>]>(
       `SELECT action, evidence, at FROM audit WHERE task = $task AND action IN ['block', 'owner_reply', 'coordination_unblock', 'submit', 'owner_submit', 'return', 'accept', 'owner_reject', 'owner_approve']
         ORDER BY at DESC LIMIT 8;`, { task: this.task(taskId) });

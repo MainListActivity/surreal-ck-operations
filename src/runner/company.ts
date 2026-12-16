@@ -47,6 +47,8 @@ export interface Company {
   opsRepo: string;
   ops: import("../ops/broker").OpsBroker;
   messages: OutboundMessageStore;
+  /** 协调退回后回收任务工作树（与员工退回同一事件点）；没有工作树配置时为空操作。 */
+  reclaimWorktree?: (treeId: string) => Promise<unknown>;
   steward?: NodeSteward;
   /** Absolute path of the sck CLI, as the dispatcher resolves it. */
   sckBin: string;
@@ -395,6 +397,7 @@ export function company(): Promise<Company> {
       log: message => console.log(message),
     }) : undefined;
     return readyCompany={ routineSweep, runtime: paseo, native: runtimeOptions?.native, runnerId: runtimeOptions?.runner?.id, nodeId, runnerVersion: async () => runtimeOptions?.release?.version ?? "dev", runnerSha: runtimeOptions?.release?.sha ?? "dev", messages, steward, db, owner, workforce, dispatcher, core, sidecar, opsRepo, ops, sckBin, opsJobs,
+      reclaimWorktree: (treeId: string) => core.worktrees?.reclaimEvent(treeId, 'return') ?? Promise.resolve(),
       get paseo(){ return currentHost(); } };
   })();
   boot.catch(() => { boot = undefined; }); // a failed boot must not poison later calls

@@ -219,3 +219,80 @@ test.skipIf(!existsSync('/usr/bin/python3'))('owner posts the command to SCK_PRE
     server.stop(true);
   }
 });
+
+test('coord without a subcommand prints usage and exits 2', () => {
+  const w = world({});
+  const r = run(['coord'], w);
+  expect(r.code).toBe(2);
+  expect(r.err).toContain('usage');
+});
+
+test('coord refuses a name that could leave private/coord with exit 2, before any token is read', () => {
+  const w = world({});
+  const r = run(['coord', '../owner-token', 'coord.whoami', '{}'], w);
+  expect(r.code).toBe(2);
+  expect(r.err).toContain('coordinator name');
+});
+
+test('coord refuses a command that could change the request path, with exit 2, before any token is read', () => {
+  const w = world({});
+  const r = run(['coord', 'coord-01', '../owner/task.list', '{}'], w);
+  expect(r.code).toBe(2);
+  expect(r.err).toContain('coordinator command');
+});
+
+test('coord without a readable private/coord/<name>.token is refused with exit 1', () => {
+  const w = world({});
+  const r = run(['coord', 'coord-01', 'coord.whoami', '{}'], w);
+  expect(r.code).toBe(1);
+  expect(r.err).toContain('coordinator token missing');
+});
+
+test.skipIf(!existsSync('/usr/bin/python3'))('coord posts with its own token from private/coord and never sends the owner token', async () => {
+  const seen: Array<{ method: string; path: string; auth: string | null; body: unknown }> = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    async fetch(request) {
+      seen.push({ method: request.method, path: new URL(request.url).pathname, auth: request.headers.get('authorization'), body: await request.json() });
+      return Response.json({ ok: true, taskId: 'task-1' });
+    },
+  });
+  try {
+    const w = world({});
+    const coordToken = `sckc_${'a'.repeat(64)}`;
+    mkdirSync(join(w.service, 'private', 'coord'), { recursive: true });
+    writeFileSync(join(w.service, 'private', 'coord', 'coord-01.token'), `${coordToken}\n`);
+    writeFileSync(join(w.service, 'private', 'owner-token'), 'owner-secret-token\n');
+    writeFileSync(join(w.service, 'private', 'service.env'), `SCK_PREVIEW_PORT=${server.port}\n`);
+    const child = Bun.spawn(['sh', SCK, 'coord', 'coord-01', 'coord.task', '{"taskId":"task-1"}'], { env: envFor(w), stdout: 'pipe', stderr: 'pipe' });
+    const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited).toBe(0);
+    expect(JSON.parse(out)).toEqual({ ok: true, taskId: 'task-1' });
+    expect(`${out}${err}`).not.toContain(coordToken);
+    expect(`${out}${err}`).not.toContain('owner-secret-token');
+    expect(seen).toEqual([{ method: 'POST', path: '/api/coord/coord.task', auth: `Bearer ${coordToken}`, body: { taskId: 'task-1', command: 'coord.task' } }]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test.skipIf(!existsSync('/usr/bin/python3'))('a coordinator refusal is printed as the API answer and exits 1', async () => {
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch: () => Response.json({ error: '任务不在该协调身份的授权范围内', code: 'forbidden' }, { status: 403 }),
+  });
+  try {
+    const w = world({});
+    mkdirSync(join(w.service, 'private', 'coord'), { recursive: true });
+    writeFileSync(join(w.service, 'private', 'coord', 'coord-01.token'), `sckc_${'b'.repeat(64)}\n`);
+    writeFileSync(join(w.service, 'private', 'service.env'), `SCK_PREVIEW_PORT=${server.port}\n`);
+    const child = Bun.spawn(['sh', SCK, 'coord', 'coord-01', 'coord.task', '{"taskId":"t-9"}'], { env: envFor(w), stdout: 'pipe', stderr: 'pipe' });
+    const [out] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited).toBe(1);
+    expect(JSON.parse(out)).toMatchObject({ code: 'forbidden' });
+  } finally {
+    server.stop(true);
+  }
+});
