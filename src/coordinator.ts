@@ -39,6 +39,8 @@ export interface CoordPrincipal {
   issued_by: string;
   enabled: boolean;
   revoked_at?: string;
+  /** 库内令牌摘要（只在鉴权结果里带上，供写动作事务内复核凭证仍有效；whoami 与登记清单不输出）。 */
+  digest?: string;
 }
 
 /** 库内记录：对外视图加令牌摘要。 */
@@ -211,7 +213,7 @@ export async function authenticateCoord(db: Surreal, token: string | undefined, 
   if (!stored) return { ok: false, reason: '协调凭证无效' };
   if (!stored.enabled) return { ok: false, reason: '协调凭证已撤销', sub: stored.sub };
   if (Date.parse(stored.expires_at) <= now.getTime()) return { ok: false, reason: '协调凭证已过期', sub: stored.sub };
-  return { ok: true, principal: publicOf(stored) };
+  return { ok: true, principal: { ...publicOf(stored), digest: stored.digest } };
 }
 
 export interface CoordTaskFacts {
@@ -243,10 +245,11 @@ export const COORD_COMMANDS: Readonly<Record<string, CoordCommand>> = {
   'coord.whoami': { taskBound: false },
   'coord.progress': { capability: 'read', taskBound: false },
   'coord.task': { capability: 'read', taskBound: true },
+  'coord.seat': { capability: 'takeover', taskBound: false },
   'coord.dispatch': { capability: 'dispatch', taskBound: true },
   'coord.return': { capability: 'return', taskBound: true },
   'coord.unblock': { capability: 'unblock', taskBound: true },
-  'coord.takeover': { capability: 'takeover', taskBound: true },
+  'coord.takeover': { capability: 'takeover', taskBound: false },
 };
 
 /** 不读任务的判定：命令在白名单内，且主体持有它需要的能力。任务范围由调用方读出任务后核对。 */

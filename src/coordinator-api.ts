@@ -1,11 +1,12 @@
 /**
  * 协调身份的命令（#2357）：读进度与报告，按授权范围与能力判定。每次调用（含拒绝与失败）都写一条 ops_audit，
- * 记真实调用身份 coordinator:<sub>、命令与任务；参数与结果只存摘要。写动作（派工、返工、解阻、接管）先核对能力
- * 与任务范围；动作本身待 #2355/#2356 验收后开放，在此之前返回 not_configured。
+ * 记真实调用身份 coordinator:<sub>、命令与任务；参数与结果只存摘要。写动作（派工、退回、解阻、接管）同样先核对能力
+ * 与任务范围，再在事务内复核凭证、范围与版本，记任务 audit 并写本条 ops_audit。
  */
 import { RecordId, type Surreal } from 'surrealdb';
-import { audit } from './command-guard.ts';
+import { audit, guardRowsOf, HARD_OWNER_ONLY, matchesCommand, protectedOwnerOnlyOf } from './command-guard.ts';
 import { coordInScope, judgeCoord, type CoordPrincipal, type CoordScope } from './coordinator.ts';
+import { coordDispatch, coordReturn, coordTakeover, coordUnblock, readCoordSeat } from './coordinator-actions.ts';
 import { CompanyError } from './core-errors.ts';
 import { clip, redactText } from './ops/redact.ts';
 
@@ -124,7 +125,7 @@ async function scopedTask(db: Surreal, principal: CoordPrincipal, id: string): P
   return row;
 }
 
-/** 任务详情：进度行，加执行者提交的报告（最近 5 条）与验收证据引用（最近 20 条）。 */
+/** 任务详情：进度行，加执行者提交的报告（最近 5 条）、验收证据引用（最近 20 条）与协调身份自己的动作（最近 20 条）。 */
 async function taskDetailOf(db: Surreal, row: TaskRow, id: string, now: Date) {
   const task = new RecordId('task', id);
   const [reports] = await db.query<[Array<{ at?: unknown; action?: unknown; actor?: unknown; evidence?: unknown }>]>(
@@ -132,6 +133,9 @@ async function taskDetailOf(db: Surreal, row: TaskRow, id: string, now: Date) {
     { task });
   const [proofs] = await db.query<[Array<Record<string, unknown>>]>(
     'SELECT at, ac_id, kind, evidence_type, verifier, verified, sha, environment, source FROM acceptance_evidence WHERE task = $task ORDER BY at DESC LIMIT 20;',
+    { task });
+  const [coordinated] = await db.query<[Array<{ at?: unknown; action?: unknown; actor?: unknown; version?: unknown; evidence?: unknown }>]>(
+    "SELECT at, action, actor, version, string::slice(evidence ?? '', 0, 1000) AS evidence FROM audit WHERE task = $task AND string::starts_with(type::string(actor ?? ''), 'coordinator:') ORDER BY at DESC LIMIT 20;",
     { task });
   const evidence = proofs ?? [];
   return {
@@ -146,10 +150,20 @@ async function taskDetailOf(db: Surreal, row: TaskRow, id: string, now: Date) {
       source: typeof item.source === 'object' && item.source !== null ? clipped(JSON.stringify(item.source), 300) : null,
     })),
     verifiedCount: evidence.filter((item) => item.verified === true).length,
+    /** 协调身份自己对该任务的动作（派工、解阻、退回），按时间倒序，便于续接与核对。 */
+    coordination: (coordinated ?? []).map((item) => ({
+      at: isoOf(item.at), action: textOf(item.action) ?? null, actor: textOf(item.actor) ?? null,
+      version: typeof item.version === 'number' ? item.version : null, text: clipped(item.evidence, 1000),
+    })),
   };
 }
 
-async function run(db: Surreal, command: string, input: Record<string, unknown>, principal: CoordPrincipal, now: Date): Promise<unknown> {
+export interface CoordActionDeps {
+  /** 退回落库后回收任务的工作树；未注入时不回收（周期清扫仍会回收）。 */
+  reclaimWorktree?: (treeId: string) => Promise<unknown>;
+}
+
+async function run(db: Surreal, command: string, input: Record<string, unknown>, principal: CoordPrincipal, now: Date, deps: CoordActionDeps = {}): Promise<unknown> {
   switch (command) {
     case 'coord.whoami':
       return { sub: principal.sub, label: principal.label, capabilities: principal.capabilities, scope: principal.scope, issuedAt: principal.issued_at, expiresAt: principal.expires_at };
@@ -159,11 +173,18 @@ async function run(db: Surreal, command: string, input: Record<string, unknown>,
       const id = taskIdOf(input);
       return taskDetailOf(db, await scopedTask(db, principal, id), id, now);
     }
-    default: {
-      // 写动作：能力与任务范围都已核对，动作本身待 #2355/#2356 验收后接入。
-      await scopedTask(db, principal, taskIdOf(input));
-      throw new CompanyError('not_configured', `${command} 尚未开放：写动作待 #2355/#2356 验收，当前协调身份只开放只读`);
-    }
+    case 'coord.seat':
+      return readCoordSeat(db, principal, input.seat);
+    case 'coord.dispatch':
+      return coordDispatch({ db, principal, now }, input);
+    case 'coord.return':
+      return coordReturn({ db, principal, now, reclaimWorktree: deps.reclaimWorktree }, input);
+    case 'coord.unblock':
+      return coordUnblock({ db, principal, now }, input);
+    case 'coord.takeover':
+      return coordTakeover({ db, principal, now }, input);
+    default:
+      throw new CompanyError('forbidden', '协调身份不能调用该命令（老板专属或未开放）');
   }
 }
 
@@ -183,7 +204,7 @@ const record = (db: Surreal, draft: Draft): Promise<void> => audit(db, { actorKi
 /**
  * 协调身份的一次调用：白名单与能力判定，核对任务范围，再执行。拒绝与失败同样写审计后原样抛给调用方。
  */
-export async function coordinatorApi(db: Surreal, input: Record<string, unknown>, principal: CoordPrincipal, now: Date): Promise<unknown> {
+export async function coordinatorApi(db: Surreal, input: Record<string, unknown>, principal: CoordPrincipal, now: Date, deps: CoordActionDeps = {}): Promise<unknown> {
   const command = textOf(input.command) ?? '';
   const actor = `coordinator:${principal.sub}`;
   const args = Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'command'));
@@ -192,8 +213,13 @@ export async function coordinatorApi(db: Surreal, input: Record<string, unknown>
   let value: unknown;
   try {
     if (!judged.allow) throw new CompanyError('forbidden', judged.reason);
+    // 写死的老板专属命令与老板保护清单（protected_command）里仅老板的命令，协调身份一律拒绝；判定与员工相同。
+    const guard = await guardRowsOf(db);
+    if (HARD_OWNER_ONLY.some((pattern) => matchesCommand(pattern, command)) || protectedOwnerOnlyOf(guard.protectedRows, command)) {
+      throw new CompanyError('forbidden', '老板保护的命令，只有老板可以调用');
+    }
     if (judged.spec.taskBound) task = taskIdOf(input);
-    value = await run(db, command, input, principal, now);
+    value = await run(db, command, input, principal, now, deps);
   } catch (error) {
     const denied = error instanceof CompanyError && error.code === 'forbidden';
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 300);

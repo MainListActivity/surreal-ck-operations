@@ -101,13 +101,18 @@ test('out-of-scope and missing tasks return the same forbidden; an in-scope task
   expect(fake.audits.at(-1)).toMatchObject({ outcome: 'denied', actor: 'coordinator:coord-scope', command: 'coord.unblock' });
 });
 
-test('a granted write capability is still refused as not_configured until the action is opened, and audited as an error on the task', async () => {
+test('a granted write capability reaches the action, and a malformed request is audited as an error on the task', async () => {
   const token = await issue('coord-writer', ['read', 'dispatch']);
+  // 缺 expectedVersion 等必填字段：动作入口校验拒绝（invalid），仍记一条 error 审计；
+  // 事务的完整语义（范围、版本、去重、边界）由 coordinator.fork.test.ts 在真实 fork 上覆盖。
   const r = await call('/api/coord/coord.dispatch', { command: 'coord.dispatch', taskId: 't-1' }, token);
-  expect(r.status).toBe(501);
-  expect(await r.json()).toMatchObject({ code: 'not_configured' });
+  expect(r.status).toBe(400);
+  expect(await r.json()).toMatchObject({ code: 'invalid' });
   expect(fake.audits.at(-1)).toMatchObject({ outcome: 'error', actor: 'coordinator:coord-writer', command: 'coord.dispatch' });
   expect(String(fake.audits.at(-1)?.task)).toBe(String(new RecordId('task', 't-1')));
+  // 未知命令与老板专属命令对协调身份一律拒绝（白名单外），不进动作。
+  const owner = await call('/api/coord/decide', { command: 'decide', taskId: 't-1', decision: 'approve' }, token);
+  expect(owner.status).toBe(403);
 });
 
 test('a read-only credential cannot dispatch: refused 403 as denied, and a task outside scope is refused for the write too', async () => {

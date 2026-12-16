@@ -89,7 +89,12 @@
 |---|---|
 | `coord.whoami` | 查看本身份的范围与能力 |
 | `coord.progress` | 授权范围内任务的阶段、有效负责人（租约有效时）、最后进展与阻塞；`limit` 为 1–100，超出时 `truncated` 为真 |
-| `coord.task` | 单个任务：进度，加执行者最近的提交与阻塞报告（最多 5 条）与验收证据引用（最多 20 条） |
-| `coord.dispatch`、`coord.return`、`coord.unblock`、`coord.takeover` | 需要同名能力；动作本身待 #2355、#2356 验收后开放，在此之前持有能力也只返回 `not_configured` |
+| `coord.task` | 单个任务：进度，加执行者最近的提交与阻塞报告（最多 5 条）、验收证据引用（最多 20 条）与本协调身份的动作记录（最多 20 条） |
+| `coord.seat` | 查看协调席位的当前修订号与接管历史（需接管能力）；接管时以该修订号作为 `expectedRevision` |
+| `coord.dispatch`、`coord.return`、`coord.unblock`、`coord.takeover` | 需要同名能力；写动作已开放，约束见下段 |
 
 越范围的任务与不存在的任务返回同一条 `forbidden`。每次调用（含拒绝与失败）写入审计，actor 为 `coordinator:<sub>`。
+
+写动作均需 `requestKey`：同键重放返回首次结果，同键内容不同返回 `conflict`，不重复动作。任务动作需 `expectedVersion`，版本或阶段不符返回 `conflict`，重读后再试；接管需 `expectedRevision`。每个动作写入任务 audit（actor 为 `coordinator:<sub>`，含席位、理由、引用证据与状态转移）。
+
+约束：`coord.dispatch` 只派 ready 且无在途员工的任务，planned、blocked 与有租约的任务拒绝；`coord.return` 只退回 review 中的任务，规则与独立复核退回一致（作废未采纳的提议，回收工作树）；`coord.unblock` 只回复真实的老板阻塞且无有效租约，答复标注“协调席”来源、不冒充老板；分类为 `verified_model_limit` 时须引用同任务同版本、服务端已核验的机器证据，目前尚无此类证据来源，该分类一律拒绝；`coord.takeover` 只切换协调席位，不动任务与员工。老板复核、发布、部署、门禁类任务与老板专属命令一律拒绝；协调身份不通过验收，也不代老板批准。
