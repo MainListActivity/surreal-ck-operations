@@ -178,7 +178,7 @@ test('协调席具体补充进入下一棒交接，不冒充老板，不遗失�
     { action: 'block', actor: 'worker', evidence: '缺少工具说明', at: '' },
     { action: 'coordination_unblock', actor: 'dots', evidence: '使用公司工具 capability_X', at: '' },
   ]);
-  expect(answer).toEqual({ blocker: '缺少工具说明', reply: '使用公司工具 capability_X', source: 'coordination' });
-  expect(answerFile(answer!)).toContain('协调席补充');
+  expect(answer).toEqual({ blocker: '缺少工具说明', reply: '使用公司工具 capability_X', source: 'coordinator' });
+  expect(answerFile(answer!)).toContain('协调席答复');
   expect(answerLead(answer)).not.toContain('老板');
 });

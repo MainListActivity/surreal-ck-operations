@@ -198,7 +198,7 @@ run('解阻后下一棒认领：认领交接窗口带上协调席补充，作为
   await desk.unblock(input);
   const claim = await new SurrealCompanyCore(company).claim(next, id);
   expect(claim.history.map(entry => entry.action)).toEqual(expect.arrayContaining(['block', 'coordination_unblock']));
-  expect(latestAnswer(claim.history)).toEqual({ blocker: '缺少调用参数说明', reply: input.supplement, source: 'coordination' });
+  expect(latestAnswer(claim.history)).toEqual({ blocker: '缺少调用参数说明', reply: input.supplement, source: 'coordinator' });
 });
 
 run('MCP 解阻后重算草稿：未发出的执行草稿正文带上协调席补充，复核草稿不带', async () => {
@@ -223,7 +223,7 @@ run('MCP 解阻后重算草稿：未发出的执行草稿正文带上协调席�
   const execute = drafts.find(draft => draft.step === 'execute');
   expect(execute).toMatchObject({ state: 'draft' });
   expect(execute!.body).toContain(input.supplement);
-  expect(execute!.answer_lead).toContain('协调席补充');
+  expect(execute!.answer_lead).toContain('协调席答复');
   expect(drafts.find(draft => draft.step === 'review')?.body ?? '').not.toContain(input.supplement);
 });
 
@@ -321,7 +321,7 @@ run('正式 MCP：老板退出后仍独立读进度、交接、解阻和复盘�
   expect(result.body.result.isError).toBeUndefined();
   expect(result.body.result.structuredContent).toMatchObject({ subject, afterVersion: 4 });
   // MCP 解阻与直接调用共用同一事务；下一次派工读到的答复来源仍是协调席。
-  expect((await new OutboundMessageStore(company.db).promptTask(id)).answer).toMatchObject({ reply: input.supplement, source: 'coordination' });
+  expect((await new OutboundMessageStore(company.db).promptTask(id)).answer).toMatchObject({ reply: input.supplement, source: 'coordinator' });
   const replay = await mcp('coordination_unblock', input);
   expect(replay.body.result.isError).toBeUndefined();
   expect(await desk.resolutions(id)).toHaveLength(1);
