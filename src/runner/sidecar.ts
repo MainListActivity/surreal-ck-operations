@@ -57,6 +57,8 @@ const BASE_TOOLS = [
   "company_cmd", "company_cmd_catalog",
   // SYS01 bounded reads: owner-only company summary and byte-segment reads of long text (core enforces both).
   "get_admin_summary", "read_task_text", "read_worktree_refs", "record_acceptance_evidence", "acceptance_status", "acceptance_gate", "set_acceptance_gate",
+  // #2356 coordinator seat: reads one submitted self-test report inside its task evidence and records a verdict; core enforces the coordinate capability.
+  "adjudicate_self_test",
   // Mode 1 云端通道本地工具代跑中继：云端 agent 经此请求本地驻场管理员代跑绿区只读/幂等 ops。
   "steward_lane_assist",
   // MCP-2 云端通道收尾：桥接进程在按下发送前开闸（清旧 mcp_outcome）、轮询时读本租约代际的 MCP 结论。
@@ -1480,6 +1482,9 @@ export class SidecarPool {
       case "record_acceptance_evidence": return core.recordAcceptanceEvidence
         ? core.recordAcceptanceEvidence(cred, args as never)
         : Promise.reject(Object.assign(new Error("core does not expose record_acceptance_evidence"), { code: "temporarily_unavailable" }));
+      case "adjudicate_self_test": return core.adjudicateSelfTest
+        ? core.adjudicateSelfTest(cred, args as never)
+        : Promise.reject(Object.assign(new Error("core does not expose adjudicate_self_test"), { code: "temporarily_unavailable" }));
       case "acceptance_status": return core.acceptanceStatus
         ? core.acceptanceStatus(cred, args as never)
         : Promise.reject(Object.assign(new Error("core does not expose acceptance_status"), { code: "temporarily_unavailable" }));

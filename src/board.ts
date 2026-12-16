@@ -289,7 +289,7 @@ const dateMs = (value: unknown): number | undefined => {
 const ACTION_LABEL: Record<string, string> = {
   claim: '领取任务', checkpoint: '记录进展', submit: '提交成果', return: '退回返工', owner_reject: '老板退回',
   accept: '验收通过', owner_approve: '老板批准', block: '阻塞', released: '释放租约', revoked: '收回租约',
-  task_project_update: '调整项目', proposal_voided: '提议作废', create: '创建任务',
+  task_project_update: '调整项目', proposal_voided: '提议作废', coordinator_adjudication: '协调裁决', create: '创建任务',
 };
 const labelOf = (action: string): string => ACTION_LABEL[action] ?? action;
 

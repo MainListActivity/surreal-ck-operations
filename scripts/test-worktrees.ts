@@ -58,7 +58,8 @@ try {
     'tests/owner-reply.fork.test.ts',
     // 同一组：令牌过期降为匿名、服务端会话到期（4 秒会话）两种真实服务端行为，并与“任务确实不存在”对照。
     'tests/owner-session-identity.fork.test.ts',
-    'tests/query-paging.integration.test.ts', 'tests/acceptance-gate.fork.test.ts',
+    // #2356 协调席自测裁决：隔离库验证放行、退回、去重、自审与证据边界。
+    'tests/query-paging.integration.test.ts', 'tests/acceptance-gate.fork.test.ts', 'tests/coordinator-adjudication.fork.test.ts',
     'tests/deployment-source.fork.test.ts',
     'tests/input-bounds.integration.test.ts',
     'tests/null-absent.fork.test.ts',
