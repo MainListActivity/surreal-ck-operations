@@ -1,5 +1,5 @@
 #!/bin/sh
-# Employee tool entry, installed by the node updater as bin/sck: sck call <tool> '<json>' | sck list | sck mcp | sck owner <command> '<json>'
+# Employee tool entry, installed by the node updater as bin/sck: sck call <tool> '<json>' | sck list | sck mcp | sck owner <command> '<json>' | sck coord <sub> <command> '<json>'
 set -eu
 # The Bun runtime is resolved the same way the node updater resolves it (scripts/bun-runtime.sh, installed beside this
 # file as bin/bun-runtime.sh): SCK_BUN, then the SCK_BUN line of private/service.env, then runtime-bun, then ~/.bun.
@@ -35,6 +35,41 @@ request = urllib.request.Request("http://127.0.0.1:%s/api/owner/%s" % (port, com
     data=json.dumps(args, ensure_ascii=False).encode("utf-8"),
     headers={"Content-Type": "application/json", "Authorization": "Bearer " + token,
              "X-Owner-Agent": __import__("os").environ.get("SCK_OWNER_AGENT", "cli")}, method="POST")
+try:
+    with urllib.request.urlopen(request, timeout=30) as response:
+        print(response.read().decode("utf-8"))
+except urllib.error.HTTPError as error:
+    print(error.read().decode("utf-8")); sys.exit(1)
+except Exception as error:
+    print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)); sys.exit(1)
+PY
+  exit $?
+fi
+# Coordinator CLI: bin/sck coord <sub> <command> '<JSON>' — reads private/coord/<sub>.token by path and posts to the local
+# coordinator API (/api/coord/<command>). The token is never printed, and the owner token is never sent on this path.
+if [ "${1:-}" = "coord" ]; then
+  [ -n "${2:-}" ] && [ -n "${3:-}" ] || { echo 'usage: sck coord <sub> <command> <JSON>' >&2; exit 2; }
+  case "$2" in *[!a-z0-9-]*) echo 'coordinator name may only contain a-z, 0-9 and -' >&2; exit 2 ;; esac
+  command=$3
+  case "$command" in ''|*[!a-z0-9._-]*) echo 'coordinator command may only contain a-z, 0-9, . _ and -' >&2; exit 2 ;; esac
+  payload=${4:-"{}"}
+  token_file="$service_home/private/coord/$2.token"
+  [ -r "$token_file" ] || { echo 'coordinator token missing' >&2; exit 1; }
+  port=$(/usr/bin/sed -n 's/^SCK_PREVIEW_PORT=//p' "$service_home/private/service.env" 2>/dev/null | /usr/bin/tr -d "\"'")
+  port=${port:-18777}
+  /usr/bin/python3 -I - "$command" "$payload" "$token_file" "$port" <<'PY'
+import json, sys, urllib.request
+command, payload, token_file, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(token_file, "r", encoding="utf-8") as f:
+    token = f.readline().strip()
+try: args = json.loads(payload)
+except ValueError as error:
+    print(json.dumps({"ok": False, "error": "invalid JSON: %s" % error}, ensure_ascii=False)); sys.exit(2)
+if not isinstance(args, dict): args = {}
+args["command"] = command
+request = urllib.request.Request("http://127.0.0.1:%s/api/coord/%s" % (port, command),
+    data=json.dumps(args, ensure_ascii=False).encode("utf-8"),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + token}, method="POST")
 try:
     with urllib.request.urlopen(request, timeout=30) as response:
         print(response.read().decode("utf-8"))

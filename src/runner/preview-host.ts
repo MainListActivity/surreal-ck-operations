@@ -1,9 +1,9 @@
 /**
  * 执行端内的交付预览服务（原先由 Paseo 插件承载）：
  *   LAN  面 0.0.0.0:SCK_PREVIEW_PORT（缺省 18777）——/e /d 文件路由（无鉴权，老板局域网口径）、
- *        /api/owner/*（Bearer owner-token，`sck owner` 走这里）与 /internal-ai/status。
+ *        /api/owner/*（Bearer owner-token，`sck owner` 走这里）、/api/coord/*（Bearer 协调凭证，`sck coord` 走这里）与 /internal-ai/status。
  *   签名面 127.0.0.1:SCK_PREVIEW_SIGNED_PORT（缺省 18778）——仅在配置了 SCK_PREVIEW_SECRET 时启动；
- *        公网经 VPS → SSH 反向隧道打到这里，回环绑定，不承载 /api/owner/*。
+ *        公网经 VPS → SSH 反向隧道打到这里，回环绑定，不承载 /api/owner/* 与 /api/coord/*。
  * 路由与安全在 src/preview-core.ts。端口被占用（例如旧插件仍在运行）时每 5 秒重试，占用期间不改写
  * preview-status.json，以免覆盖正在服务的那一方的状态。
  */
@@ -22,6 +22,8 @@ export interface PreviewHostOptions {
   secret?: string;
   /** /api/owner/* 处理器（只挂在 LAN 面）。 */
   ownerFetch?: FetchHandler;
+  /** /api/coord/* 处理器（只挂在 LAN 面，协调凭证鉴权）。 */
+  coordFetch?: FetchHandler;
   /** /internal-ai/status 处理器。 */
   statusFetch?: FetchHandler;
   retryMs?: number;
@@ -75,6 +77,7 @@ export function startPreviewHost(opts: PreviewHostOptions): PreviewHost {
   const lanHandler: FetchHandler = async request => {
     const path = new URL(request.url).pathname;
     if (opts.ownerFetch && path.startsWith('/api/owner/')) return opts.ownerFetch(request);
+    if (opts.coordFetch && path.startsWith('/api/coord/')) return opts.coordFetch(request);
     if (opts.statusFetch && path === '/internal-ai/status') return opts.statusFetch(request);
     return lanCore(request);
   };

@@ -362,7 +362,7 @@ export class OwnerDesk {
   async blockLoops(taskId: TaskId): Promise<{ loops: number; reasons: string[] }> {
     const task = id('task', taskId);
     const [touched] = await this.db.query<[Array<{ at: unknown }>]>(
-      "SELECT at FROM audit WHERE task = $task AND action IN ['owner_reply', 'escalate', 'manager_recovery', 'recovery_progress'] ORDER BY at DESC LIMIT 1;", { task });
+      "SELECT at FROM audit WHERE task = $task AND action IN ['owner_reply', 'coordination_unblock', 'escalate', 'manager_recovery', 'recovery_progress'] ORDER BY at DESC LIMIT 1;", { task });
     const [blocks] = await this.db.query<[Array<{ evidence?: string }>]>(
       "SELECT evidence, at FROM audit WHERE task = $task AND action = 'block' AND at > <datetime>$since ORDER BY at DESC;",
       { task, since: touched[0] ? String(touched[0].at) : '1970-01-01T00:00:00Z' });
@@ -375,7 +375,7 @@ export class OwnerDesk {
     const stats = new Map<string, { loops: number; reasons: string[] }>();
     if (!ids.length) return stats;
     const [touched, blocks] = await this.db.query<[Array<{ task: RecordId; at: unknown }>, Array<{ task: RecordId; evidence?: string; at: unknown }>]>(
-      `SELECT task, at FROM audit WHERE task IN $ids AND action IN ['owner_reply', 'escalate', 'manager_recovery', 'recovery_progress'] ORDER BY at DESC;
+      `SELECT task, at FROM audit WHERE task IN $ids AND action IN ['owner_reply', 'coordination_unblock', 'escalate', 'manager_recovery', 'recovery_progress'] ORDER BY at DESC;
        SELECT task, evidence, at FROM audit WHERE task IN $ids AND action = 'block' ORDER BY at DESC;`,
       { ids });
     const touchedAt = new Map<string, string>();

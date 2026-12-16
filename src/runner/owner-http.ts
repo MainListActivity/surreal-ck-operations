@@ -8,9 +8,10 @@ import { OwnerDesk } from '../owner.ts';
 import { ownerApi } from '../owner-api.ts';
 import { ensureOwnerToken, OWNER_AGENT_HEADER } from '../owner-token.ts';
 import { Workforce } from '../workforce.ts';
+import { coordPrincipalHostCommand } from './coord-http.ts';
 import type { Company } from './company.ts';
 
-export type OwnerExtraCommand = (c: Company, input: Record<string, unknown>) => Promise<{ handled: true; value: unknown } | { handled: false }>;
+export type OwnerExtraCommand = (c: Company, input: Record<string, unknown>, via?: string) => Promise<{ handled: true; value: unknown } | { handled: false }>;
 
 export interface OwnerHttpOptions {
   home: string;
@@ -41,11 +42,14 @@ export async function taskAttachmentUrlFor(home: string, taskId: string, name: s
   return { url: `${previewLanBase(home)}/e/${encodeURIComponent(taskId)}/${rel}` };
 }
 
-/** 执行端承载的命令：读本机证据目录的附件，其余交给 src/owner-api.ts。 */
-export const hostOwnerCommand = (home: string): OwnerExtraCommand => async (_c, input) => {
+/** 执行端承载的命令：读本机证据目录的附件，以及协调身份登记（coord.principal.*）；其余交给 src/owner-api.ts。 */
+export const hostOwnerCommand = (home: string): OwnerExtraCommand => async (c, input, via) => {
   switch (String(input.command ?? '')) {
     case 'task.attachments': return { handled: true, value: await taskAttachmentsFor(home, requiredText(input.taskId, 'taskId')) };
     case 'attachment.url': return { handled: true, value: await taskAttachmentUrlFor(home, requiredText(input.taskId, 'taskId'), requiredText(input.file, 'file')) };
+    case 'coord.principal.issue':
+    case 'coord.principal.list':
+    case 'coord.principal.revoke': return coordPrincipalHostCommand(home, c, input, via ?? '');
     default: return { handled: false };
   }
 };
@@ -71,7 +75,7 @@ export function createOwnerHttp(opts: OwnerHttpOptions): (req: Request) => Promi
         : await req.json() as Record<string, unknown>;
       if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'bad input' }, 400);
       const c = await opts.company();
-      const hosted = await extra(c, body);
+      const hosted = await extra(c, body, via);
       if (hosted.handled) return json(hosted.value);
       ownerReady ??= new LocalEnrollmentAdmin(c.db).ensureOwner(opts.home);
       await ownerReady;

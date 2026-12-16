@@ -67,6 +67,10 @@ test('company_tool dispatched through the native lease path is not flagged as un
   expect(wiringProblems(root)).toEqual([]);
 });
 
+test('the repository itself passes the wiring check: every tool in its sidecar table dispatches', () => {
+  expect(wiringProblems(join(import.meta.dir, '..'))).toEqual([]);
+});
+
 test('the sidecar tool table is read from the text, never by importing the employee sidecar', () => {
   expect(sidecarToolTable('const BASE_TOOLS = ["get_context", "heartbeat"];\nconst X = ["not_a_tool"];')).toEqual(['get_context', 'heartbeat']);
   expect(sidecarToolTable('no table here')).toEqual([]);
