@@ -205,7 +205,8 @@ describe('公司 MCP 工具', () => {
     expect(response.status).toBe(200);
     const body = await response.json() as { result?: { tools?: Array<{ name: string }> } };
     expect(body.result?.tools?.map((tool) => tool.name).sort()).toEqual(
-      ['company_job', 'company_landscape', 'company_ops', 'task_accept', 'task_block', 'task_context', 'task_current', 'task_review', 'task_submit'].sort());
+      ['company_job', 'company_landscape', 'company_ops', 'task_accept', 'task_block', 'task_context', 'task_current', 'task_review', 'task_submit',
+        'coordination_progress', 'coordination_seat', 'coordination_takeover', 'coordination_unblock', 'coordination_resolutions'].sort());
   });
 
   test('task_context 返回投影：分支/仓库/需求，不含本机路径与 secrets', async () => {

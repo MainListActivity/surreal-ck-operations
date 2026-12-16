@@ -8,6 +8,7 @@ const PAGES: Entry[] = [
   { key: 'p:today', group: '页面', label: '今天', href: hrefOf('today') },
   { key: 'p:projects', group: '页面', label: '项目', href: hrefOf('projects') },
   { key: 'p:overview', group: '页面', label: '现场大屏', href: hrefOf('overview') },
+  { key: 'p:coordination', group: '页面', label: '协调席', href: hrefOf('coordination') },
   { key: 'p:requirements', group: '页面', label: '需求池', href: hrefOf('requirements') },
   { key: 'p:new', group: '页面', label: '新建需求', href: hrefOf('requirements', 'new') },
   { key: 'p:tasks', group: '页面', label: '执行任务', href: hrefOf('tasks') },

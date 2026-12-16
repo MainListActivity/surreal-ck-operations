@@ -29,6 +29,9 @@
 | 任务详情/审计/消息记录 | `sck owner task.detail '{"taskId":"t1"}'` |
 | 列出任务 | `sck owner task.list '{}'` |
 | 目标进度 | `sck owner progress '{}'`（每条任务链的完成情况、预计剩余时间、缺陷与修复方案） |
+| 协调事实快照（老板只读；默认全部项目，`projects` 可限定为所选项目，快照 scope 写明范围；进展、活动、自报、独立验收分列，无事实为未知，无百分比） | `sck owner coordination.snapshot '{}'` |
+| 协调席当前会话与交接（老板只读；按签发主体分别列出；接管不触及员工租约） | `sck owner coordination.seats.list '{}'` |
+| 实际解阻复盘（含完工任务；不补写推断记录） | `sck owner coordination.resolutions.list '{"taskId":"t1"}'` |
 | 改派 | `sck owner task.reassign '{"taskId":"t1","executorRole":"engineering","reviewerRole":"qa","note":"换人"}'` |
 | 作废 | `sck owner task.void '{"taskId":"t1","note":"重复"}'` |
 | 撤销租约 | `sck owner task.revoke '{"taskId":"t1","note":"终止在途"}'` |
@@ -98,3 +101,15 @@
 写动作均需 `requestKey`：同键重放返回首次结果，同键内容不同返回 `conflict`，不重复动作。任务动作需 `expectedVersion`，版本或阶段不符返回 `conflict`，重读后再试；接管需 `expectedRevision`。每个动作写入任务 audit（actor 为 `coordinator:<sub>`，含席位、理由、引用证据与状态转移）。
 
 约束：`coord.dispatch` 只派 ready 且无在途员工的任务，planned、blocked 与有租约的任务拒绝；`coord.return` 只退回 review 中的任务，规则与独立复核退回一致（作废未采纳的提议，回收工作树）；`coord.unblock` 只回复真实的老板阻塞且无有效租约，答复标注“协调席”来源、不冒充老板；分类为 `verified_model_limit` 时须引用同任务同版本、服务端已核验的机器证据，目前尚无此类证据来源，该分类一律拒绝；`coord.takeover` 只切换协调席位，不动任务与员工。老板复核、发布、部署、门禁类任务与老板专属命令一律拒绝；协调身份不通过验收，也不代老板批准。
+
+## 协调席工具契约（#2355 / #2357 集成）
+老板页面始终仅由老板访问。协调主体经公司 MCP 验签后，只能读取服务端显式授予的项目/任务和岗位范围，不使用老板令牌或老板登录会话。
+身份签发由 #2357 负责；其签发流程可调用现有 `mcp.principal.set`，以 `providers: ["company-coordinator"]` 和 `coordination: { projects: ["project-id"], tasks: [], roles: ["engineering"] }` 一次事务完成主体登记和本单范围绑定。项目与任务为并集，岗位为额外必要条件；无通配、无全公司默认权限。`enabled: false` 或移除协调范围时，同一事务撤销授权。不得设计分阶段人工放行或逐动作找老板确认。
+本单工具：
+- `coordination_progress`：事实快照，范围写在快照的 `scope` 字段中（协调主体只见授权范围；老板视图为 `{"kind":"owner","projects":"all"}`，或所选项目列表）。每个任务分列：最近进展（员工流转记录与当前有效负责人的运行时活动中时间最新的一条；活动只计状态与计数，不推算百分比）、员工活动（当前有效负责人的运行时观测）、调度时钟 `progressAt`（只在领取与检查点时更新，仅作调度时钟，不代表员工当前是否在工作）、租约到期 `leaseUntil`、最近模型自报（`current` 表示属于当前版本）、独立验收（当前版本、由任务记录的验收人签署且不是提交人）。已提交但无独立验收的任务为“已提交未独立验收”，不计为完成；快照没有百分比，只有各阶段计数。只读，不读取员工调试会话。
+- `coordination_seat`：传 `seat`，返回本签发主体名下的当前席位与最近 25 次交接。席位按签发主体隔离：另一主体既读不到，也不会接续；同一主体换会话时，每条交接记录含本棒与前一棒的交接原文，下一棒可直接复用。
+- `coordination_takeover`：传 `seat`、`session`、`expectedRevision`、`handoff`、`requestKey`；初始修订为 0。成功后修订加一。先读交接再接管；旧修订及旧会话重放不得覆盖新席位。员工任务和租约不受影响。
+- `coordination_unblock`：传 `taskId`、`seat`、`session`、`seatRevision`、`expectedVersion`、`reason`、`explanation`、`supplement`、`references`、`requestKey`；`reason` 为 `missing_tool`、`unclear_context`、`verified_model_limit` 或 `unknown`。仅恢复当前版本有真实阻塞审计、无有效员工租约且非保留关口的任务。分类为模型能力不足（`verified_model_limit`）目前一律拒绝：仓库内尚无服务端可核验的模型能力探针种类，自报、任意 `acceptance_evidence` 行或自称的 `coordination_reason` 都不能通过；待可信探针落地后再开放。在此之前请改用 `missing_tool`、`unclear_context` 或 `unknown`，不自动归罪模型。
+- `coordination_resolutions`：传 `taskId`，只读实际成功解阻记录；完工后仍可复盘。
+本次具体补充与任务状态、阻塞审计引用在同一事务落库；下一棒认领时随交接窗口带给员工，标为“协调席补充”，不冒充老板答复。原审批、独立验收、发布/高影响保护保持不变。#2356 的报告裁决和 #2357 的身份签发、派工/退回工具不在本单冒充实现；完整自主协调闭环由其调用这些领域接口集成。
+验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。

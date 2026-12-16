@@ -5,6 +5,7 @@
  */
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
+import { coordinationRecord, type CoordinationGrant } from './coordination.ts';
 
 export interface McpPrincipal {
   sub: string;
@@ -61,10 +62,32 @@ export function parseMcpPrincipal(input: Record<string, unknown>): McpPrincipal 
 }
 
 /** upsert 一条主体登记（按 sub），返回更新后的完整清单。 */
-export async function mcpPrincipalUpsert(db: Surreal, principal: McpPrincipal): Promise<McpPrincipal[]> {
+export async function mcpPrincipalUpsert(db: Surreal, principal: McpPrincipal, coordination?: CoordinationGrant, issuer = 'owner'): Promise<McpPrincipal[]> {
+  if (coordination && (coordination.subject !== principal.sub || principal.providers.length !== 1 || principal.providers[0] !== 'company-coordinator')) {
+    throw new CompanyError('invalid', '协调身份必须为专用 company-coordinator 主体');
+  }
   const principals = await mcpPrincipalsOf(db);
   const rest = principals.filter((item) => item.sub !== principal.sub);
   const next = [...rest, { ...principal, updated_at: new Date().toISOString() }];
-  await db.query('UPSERT $record SET principals = $principals;', { record: MCP_PRINCIPALS_RECORD, principals: next });
+  try {
+    await db.query(`BEGIN;
+      LET $current = SELECT * FROM ONLY $record;
+      IF ($current.principals ?? []) != $before { THROW 'principal registration conflict' };
+      UPSERT ONLY $record SET principals = $principals;
+      IF $coordination != NONE {
+        UPSERT ONLY $grant CONTENT $coordination;
+        UPDATE ONLY $grant SET enabled = $enabled, issuedBy = $issuer, issuedAt = time::now();
+      } ELSE {
+        UPDATE ONLY $grant SET enabled = false;
+      };
+      COMMIT;`, { record: MCP_PRINCIPALS_RECORD, principals: next, before: principals,
+      grant: coordinationRecord('grant', principal.sub), coordination,
+      enabled: principal.enabled && coordination?.enabled === true, issuer });
+  } catch (error) {
+    if (/principal registration conflict|transaction conflict/i.test((error as Error).message)) {
+      throw new CompanyError('conflict', '主体登记已更新，请重试');
+    }
+    throw error;
+  }
   return next;
 }

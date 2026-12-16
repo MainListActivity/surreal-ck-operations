@@ -1,5 +1,6 @@
 import { policy, type Row, type Snapshot } from './data.ts';
 import type { OwnerBoard } from '../src/ui/types.ts';
+import { buildCoordinationSnapshot } from '../../src/coordination.ts';
 export class DemoError extends Error { constructor(message:string,readonly status=400){super(message);} }
 export class DemoStore {
   data:Snapshot; paused=false; policies=new Map<string,Row>(); executions=new Map<string,Row>(); timers=new Map<string,number>(); messages:Row[]=[]; guards:Row[]=[{command:'task.void',ownerOnly:true}];
@@ -75,6 +76,12 @@ export class DemoStore {
       case 'feedback.list':return{feedback:page(filtered(this.data.feedback).filter(f=>!input.requirement||f.requirement===input.requirement).filter(f=>!input.state||f.state===input.state),50)};
       case 'feedback.retry':{const f=this.find(this.data.feedback,input.id);f.state='new';delete f.reason;delete f.last_error;return{retried:true};}
       case 'task.list':return{tasks:this.data.tasks};
+      case 'coordination.snapshot':return buildCoordinationSnapshot(this.data.tasks.map(t=>({
+        id:String(t.id),title:String(t.title),state:String(t.state),version:Number(t.version??0),
+        project:t.project,role:t.executor_role,
+      })),[],Date.now(),{kind:'owner',projects:'all'});
+      case 'coordination.seats.list':return{seats:[]};
+      case 'coordination.resolutions.list':return{resolutions:[]};
       case 'task.detail':return{task:this.find(this.data.tasks,input.taskId),audit:[{at:new Date().toISOString(),actor:'本地示例',action:'create',evidence:'用于设计预览'}],messages:this.messages.filter(m=>m.taskId===input.taskId)};
       case 'task.create':{const t={id:crypto.randomUUID(),title:input.title,requirement:input.requirement,acceptanceText:input.acceptanceText,executor_role:input.executorRole,reviewer_role:input.reviewerRole,state:'ready',parent:input.parent};this.data.tasks.unshift(t);return{task:t};}
       case 'task.reassign':Object.assign(this.find(this.data.tasks,input.taskId),{executor_role:input.executorRole,reviewer_role:input.reviewerRole});return{updated:true};

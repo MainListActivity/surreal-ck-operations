@@ -8,6 +8,11 @@ import { boundedInt, isoOf, keyOf, textOf, type Row } from './rows.ts';
 
 /** 命令的摘要字段：标签与参数名。未列出的命令取前几个非敏感参数。 */
 const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: string]>> = new Map([
+  ['mcp.coordination_takeover', [['席位', 'seat'], ['会话', 'session'], ['修订', 'expectedRevision']]],
+  ['mcp.coordination_unblock', [['任务', 'taskId'], ['席位', 'seat'], ['修订', 'expectedVersion'], ['分类', 'reason']]],
+  ['mcp.coordination_progress', []],
+  ['mcp.coordination_seat', [['席位', 'seat']]],
+  ['mcp.coordination_resolutions', [['任务', 'taskId']]],
   ['task.create', [['标题', 'title'], ['指派', 'executorRole'], ['复核', 'reviewerRole'], ['类型', 'type']]],
   ['task.update', [['任务', 'taskId'], ['标题', 'title']]],
   ['task.reassign', [['任务', 'taskId'], ['指派', 'executorRole'], ['复核', 'reviewerRole']]],

@@ -2,6 +2,7 @@
 const READ_ONLY = new Set([
   'status',
   'progress',
+  'coordination.snapshot',
   'brief',
   'inbox',
   'board.snapshot',

@@ -34,6 +34,7 @@ const BoardPage = lazyPage(() => import('./pages/Board.tsx').then((m) => m.Board
 const NotesPage = lazyPage(() => import('./pages/Notes.tsx').then((m) => m.NotesPage));
 const StaffPage = lazyPage(() => import('./pages/Staff.tsx').then((m) => m.StaffPage));
 const OpsPage = lazyPage(() => import('./pages/Ops.tsx').then((m) => m.OpsPage));
+const CoordinationPage = lazyPage(() => import('./pages/Coordination.tsx').then((m) => m.CoordinationPage));
 
 function LiveIndicator() {
   const state = useLiveState();
@@ -332,6 +333,7 @@ export function App() {
           {nav('projects', '项目', Icon.projects, route.page === 'projects' && !route.id)}
           <ProjectLinks current={route.page === 'projects' ? route.id : undefined} />
           {nav('overview', '现场大屏', Icon.live, route.page === 'overview')}
+          {nav('coordination', '协调席', Icon.projects, route.page === 'coordination')}
         </nav>
         <div class="sidebar-foot">
           {nav('messages', '系统', Icon.system, inSystem)}
@@ -362,6 +364,7 @@ export function App() {
           {route.page === 'today' ? <TodayPage key={`today-${pageKey}`} /> : null}
           {route.page === 'projects' ? <ProjectsPage key={`projects-${pageKey}`} route={route} /> : null}
           {route.page === 'overview' ? <OverviewPage key={`overview-${pageKey}`} /> : null}
+          {route.page === 'coordination' ? <CoordinationPage key={`coordination-${pageKey}`} /> : null}
           {route.page === 'requirements' ? <RequirementsPage key={`requirements-${pageKey}`} route={route} onDirtyChange={setDirty} /> : null}
           {route.page === 'tasks' ? <TasksPage key={`tasks-${pageKey}`} route={route} /> : null}
           {route.page === 'messages' ? <BoardPage key={`board-${pageKey}`} drafts={drafts} onDraft={setDraft} onDraftSaved={dropDraft} /> : null}
