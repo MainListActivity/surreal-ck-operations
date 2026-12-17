@@ -114,6 +114,7 @@ export async function runCommand<T = unknown>(command: string, input: Record<str
   } catch (error) {
     if (error instanceof SourceError) {
       if (error.code === 'unauthorized') return unauthorized();
+      if (error.code === 'forbidden') return { kind: 'error', status: 403, code: error.code, message: error.message };
       if (error.code === 'unavailable') return { kind: 'error', status: 503, code: 'unavailable', message: error.message };
       return { kind: 'error', status: 0, code: 'network', message: error.message };
     }
@@ -130,6 +131,8 @@ async function fromSource<T>(read: () => Promise<T>): Promise<Outcome<T>> {
     return { kind: 'ok', result: await read() };
   } catch (error) {
     if (error instanceof SourceError && error.code === 'unauthorized') return unauthorized();
+    if (error instanceof SourceError && error.code === 'forbidden')
+      return { kind: 'error', status: 403, code: error.code, message: error.message };
     if (error instanceof SourceError && error.code === 'unavailable')
       return { kind: 'error', status: 503, code: 'unavailable', message: error.message };
     return error instanceof SourceError && error.message
