@@ -76,8 +76,8 @@ describe('协调身份：能力与白名单', () => {
   });
 
   test('老板专属、员工与未知命令不在白名单内，即使持有全部能力', () => {
-    const all = principal(['read', 'dispatch', 'return', 'unblock', 'takeover']);
-    for (const command of ['decide', 'approve', 'reject', 'reply', 'progress', 'guard.set', 'mcp.principal.set', 'coord.principal.issue', 'task.create', 'task.void', 'submit', 'nope']) {
+    const all = principal(['read', 'dispatch', 'return', 'unblock', 'takeover', 'adjudicate']);
+    for (const command of ['decide', 'approve', 'reject', 'reply', 'progress', 'guard.set', 'mcp.principal.set', 'coord.principal.issue', 'task.create', 'task.void', 'submit', 'accept', 'adjudicate_self_test', 'nope']) {
       expect(judgeCoord(all, command).allow, command).toBe(false);
     }
   });
@@ -90,6 +90,14 @@ describe('协调身份：能力与白名单', () => {
     expect(judgeCoord(principal(['dispatch']), 'coord.dispatch').allow).toBe(true);
     expect(judgeCoord(principal(['dispatch']), 'coord.takeover').allow).toBe(false);
     expect(judgeCoord(principal(['takeover']), 'coord.takeover').allow).toBe(true);
+  });
+
+  test('读与裁决分开：只读身份不裁决，裁决身份不因此获得读', () => {
+    expect(judgeCoord(principal(['read']), 'coord.adjudicate').allow).toBe(false);
+    expect(judgeCoord(principal(['read']), 'coord.adjudicate')).toMatchObject({ allow: false, reason: expect.stringContaining('adjudicate') });
+    expect(judgeCoord(principal(['adjudicate']), 'coord.adjudicate').allow).toBe(true);
+    expect(judgeCoord(principal(['adjudicate']), 'coord.progress').allow).toBe(false);
+    expect(judgeCoord(principal(['adjudicate']), 'coord.task').allow).toBe(false);
   });
 
   test('白名单与老板命令互不相交：协调身份的命令名不落在老板接口或老板专属清单内', () => {
