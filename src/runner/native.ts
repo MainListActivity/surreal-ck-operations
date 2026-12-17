@@ -172,10 +172,10 @@ export class NativeRuntime implements AgentRuntime {
     const value = collector.value;
     return { turn, toolsCompleted: value.toolsCompleted, lastToolCompletedAt: value.lastToolCompletedAt, lastActivityAt: value.lastActivityAt };
   }
-  /** 忙的那一轮不收外部消息：催办不能打断正在跑的活。 */
+  /** 忙的那一轮不收外部消息：催办不能打断正在跑的活，收尾窗口里也不投递（status() 同样报 running）。 */
   canSend(id: string): boolean {
     const session = this.sessions.get(id);
-    return !!session && session.status === 'idle' && !!session.nativeSessionId;
+    return !!session && session.status === 'idle' && !this.settling.has(id) && !!session.nativeSessionId;
   }
   private closed = false;
   private readonly releaseWriter: () => void;
@@ -241,6 +241,7 @@ export class NativeRuntime implements AgentRuntime {
   }
   async send(id: string, prompt: string): Promise<void> {
     const s = this.get(id);
+    if (this.settling.has(id)) throw new Error('原生会话正在收尾，暂不可发送');
     if (s.status !== 'idle') throw new Error(`原生会话当前不可发送：${s.status}`);
     if (!s.nativeSessionId) throw new Error('缺少原生会话 ID，不能以新会话冒充续跑');
     await this.start(s, prompt);

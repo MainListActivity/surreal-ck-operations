@@ -273,4 +273,94 @@ describe('只有当前租约当前轮次的工具完成才能续命', () => {
     const report = await d.tick();
     expect(report.revoked).toEqual(['scoped']);
   });
+
+  test('任务对不上：同会话同轮次但凭据属于别的任务，不能延长这条租约', async () => {
+    const { w, d, inst, agent, now } = await setup();
+    w.setTurnTelemetry((a, turn) => turn === 'turn-1'
+      ? { turn, toolsCompleted: 3, lastToolCompletedAt: now * 1000, lastActivityAt: now * 1000 }
+      : undefined);
+    // sidecar 这一层：问别的任务拿不到遥测。
+    expect(w.pool.turnActivity(inst.id, 'scoped-other')).toBeUndefined();
+    const scoped = w.pool.turnActivity(inst.id, 'scoped')!;
+    expect(scoped).toBeDefined();
+    // 调度器这一层：执行端返回的凭据任务与本租约任务对不上（持有者、轮次、投递、围栏都相同）。
+    Object.assign(w.pool, { turnActivity: () => ({ ...scoped, proof: { ...scoped.proof, taskId: 'scoped-other' } }) });
+    await d.tick();
+    // 先按未知走有界核对：提醒写 checkpoint，租约不动。
+    expect(w.rows[0]!.currentEmployee).toBe(inst.id);
+    expect(w.logs.some(l => l.includes('checkpoint nudge'))).toBe(true);
+    w.setNow(now + (QUIET_MINUTES + 1) * MINUTE);
+    const report = await d.tick();
+    expect(report.revoked).toEqual(['scoped']);
+    expect(w.events).toContain('revoke:scoped');
+    expect(w.pool.turnActivity(inst.id, 'scoped')).toBeDefined();
+  });
+});
+
+describe('催办只按真实投递回执计送达，且不打断正在忙或收尾的轮次', () => {
+  const quietSetup = async () => {
+    const w = world('engineering', { journal: true });
+    w.addTask('nudge');
+    const d = w.dispatcher();
+    await d.tick();
+    const inst = w.instances[0]!;
+    const agent = inst.paseoAgentId!;
+    await w.pool.turnStarted(agent, 'turn-1');
+    const now = Math.floor(Date.now() / 1000);
+    w.rows[0]!.progressAt = now - (STALL_MINUTES + 1) * MINUTE;
+    w.setNow(now);
+    const stale = (now - (QUIET_MINUTES + 5) * MINUTE) * 1000;
+    w.setTurnTelemetry((a, turn) => turn === 'turn-1'
+      ? { turn, toolsCompleted: 1, lastToolCompletedAt: stale, lastActivityAt: stale }
+      : undefined);
+    return { w, d, inst, agent, now };
+  };
+
+  test('投递抛错：草稿保留但不标已送达，日志按实际结果说话；之后仍按有界核对回收', async () => {
+    const { w, d, inst, agent, now } = await quietSetup();
+    w.paseo.canSend = () => true;
+    w.paseo.send = async () => { w.events.push(`send-attempt:${agent}`); throw new Error('lane refused'); };
+    const sighting = await d.tick();
+    expect(sighting.revoked).toEqual([]);
+    expect(w.rows[0]!.currentEmployee).toBe(inst.id);
+    expect(w.events.filter(e => e === `send-attempt:${agent}`)).toHaveLength(1);
+    expect(w.events.filter(e => e === 'markSent:d-nudge-nudge')).toEqual([]);
+    expect(w.logs.some(l => l.includes('checkpoint nudge drafted but not delivered'))).toBe(true);
+    expect(w.logs.some(l => l.includes('checkpoint nudge delivered'))).toBe(false);
+    // 有界核对之后安静仍超过静默窗：租约回收。
+    w.setNow(now + (QUIET_MINUTES + 1) * MINUTE);
+    const report = await d.tick();
+    expect(report.revoked).toEqual(['nudge']);
+  });
+
+  test('投递成功：取得回执才标已送达一次，忙轮或收尾中不投递也不打断', async () => {
+    const { w, d, inst, agent } = await quietSetup();
+    w.paseo.canSend = () => true;
+    w.paseo.send = async (id, body) => { w.events.push(`send:${id}`); w.sentBodies.push({ id, body }); };
+    const sighting = await d.tick();
+    expect(sighting.revoked).toEqual([]);
+    expect(w.events.filter(e => e === `send:${agent}`)).toHaveLength(1);
+    expect(w.events.filter(e => e === 'markSent:d-nudge-nudge')).toHaveLength(1);
+    expect(w.sentBodies).toHaveLength(1);
+    expect(w.logs.some(l => l.includes('checkpoint nudge delivered'))).toBe(true);
+    expect(w.events.filter(e => e.startsWith('stop:'))).toEqual([]);
+    // 同一轮再次 tick：仍在静默窗内有界核对，不重复催办、不重复标送达。
+    await d.tick();
+    expect(w.events.filter(e => e === `send:${agent}`)).toHaveLength(1);
+    expect(w.events.filter(e => e === 'markSent:d-nudge-nudge')).toHaveLength(1);
+    expect(w.rows[0]!.currentEmployee).toBe(inst.id);
+
+    // 执行端报忙（或在收尾窗口）：不能收消息就不投递，也不留送达标记。
+    const busy = await quietSetup();
+    busy.w.agents.set(busy.agent, { id: busy.agent, status: 'running' });
+    busy.w.paseo.canSend = () => false;
+    busy.w.paseo.send = async () => { busy.w.events.push(`send-attempt:${busy.agent}`); };
+    const waiting = await busy.d.tick();
+    expect(waiting.revoked).toEqual([]);
+    expect(busy.w.events.filter(e => e.startsWith('send-attempt:'))).toEqual([]);
+    expect(busy.w.events.filter(e => e === 'markSent:d-nudge-nudge')).toEqual([]);
+    expect(busy.w.events.filter(e => e.startsWith('stop:'))).toEqual([]);
+    expect(busy.w.logs.some(l => l.includes('holder busy, checkpoint nudge not delivered (no interruption)'))).toBe(true);
+    expect(busy.w.rows[0]!.currentEmployee).toBe(busy.inst.id);
+  });
 });

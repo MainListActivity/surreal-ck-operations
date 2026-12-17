@@ -134,6 +134,9 @@ test('业务收尾完成前保持忙碌，关闭等待收尾后才释放节点�
   try {
     const id = await f.runtime.spawn(input()); await f.runtime.activate(id); await until(() => entered);
     expect((await f.runtime.status(id))?.status).toBe('running');
+    // 收尾窗口与 status() 一致：不能收外部消息，催办不能投递进正在收尾的会话。
+    expect(f.runtime.canSend(id)).toBe(false);
+    await expect(f.runtime.send(id, 'nudge')).rejects.toThrow('收尾');
     let closed = false;
     const stopping = f.runtime.close().then(() => { closed = true; });
     await Bun.sleep(10); expect(closed).toBe(false);
