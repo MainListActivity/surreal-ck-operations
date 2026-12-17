@@ -18,9 +18,10 @@ const HARD_CAP_MINUTES = 270;  // 硬上限：再新的进展也不能一直占�
  * 但不发 result 终态——整轮没有最终文本，会话一直 busy。
  * 这正是生产里被误回收的那一轮：工具在跑、租约在、但没有收尾文本。
  *
- * `continuous` 一直发工具（这一轮一直在动手）；`once` 只发一次（之后这一轮安静下来）。
+ * `continuous` 一直发工具（这一轮一直在动手）；`once` 只发一次（之后这一轮安静下来）；
+ * `failing` 一直发失败的工具结果（`is_error: true`）：工具都在结束，但没有一次成功完成。
  */
-function nativeClientScript(dir: string, mode: 'continuous' | 'once'): string {
+function nativeClientScript(dir: string, mode: 'continuous' | 'once' | 'failing'): string {
   const script = join(dir, `native-client-${mode}.mjs`);
   writeFileSync(script, [
     'process.stdin.resume();',
@@ -29,11 +30,11 @@ function nativeClientScript(dir: string, mode: 'continuous' | 'once'): string {
     'let n = 0;',
     'const work = () => {',
     '  const id = "tool-" + (++n);',
-    '  emit({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: "echo working" } }] } });',
-    '  emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false }] } });',
+    '  emit({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: "false" } }] } });',
+    `  emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: ${mode === 'failing'} }] } });`,
     '};',
     'work();',
-    mode === 'continuous' ? 'setInterval(work, 40);' : 'setInterval(() => {}, 1000);',
+    mode === 'once' ? 'setInterval(() => {}, 1000);' : 'setInterval(work, 40);',
   ].join('\n'));
   return script;
 }
@@ -41,7 +42,7 @@ function nativeClientScript(dir: string, mode: 'continuous' | 'once'): string {
 interface NativeTurn { runtime: NativeRuntime; sessionId: string; turnId: string }
 
 /** 真原生执行端：真子进程、真事件流、真工具完成；这一轮没有最终文本。 */
-async function liveNativeTurn(dir: string, employeeId: string, clock: { now: () => number }, mode: 'continuous' | 'once'): Promise<NativeTurn> {
+async function liveNativeTurn(dir: string, employeeId: string, clock: { now: () => number }, mode: 'continuous' | 'once' | 'failing'): Promise<NativeTurn> {
   const runtime = new NativeRuntime({
     root: join(dir, 'runtime'), host: 'test-native',
     command: () => [process.execPath, nativeClientScript(dir, mode)],
@@ -294,6 +295,69 @@ describe('只有当前租约当前轮次的工具完成才能续命', () => {
     expect(report.revoked).toEqual(['scoped']);
     expect(w.events).toContain('revoke:scoped');
     expect(w.pool.turnActivity(inst.id, 'scoped')).toBeDefined();
+  });
+
+  test('连续只有失败 tool_result 的真实原生流：不算进展、不延寿，也没有重复派工与交卷', async () => {
+    const w = world('engineering', { journal: true });
+    w.addTask('native-failing');
+    const d = w.dispatcher();
+    await d.tick();
+    const inst = w.instances[0]!;
+    const dir = mkdtempSync(join(tmpdir(), 'native-turn-'));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const clock = { now: () => Date.now() };
+    const turn = await liveNativeTurn(dir, inst.id, clock, 'failing');
+    const { runtime, sessionId, turnId } = turn;
+    inst.paseoAgentId = sessionId;
+    w.pool.bindAgent(inst.id, sessionId);
+    await w.pool.turnStarted(sessionId, turnId);
+    w.agents.set(sessionId, { id: sessionId, status: 'running' });
+    w.paseo.status = async id => id === sessionId ? await runtime.status(id) : undefined;
+    w.paseo.logsTail = async () => '';
+    w.paseo.canSend = id => runtime.canSend(id);
+    w.paseo.send = async (id, body) => { w.events.push(`send:${id}`); return runtime.send(id, body); };
+    w.paseo.stop = async id => { w.events.push(`stop:${id}`); return runtime.stop(id); };
+    const telemetry = (runtime as { turnActivity?: (a: string, t: string) => TurnActivity | undefined }).turnActivity?.bind(runtime);
+    w.setTurnTelemetry((agent, turn) => telemetry?.(agent, turn));
+
+    // 真子进程一直在发失败 tool_result：工具都结束了，但没有一次成功完成。
+    const first = await waitForToolCompletion(turn);
+    expect(first).toBeGreaterThan(0);
+    const observed = runtime.turnActivity(sessionId, turnId)!;
+    expect(observed.toolsCompleted).toBeGreaterThan(0);
+    expect(observed.lastToolCompletedAt).toBeUndefined();
+
+    const base = Math.floor(clock.now() / 1000);
+    w.rows[0]!.progressAt = base - (STALL_MINUTES + 1) * MINUTE;
+    w.setNow(base);
+    const before = { delivery: w.rows[0]!.row.delivery_id, fence: w.rows[0]!.row.fence, employee: w.rows[0]!.currentEmployee };
+    const sighting = await d.tick();
+    // 只是一次有界核对，不是无限续命：催办没能送达（这一轮正忙），租约原封不动。
+    expect(sighting.revoked).toEqual([]);
+    expect(w.rows[0]!.currentEmployee).toBe(before.employee);
+    expect(w.rows[0]!.row.delivery_id).toBe(before.delivery);
+    expect(w.rows[0]!.row.fence).toBe(before.fence);
+    expect(w.logs.some(l => l.includes('checkpoint nudge not delivered'))).toBe(true);
+    // 有界核对阶段没有重复派工：仍然只有最初的这一次认领。
+    expect(w.events.filter(e => e.startsWith('claim:'))).toHaveLength(1);
+    const priorEvents = w.events.length;
+
+    // 失败工具源源不断，压过静默窗之后仍按有界核对收回：连续失败不能延寿。
+    clock.now = () => (base + (QUIET_MINUTES + 1) * MINUTE) * 1000;
+    const later = await waitForToolCompletion(turn, first);
+    expect(later).toBeGreaterThan(first);
+    w.setNow(base + (QUIET_MINUTES + 1) * MINUTE);
+    const report = await d.tick();
+    expect(report.revoked).toEqual(['native-failing']);
+    expect(w.events).toContain('revoke:native-failing');
+
+    // 回收之前那次租约里没有第二次认领，也没有重复交卷或复核；回收之后最多只是一次新的正常派工。
+    expect(w.events.slice(0, priorEvents).filter(e => e.startsWith('claim:'))).toHaveLength(1);
+    expect(w.events.slice(priorEvents).filter(e => e.startsWith('claim:')).length).toBeLessThanOrEqual(1);
+    expect(w.events.filter(e => e.startsWith('submit:') || e.startsWith('review:'))).toEqual([]);
+    expect(w.events.filter(e => e.startsWith('send:'))).toEqual([]);
+    expect(w.events.filter(e => e === `stop:${sessionId}`)).toHaveLength(1);
+    await runtime.close();
   });
 });
 

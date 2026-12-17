@@ -78,6 +78,11 @@ SIGINT/SIGTERM 停止派工循环，再停止本执行器拥有的进程组并�
 
 催办（提醒写 checkpoint）只在执行端能收消息时才投递：忙的那一轮不被打断，投递失败只留草稿、不标已送达，日志按实际投递结果说话。
 
+
+装配路径覆盖：NativeRuntime（活动采集 → `turnActivity`/`canSend`）→ `src/runner/company.ts` 的 sidecar 遥测注入 → `SidecarPool.turnActivity`（journal 当前轮次与本租约凭据）→ `Dispatcher.leaseTurnActivity`（会话、任务、投递、围栏、轮次全对上）→ `holderWorking`；催办走 `Dispatcher` 的 `paseo.canSend`（原生执行端）。测试用真实隔离 `NativeRuntime` 子进程与真实 stream-json 事件流，覆盖成功工具续命、连续失败工具不延寿（无重复派工/交卷）、安静回收、硬上限、各类不匹配、催办未回执/抛错/忙与收尾窗口。
+
+未测范围：Paseo CLI 通道不提供 `turnActivity`/`canSend`（按未知与可收处理，仍走旧判据），云端 HTTP 网关与生产实时钟下的长静默未实测（测试用活动时钟压缩时间），进程重启后的 journal 持久化沿用既有夹具，未在本用例中重跑。
+
 ## 验证范围
 
 新增测试使用真实子进程执行可控 fixture，验证首轮绑定、stdin、provider 终态、续跑、重复发送、进程停止、输出上限、重启与单写者。公司 fork 临时数据库测试验证节点归属、看板合并、心跳及既有任务/消息/运维作业竞争认领。
