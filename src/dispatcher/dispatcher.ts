@@ -38,6 +38,7 @@ import { isRepoLockError } from '../core-errors.ts';
 import { BLOCK_TEXT, dispatchNoticeText, evaluateDispatch, globalBlock, repoName, reviewPlanOf, type BlockCode, type DispatchPhase, type DispatchVerdict, type EvaluatedEntry, type GlobalBlock, type WorkflowState } from './dispatch-blocked.ts';
 export type { BlockCode, DispatchPhase, DispatchVerdict } from './dispatch-blocked.ts';
 import type { BoardEmployeeView, BoardNextEntry, BoardPhase, BoardQueueItem, BoardView } from '../board.ts';
+import type { LeaseTurnActivity } from '../runner/contracts.ts';
 
 /**
  * Weight factor for a prior hand of a review task (SYS-DISP IR01): they claimed execute but never wrote code with
@@ -573,6 +574,11 @@ export interface SidecarBridge {
   claimDenial(instId: string): string | undefined;
   maintainLease?(inst: EmployeeInst, taskId: string): Promise<boolean>;
   hasPendingResult?(instId: string, taskId: string, deliveryId?: string): boolean;
+  /**
+   * 本次租约（task + delivery + fence）里、当前那一轮的工具完成遥测；缺省或 undefined = 未知，
+   * 既不能当成「还在干」，也不能当成「什么都没干」。
+   */
+  turnActivity?(instId: string, taskId: string): LeaseTurnActivity | undefined;
   /** Records the freshly spawned Paseo agentId for this instance. */
   readWorkspace?(inst: EmployeeInst, taskId?: string, project?: string): Promise<WorktreeAssignment | undefined>;
   releaseWorkspace?(inst: EmployeeInst): Promise<void>;
@@ -810,6 +816,8 @@ export class Dispatcher {
   private readonly closedSince = new Map<string, number>();
   /** agentId → last timeline tail of a stalled busy holder, when it last changed, and the task it was holding. */
   private readonly activity = new Map<string, { tail: string; at: number; task: string }>();
+  /** agentId → 租约内轮次遥测的观察：最后一次看见这一轮在动手的时刻、轮次与任务。 */
+  private readonly turnSeen = new Map<string, { turn: string; at: number; task: string }>();
   /** agentId → the served model already reported as waiting for its provider: one line per episode, not per tick. */
   private readonly driftWaitLogged = new Map<string, string>();
   /** The last quota-floor line written. A subscription can stay below the floor for days; one line per change, not per tick. */
@@ -1371,9 +1379,12 @@ export class Dispatcher {
       }
       if (state === 'busy') {
         if (!stale) await owner.resolveNotice(`runtime-uncertain:${task.currentEmployee}:${task.id}`);
-        if (stale && !(now - task.progressAt! <= cfg.stallMinutes * 60 * STALL_ACTIVITY_CAP &&
-          await this.stillWorking(inst!.paseoAgentId!, task, cfg.stallMinutes, now))) {
+        // 遥测优先：这一次租约的当前轮次里还有成功的工具完成，就说明这一轮真的在动手，
+        // 不能按「没动静」回收；遥测缺失或对不上就是未知，仍按时间线与静默窗的既有判据走。
+        const working = stale ? await this.holderWorking(inst!, task, cfg.stallMinutes, now) : true;
+        if (stale && !(now - task.progressAt! <= cfg.stallMinutes * 60 * STALL_ACTIVITY_CAP && working)) {
           this.activity.delete(inst!.paseoAgentId!);
+          this.turnSeen.delete(inst!.paseoAgentId!);
           try {
             await paseo.stop(inst!.paseoAgentId!);
             // Some hosts acknowledge the stop request before the process actually ends.
@@ -2343,6 +2354,70 @@ export class Dispatcher {
   }
 
   /**
+   * 这次租约的持有者还在干活吗？
+   *
+   * 先看租约内的工具完成遥测：只有「当前租约（task + delivery + fence）当前那一轮」里成功完成的工具
+   * 才算数。原生执行端的会话时间线在整轮里不动，光看它会把一个正在干活的轮次误判成卡住；
+   * 反过来，旧会话、别的任务、别的投递、别的围栏、别的轮次、心跳与无关租户的计数都不能延长租约。
+   * 遥测缺失或对不上就是「未知」：这时退回时间线与静默窗的既有判据，判据本身仍然是有界的。
+   */
+  private async holderWorking(inst: EmployeeInst, task: SupervisedTask, stallMinutes: number, now: number): Promise<boolean> {
+    const scoped = await this.leaseTurnActivity(inst, task);
+    if (!scoped) return this.stillWorking(inst.paseoAgentId!, task, stallMinutes, now);
+    // 工具完成时刻是执行端的毫秒时钟；这一层的时间是公司库的统一秒时钟，换算后再比。
+    const last = scoped.lastToolCompletedAt === undefined ? undefined : Math.floor(scoped.lastToolCompletedAt / 1000);
+    if (last !== undefined && now - last < ACTIVITY_WINDOW_SECONDS) {
+      // 这一轮刚成功完成过工具：还在干。记下这一刻，让「安静下来」从最后一次完成起算。
+      this.turnSeen.set(inst.paseoAgentId!, { turn: scoped.turn, at: now, task: task.id });
+      return true;
+    }
+    // 有遥测但这一轮已经安静：先给一次有界核对（提醒写 checkpoint），再按静默窗回收。
+    const seen = this.turnSeen.get(inst.paseoAgentId!);
+    if (!seen || seen.task !== task.id || seen.turn !== scoped.turn) {
+      this.turnSeen.set(inst.paseoAgentId!, { turn: scoped.turn, at: now, task: task.id });
+      await this.requestCheckpoint(task, inst.paseoAgentId!, stallMinutes);
+      return true;
+    }
+    return now - seen.at < ACTIVITY_WINDOW_SECONDS;
+  }
+
+  /**
+   * 这一次租约（task + delivery + fence）当前那一轮的工具完成遥测。
+   * 任何一项对不上——持有者、任务、投递、围栏、轮次——都不是本租约的证据，按没有证据处理。
+   */
+  private async leaseTurnActivity(inst: EmployeeInst, task: SupervisedTask): Promise<LeaseTurnActivity | undefined> {
+    const bridge = this.deps.sidecar;
+    if (!bridge?.turnActivity) return undefined;
+    let scoped: LeaseTurnActivity | undefined;
+    try { scoped = bridge.turnActivity(inst.id, task.id); } catch { scoped = undefined; }
+    if (!scoped) return undefined;
+    if (scoped.agent !== inst.paseoAgentId) return undefined;
+    if (scoped.proof.taskId !== task.id) return undefined;
+    if (!task.row.delivery_id || scoped.proof.deliveryId !== task.row.delivery_id) return undefined;
+    if (!Number.isInteger(task.row.fence) || scoped.proof.fence !== task.row.fence) return undefined;
+    return scoped;
+  }
+
+  /**
+   * 提醒持有者写 checkpoint。只有拿到投递回执（ACK）才算「已提醒」；
+   * 持有者正忙着的时候不去打断它：这一轮不收外部消息，催办就留到下一轮，
+   * 投递失败也不谎称已送达。
+   */
+  private async requestCheckpoint(task: SupervisedTask, agent: string, stallMinutes: number): Promise<boolean> {
+    const deliverable = this.deps.paseo.canSend?.(agent) ?? true;
+    if (!deliverable) {
+      this.log(`stalled ${task.id}: holder busy, checkpoint nudge not delivered (no interruption)`);
+      return false;
+    }
+    const sent = await this.sendNotice(task.id, 'nudge', agent, task.currentEmployee ?? '',
+      `任务 ${task.id} 已 ${stallMinutes} 分钟没有 checkpoint，到下一个节点调用 sck call checkpoint 写明进展。`);
+    this.log(sent
+      ? `stalled ${task.id}: busy holder still observed, checkpoint nudge delivered`
+      : `stalled ${task.id}: busy holder still observed, checkpoint nudge drafted but not delivered`);
+    return sent;
+  }
+
+  /**
    * progress_at moves only on checkpoint, so a long build or test run looks exactly like a hung turn. A busy holder
    * past stallMinutes keeps its turn while its timeline tail keeps changing; one whose tail stood still for
    * ACTIVITY_WINDOW_SECONDS is hung. The first stalled sighting of a task also asks the employee for a checkpoint.
@@ -2353,9 +2428,7 @@ export class Dispatcher {
     const seen = this.activity.get(agent);
     if (!seen || seen.task !== task.id) {
       this.activity.set(agent, { tail, at: now, task: task.id });
-      await this.sendNotice(task.id, 'nudge', agent, task.currentEmployee ?? '',
-        `任务 ${task.id} 已 ${stallMinutes} 分钟没有 checkpoint，到下一个节点调用 sck call checkpoint 写明进展。`);
-      this.log(`stalled ${task.id}: busy holder still observed, checkpoint requested`);
+      await this.requestCheckpoint(task, agent, stallMinutes);
       return true;
     }
     if (seen.tail !== tail) this.activity.set(agent, { tail, at: now, task: task.id });

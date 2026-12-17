@@ -34,6 +34,11 @@ export interface AgentActivity {
   tool?: string;
   toolStartedAt?: number;
   toolsCompleted: number;
+  /**
+   * 最近一次「成功」工具完成的时刻（毫秒时钟；失败的工具不算）。只有它能证明这一轮真的在动手：
+   * 心跳、上传、失败的工具和助手文字都不算。
+   */
+  lastToolCompletedAt?: number;
   /** Only counts from a successful structured todo write; no task text or tool arguments are stored. */
   checklist?: { done: number; total: number; at: number };
   events: ActivityEvent[];
@@ -178,6 +183,8 @@ export class ActivityCollector {
     if (!tool) return;
     this.tools.delete(id); this.value.toolsCompleted++;
     tool.action.state = failed ? 'failed' : 'ok'; tool.action.endedAt = at;
+    // 只有成功结束的工具算“这一轮在动手”；失败的工具、心跳与上传都不算。
+    if (!failed) this.value.lastToolCompletedAt = at;
     if (!failed && tool.updatesChecklist && tool.sequence > this.checklistSequence) {
       this.value.checklist = tool.checklist ? {...tool.checklist, at: tool.at} : undefined;
       this.checklistSequence = tool.sequence;

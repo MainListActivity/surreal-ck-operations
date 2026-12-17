@@ -284,6 +284,9 @@ export function company(): Promise<Company> {
       },
       nativeExecution: runtimeOptions.native,
       managedLifecycle: true,
+      // 租约内的工具完成遥测：只有执行端自己知道某一轮真的完成了工具。
+      // 执行端不提供时缺省，租约判读按「未知」处理。
+      turnActivity: (agent: string, turn: string) => runtimeOptions?.gateway.turnActivity?.(agent, turn),
       // Read-only facts for retiring a captured result whose delivery no longer exists. The task row is the lease
       // authority and the employee row is the identity authority; the idempotency row is the delivery authority —
       // it exists only inside the committed transition, so it proves the write landed even when its reply was lost.
