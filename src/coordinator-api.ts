@@ -6,8 +6,11 @@
 import { RecordId, type Surreal } from 'surrealdb';
 import { audit, guardRowsOf, HARD_OWNER_ONLY, matchesCommand, protectedOwnerOnlyOf } from './command-guard.ts';
 import { coordInScope, judgeCoord, type CoordPrincipal, type CoordScope } from './coordinator.ts';
+import { coordAdjudicate } from './coordinator-adjudication.ts';
 import { coordDispatch, coordReturn, coordTakeover, coordUnblock, readCoordSeat } from './coordinator-actions.ts';
 import { CompanyError } from './core-errors.ts';
+import { isoDateTimeOf, isoSecondsOf } from './iso-time.ts';
+import type { ReportFacts } from './self-test.ts';
 import { clip, redactText } from './ops/redact.ts';
 
 /** 单次进度明细的上限；汇总总数不受分页影响，超出时明示 truncated。 */
@@ -39,11 +42,15 @@ const keyOf = (value: unknown, table: string): string | undefined => {
   if (typeof value === 'string' && value.startsWith(`${table}:`)) return value.slice(table.length + 1);
   return undefined;
 };
-/** 时间：SDK 给的 Date、unix 秒（任务的租约与进展字段）或文本，统一成 ISO。 */
+/**
+ * 时间：任务的租约与进展字段是 unix 秒，审计与验收证据的 at 是数据库 datetime。
+ * SDK 2.2.2 给的 datetime 是 DateTime 对象（不是 Date 实例，instanceof Date 为 false），String() 即带纳秒的 ISO 文本；
+ * 只认 Date 会把这类时间全部读成 null，所以 datetime 走共用的毫秒 ISO 归一化（与协调席快照同一条转换）。
+ */
 const isoOf = (value: unknown): string | null => {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'number') return new Date(value * 1000).toISOString();
-  return typeof value === 'string' ? value : null;
+  if (typeof value === 'number') return isoSecondsOf(value);
+  const iso = isoDateTimeOf(value);
+  return iso === '' ? null : iso;
 };
 const clipped = (value: unknown, max: number): string | null => (typeof value === 'string' ? clip(redactText(value), max) : null);
 
@@ -84,6 +91,7 @@ function scopeWhere(scope: CoordScope): { where: string; vars: Record<string, un
 function taskView(id: string, row: TaskRow, nowSec: number) {
   const state = textOf(row.state) ?? 'unknown';
   const facts = factsOf(row);
+  // 有效负责人：员工 id 在库里是纯字符串（库不接受链接形式）；租约过期就不是负责人。
   const holder = typeof row.current_employee === 'string' && typeof row.lease_expires_at === 'number' && row.lease_expires_at > nowSec
     ? row.current_employee : null;
   return {
@@ -161,6 +169,8 @@ async function taskDetailOf(db: Surreal, row: TaskRow, id: string, now: Date) {
 export interface CoordActionDeps {
   /** 退回落库后回收任务的工作树；未注入时不回收（周期清扫仍会回收）。 */
   reclaimWorktree?: (treeId: string) => Promise<unknown>;
+  /** 读一个任务的自测报告与其证据索引（只读该任务自己的证据目录）；未注入时裁决不可用。 */
+  selfTestReader?: (taskId: string) => Promise<ReportFacts>;
 }
 
 async function run(db: Surreal, command: string, input: Record<string, unknown>, principal: CoordPrincipal, now: Date, deps: CoordActionDeps = {}): Promise<unknown> {
@@ -183,6 +193,8 @@ async function run(db: Surreal, command: string, input: Record<string, unknown>,
       return coordUnblock({ db, principal, now }, input);
     case 'coord.takeover':
       return coordTakeover({ db, principal, now }, input);
+    case 'coord.adjudicate':
+      return coordAdjudicate({ db, principal, now, reclaimWorktree: deps.reclaimWorktree }, input, { selfTestReader: deps.selfTestReader });
     default:
       throw new CompanyError('forbidden', '协调身份不能调用该命令（老板专属或未开放）');
   }
