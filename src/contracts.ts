@@ -1,3 +1,5 @@
+import type { SubmissionRound, SubmissionView } from './submission-receipt.ts';
+
 /** v1 core/adapter boundary. The sidecar adapter supplies an opaque credential on every call. */
 /** 'owner' is the control-plane principal (no employee_def); 'gm' is a retired literal kept only so legacy enrollment fixtures can be mapped to owner. */
 export type Role = 'gm' | 'owner' | 'product' | 'engineering' | 'ai-content' | 'concept-design' | 'asset-production' | 'screenwriter' | 'story-author' | 'cinematography' | 'qa' | 'cs';
@@ -655,6 +657,17 @@ export interface CompanyCore {
   listWorktreeAudits?(credential: Credential, limit?: number): Promise<Array<Record<string, unknown>>>;
   heartbeat(credential: Credential, proof: LeaseProof): Promise<ClaimResult>;
   checkpoint(credential: Credential, proof: LeaseProof, evidence: Evidence): Promise<TaskView>;
+  /**
+   * 暂存一次交卷结论：受管执行轮次的耐久交接检查点。暂存不是入审，它不写 submit 审计、不改任务
+   * 状态、不续租，只在自己的租约围栏内落一条脱敏记录，让同任务的新持有人能只读核实旧轮交到哪一步。
+   * 可选：旧适配器没有它时，交卷照旧只写在本地交接文件里，只是不留公司侧耐久检查点。
+   */
+  stageSubmission?(credential: Credential, proof: LeaseProof, payload: { text: string; sha?: string }): Promise<SubmissionRound>;
+  /**
+   * 只读：一个任务的交卷回执三态（仅暂存/已入审/中断待核实）。可选：旧适配器没有它时，读侧
+   * 只返回任务本身，交卷回执缺席而不是编造。
+   */
+  submissionState?(credential: Credential, taskId: TaskId): Promise<SubmissionView>;
   submit(credential: Credential, proof: LeaseProof, evidence: Evidence): Promise<TaskView>;
   accept(credential: Credential, proof: LeaseProof, evidence: Evidence): Promise<TaskView>;
   returnTask(credential: Credential, proof: LeaseProof, evidence: Evidence): Promise<TaskView>;
