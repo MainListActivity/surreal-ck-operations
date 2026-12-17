@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { RecordId, type Surreal } from 'surrealdb';
+import { ROLES, type Role } from './contracts.ts';
 import { CompanyError } from './core-errors.ts';
 import { isoDateTimeOf } from './iso-time.ts';
 import { redactText } from './ops/redact.ts';
@@ -226,6 +227,26 @@ const safe = (value: unknown, field: string, max = 4000) => {
   const result = text(value, field, max);
   if (redactText(result) !== result) throw new CompanyError('invalid', `${field} 不得含凭证`);
   return result;
+};
+/** 岗位标识须在公司岗位词表内（'owner' 另外判定：老板复核属于保留边界）。 */
+const roleOf = (value: unknown, field: string): Role => {
+  const result = key(value, field);
+  if (!ROLES.includes(result as Role)) throw new CompanyError('invalid', `${field} 无效`);
+  return result as Role;
+};
+const referencesOf = (value: unknown): string[] => {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 20 || value.some((item) => typeof item !== 'string')) {
+    throw new CompanyError('invalid', 'references 无效');
+  }
+  return (value as string[]).map((item) => safe(item, 'reference', 500));
+};
+const acIdsOf = (value: unknown): string[] => {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 20 || value.some((item) => typeof item !== 'string')) {
+    throw new CompanyError('invalid', 'acIds 无效');
+  }
+  return (value as string[]).map((item) => text(item, 'acId', 80));
 };
 
 /** 老板视图可选的项目过滤：省略或 null 即全部项目；显式列表须为合法项目标识，拒绝通配与空列表。 */
@@ -538,6 +559,205 @@ export class CoordinationDesk {
       seat_revision: seatRevision, expected, reason, explanation, supplement, references, digest, receipt,
       model_probes: [...this.modelLimitProbes],
       verification: verification ? new RecordId('acceptance_evidence', verification) : undefined }));
+  }
+
+  /**
+   * 新建就绪工单（协调身份的最窄项目级提交）：只在授权项目与显式岗位内建一张普通工单
+   * （kind='task'，非代码写入工作意向 → 无代码交付验收基线）。老板复核、发布/部署/门禁类与老板专属字段一律不在本动作内。
+   * 与 requestKey 绑定：同键同内容重放返回首次结果，同键异内容冲突；任务 audit 写 coordination_create。
+   */
+  async create(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const g = await this.grant();
+    const project = key(input.project, 'project');
+    if (!g.projects.includes(project)) throw new CompanyError('forbidden', '项目不在协调授权范围');
+    const executorRole = roleOf(input.executorRole, 'executorRole');
+    const reviewerRole = roleOf(input.reviewerRole, 'reviewerRole');
+    if (!g.roles.includes(executorRole) || !g.roles.includes(reviewerRole)) {
+      throw new CompanyError('forbidden', '岗位不在协调授权范围');
+    }
+    const title = safe(input.title, 'title', 200);
+    if (title.length < 3) throw new CompanyError('invalid', 'title 无效');
+    const context = safe(input.context, 'context', 20000);
+    const requirement = input.requirement === undefined ? undefined : safe(input.requirement, 'requirement', 20000);
+    const acceptanceText = input.acceptanceText === undefined ? undefined : safe(input.acceptanceText, 'acceptanceText', 20000);
+    const tag = input.tag === undefined ? undefined : key(input.tag, 'tag');
+    const requestKey = key(input.requestKey, 'requestKey');
+    const digest = hash({ project, title, context, executorRole, reviewerRole, requirement, acceptanceText, tag });
+    const receipt = coordinationRecord('create', hash([this.subject, requestKey]));
+    const task = new RecordId('task', randomUUID());
+    const result = await this.run(`BEGIN;
+      ${GRANT}
+      LET $prior = SELECT * FROM ONLY $receipt;
+      IF $prior != NONE {
+        IF $prior.digest != $digest { THROW 'coordination idempotency conflict' };
+        RETURN $prior;
+      } ELSE {
+        LET $p = SELECT * FROM ONLY $project_record;
+        IF $p = NONE { THROW 'coordination forbidden' };
+        CREATE ONLY $task CONTENT {
+          title: $title, context: $context, executor_role: $executor_role, reviewer_role: $reviewer_role,
+          project: $project_record, tag: $tag, requirement: $requirement, acceptance_text: $acceptance_text,
+          state: 'ready', version: 1, fence: 0, kind: 'task', created_at: time::now(),
+          submitted_by: NONE, current_employee: NONE, previous_employee: NONE, handover: NONE,
+          delivery_id: NONE, lease_expires_at: NONE, resume_role: NONE, resume_state: 'ready', blocked_to: NONE,
+          acceptance_legacy: true, acceptance_head: NONE, acceptance_attempt: 0
+        };
+        CREATE audit CONTENT { task: $task, actor: $subject, action: 'coordination_create',
+          evidence: $evidence, version: 1, at: time::now() };
+        LET $created = CREATE ONLY $receipt CONTENT { kind: 'coordination_create', task: $task, subject: $subject,
+          digest: $digest, at: time::now(),
+          result: { taskId: record::id($task), project: $project_id, executorRole: $executor_role,
+            reviewerRole: $reviewer_role, state: 'ready', version: 1 } } RETURN AFTER;
+        RETURN $created;
+      };
+      COMMIT;`, {
+      task, project_record: new RecordId('project', project), project_id: project,
+      executor_role: executorRole, reviewer_role: reviewerRole, title, context, requirement, acceptance_text: acceptanceText,
+      tag, digest, receipt,
+      evidence: `协调席 ${this.subject} 新建工单：${title}`,
+    });
+    return (result.result ?? {}) as Record<string, unknown>;
+  }
+
+  /**
+   * 派工：只作用于授权内、ready、无派工尝试在途且无有效员工租约的任务（不打断在途员工）。
+   * 版本相符才推进版本并记理由；与 requestKey 绑定，重放读回首次结果。
+   */
+  async dispatch(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const task = new RecordId('task', key(String(input.taskId ?? '').replace(/^task:/, ''), 'taskId'));
+    const expected = revision(input.expectedVersion);
+    const reason = safe(input.reason, 'reason', 2000);
+    if (reason.length < 2) throw new CompanyError('invalid', 'reason 无效');
+    const requestKey = key(input.requestKey, 'requestKey');
+    const digest = hash({ task: String(task), expected, reason });
+    const receipt = coordinationRecord('dispatch', hash([this.subject, requestKey]));
+    const result = await this.run(`BEGIN;
+      ${GRANT}
+      LET $t = SELECT * FROM ONLY $task;
+      ${SCOPE}
+      ${NO_OWNER_GATE}
+      LET $prior = SELECT * FROM ONLY $receipt;
+      IF $prior != NONE {
+        IF $prior.digest != $digest { THROW 'coordination idempotency conflict' };
+        RETURN $prior;
+      } ELSE {
+        IF $t.version != $expected OR $t.state != 'ready' OR $t.dispatch_attempt != NONE OR
+          ($t.current_employee != NONE AND ($t.lease_expires_at ?? 0) > time::unix(time::now())) {
+          THROW 'coordination task conflict'
+        };
+        LET $next = UPDATE ONLY $task SET version = $t.version + 1 RETURN AFTER;
+        LET $created = CREATE ONLY $receipt CONTENT { kind: 'coordination_dispatch', task: $task, subject: $subject,
+          digest: $digest, at: time::now(),
+          result: { taskId: record::id($task), reason: $reason, beforeVersion: $t.version, afterVersion: $next.version,
+            beforeState: $t.state, afterState: $next.state } } RETURN AFTER;
+        CREATE audit CONTENT { task: $task, actor: $subject, action: 'coordination_dispatch',
+          evidence: $evidence, version: $next.version, at: time::now() };
+        RETURN $created;
+      };
+      COMMIT;`, {
+      task, expected, reason, digest, receipt,
+      evidence: `协调席 ${this.subject} 派工：${reason}`,
+    });
+    return (result.result ?? {}) as Record<string, unknown>;
+  }
+
+  /**
+   * 非审批性质的返工/补证裁决：只在授权内、review、无派工尝试在途且无有效员工租约时生效，把任务退回 ready 等执行者补证或返工，
+   * 写回因（含引用证据与验收条目）。未采纳的提议与本次送审派生的计划中任务作废，员工占用解除；不通过验收、不代老板放行。
+   * 工作树回收由周期清扫接管（云端没有本机文件系统）。
+   */
+  async rework(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const task = new RecordId('task', key(String(input.taskId ?? '').replace(/^task:/, ''), 'taskId'));
+    const expected = revision(input.expectedVersion);
+    const mode = input.mode === undefined ? 'rework' : input.mode;
+    if (mode !== 'rework' && mode !== 'supplement') throw new CompanyError('invalid', 'mode 须为 rework 或 supplement');
+    const reason = safe(input.reason, 'reason', 4000);
+    if (reason.length < 2) throw new CompanyError('invalid', 'reason 无效');
+    const references = referencesOf(input.references);
+    const acIds = acIdsOf(input.acIds);
+    const requestKey = key(input.requestKey, 'requestKey');
+    const digest = hash({ task: String(task), expected, mode, reason, references, acIds });
+    const receipt = coordinationRecord('return', hash([this.subject, requestKey]));
+    const result = await this.run(`BEGIN;
+      ${GRANT}
+      LET $t = SELECT * FROM ONLY $task;
+      ${SCOPE}
+      ${NO_OWNER_GATE}
+      LET $prior = SELECT * FROM ONLY $receipt;
+      IF $prior != NONE {
+        IF $prior.digest != $digest { THROW 'coordination idempotency conflict' };
+        RETURN $prior;
+      } ELSE {
+        IF $t.version != $expected OR $t.state != 'review' OR $t.dispatch_attempt != NONE OR
+          ($t.current_employee != NONE AND ($t.lease_expires_at ?? 0) > time::unix(time::now())) {
+          THROW 'coordination task conflict'
+        };
+        UPDATE lane_note SET state = 'removed', updated_at = time::now() WHERE source_task = $task AND state = 'proposed' AND phase = 'execute';
+        LET $sid = SELECT VALUE <string>record::id(id) FROM audit WHERE task = $task AND action = 'submit' ORDER BY at DESC LIMIT 1;
+        LET $proposal_rows = SELECT * FROM task WHERE parent = $task AND proposed_in IN ($sid ?? []) AND state = 'planned';
+        UPDATE task SET state = 'void', version += 1 WHERE parent = $task AND proposed_in IN ($sid ?? []) AND state = 'planned';
+        FOR $c IN $proposal_rows {
+          CREATE audit CONTENT { task: $c.id, actor: $subject, action: 'proposal_voided', evidence: '提交被退回，提议任务作废', version: $c.version + 1, at: time::now() };
+        };
+        LET $next = UPDATE ONLY $task SET state = 'ready', current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE,
+          previous_employee = NONE, handover = NONE, version = $t.version + 1 RETURN AFTER;
+        UPDATE employee SET active_task = NONE WHERE active_task = $task;
+        LET $created = CREATE ONLY $receipt CONTENT { kind: 'coordination_return', task: $task, subject: $subject,
+          digest: $digest, at: time::now(),
+          result: { taskId: record::id($task), mode: $mode, reason: $reason, references: $references, acIds: $ac_ids,
+            beforeVersion: $t.version, afterVersion: $next.version, beforeState: $t.state, afterState: $next.state } } RETURN AFTER;
+        CREATE audit CONTENT { task: $task, actor: $subject, action: 'return', evidence: $evidence,
+          version: $next.version, at: time::now(), phase: 'review' };
+        RETURN $created;
+      };
+      COMMIT;`, {
+      task, expected, mode, reason, references, ac_ids: acIds, digest, receipt,
+      evidence: `协调席 ${this.subject} 退回${mode === 'supplement' ? '补证' : '返工'}：${reason}${references.length ? `\n引用：${references.join('；')}` : ''}${acIds.length ? `\n验收条目：${acIds.join('、')}` : ''}`,
+    });
+    return (result.result ?? {}) as Record<string, unknown>;
+  }
+
+  /**
+   * 授权范围内一张工单的只读明细：进度字段、最近报告（submit/checkpoint/block 审计正文）与不可变交卷证据
+   * （acceptance_evidence 行：sha、核验、来源、版本）及解阻记录。范围外拒绝。
+   */
+  async detail(taskId: string): Promise<Record<string, unknown>> {
+    const task = new RecordId('task', key(String(taskId ?? '').replace(/^task:/, ''), 'taskId'));
+    const g = await this.grant();
+    const row = await this.db.select<Record<string, unknown>>(task);
+    if (!row || !g.roles.includes(String(row.executor_role ?? '')) ||
+      (!g.tasks.includes(String(task.id)) && !g.projects.includes(keyOf(row.project) ?? ''))) {
+      throw new CompanyError('forbidden', '任务不在协调范围');
+    }
+    const [reports, evidence] = await this.db.query<[Array<Record<string, unknown>>, Array<Record<string, unknown>>]>(`
+      SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
+        FROM audit WHERE task = $task AND action IN ['submit', 'checkpoint', 'block'] ORDER BY at DESC LIMIT 20;
+      SELECT id, ac_id, kind, sha, environment, attempt, evidence_type, source, verified, verifier, actor, at,
+        criteria_version, task_version, digest
+        FROM acceptance_evidence WHERE task = $task ORDER BY at DESC LIMIT 50;`, { task });
+    return {
+      task: {
+        id: recordText(row.id), title: String(row.title ?? ''), state: String(row.state ?? ''), version: Number(row.version),
+        project: keyOf(row.project), executorRole: String(row.executor_role ?? ''), reviewerRole: String(row.reviewer_role ?? ''),
+        currentEmployee: keyOf(row.current_employee) ?? null,
+        leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null,
+        submittedBy: keyOf(row.submitted_by) ?? null, acceptedBy: keyOf(row.accepted_by) ?? null,
+      },
+      reports: (reports ?? []).map((item) => {
+        const body = textOf(item.evidence);
+        return { id: recordText(item.id), action: String(item.action ?? ''), actor: keyOf(item.actor) ?? '',
+          version: typeof item.version === 'number' ? item.version : null, at: isoOf(item.at),
+          ...(body === undefined ? {} : { text: body }) };
+      }),
+      evidence: (evidence ?? []).map((item) => ({
+        id: recordText(item.id), acId: String(item.ac_id ?? ''), kind: String(item.kind ?? ''), sha: String(item.sha ?? ''),
+        environment: item.environment ?? null, attempt: item.attempt ?? null, evidenceType: String(item.evidence_type ?? ''),
+        source: item.source ?? null, verified: item.verified === true, verifier: String(item.verifier ?? ''),
+        actor: String(item.actor ?? ''), at: isoOf(item.at), criteriaVersion: item.criteria_version ?? null,
+        taskVersion: item.task_version ?? null, digest: String(item.digest ?? ''),
+      })),
+      resolutions: await readCoordinationResolutions(this.db, task),
+    };
   }
 }
 
