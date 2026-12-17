@@ -30,6 +30,10 @@ import { companyBlock, companyParts } from './company-context.ts';
 import type { AdminSummary, CompanyPart, ContextView, HistoryPageView, PageInfo, ReferencesCut, TaskTextSegment, WorktreePageView, WorktreeRefsSegment } from './contracts.ts';
 import { CLEANUP_BUDGET_MS, SnapshotStore, type SnapshotBuildStats, type SnapshotHeader, type SnapshotKind, type SnapshotLimits, untilAt } from './snapshot-store.ts';
 import { arrivedAt } from './reply-clock.ts';
+import {
+  buildSubmission, stagedDigest, stagedExcerpt, submissionNote,
+  SUBMISSION_LABELS, type SubmissionAuditRow, type SubmissionRound, type SubmissionView,
+} from './submission-receipt.ts';
 import { HANDOVER_ROWS, HANDOVER_OPS_ROWS } from './handover-window.ts';
 import type { EmployeeDef, Workforce } from './workforce.ts';
 import { FaultStore, type FaultCredential, type FaultReportResult, type FaultReserveResult } from './fault-store.ts';
@@ -1492,8 +1496,10 @@ export class SurrealCompanyCore implements CompanyCore {
     if (params.taskId !== undefined) {
       if (params.cursor !== undefined) throw new CompanyError('invalid', 'a cursor pages a listing; one task is read without it');
       const task = await this.getTask(credential, params.taskId as TaskId);
+      // 一个任务的答案带交卷回执：员工与协调席在同一个只读入口看见三态，而不是靠工具返回推断。
+      const submission = await this.submissionOf(task);
       const view: ContextView = {
-        principal: actor, ...withCompany, tasks: [detailTaskView(task, params.fields)],
+        principal: actor, ...withCompany, tasks: [{ ...detailTaskView(task, params.fields), submission }],
         ...(params.paged ? { page: { pageSize: params.pageSize, returned: 1, hasMore: false, total: 1, budgetBytes: RESPONSE_BUDGET_BYTES } } : {}),
       };
       return completeOrRefuse(view, `task ${task.id}`,
@@ -2246,7 +2252,7 @@ export class SurrealCompanyCore implements CompanyCore {
       IF $t.dispatch_attempt != NONE AND !$heartbeat AND !$checkpoint {
         LET $attempt = SELECT * FROM ONLY $t.dispatch_attempt;
         IF $attempt.state != 'pending' OR $attempt.employee != $employee OR $attempt.delivery != $delivery OR $attempt.fence != $fence OR $who.dispatch_attempt != $t.dispatch_attempt { THROW 'dispatch result conflict' };
-        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $t.version + 1, at: time::now(), phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $t.version + 1, at: time::now(), delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
         UPDATE ONLY $t.dispatch_attempt SET result_confirmed = true,
           result_action = $action, result_version = $t.version, result_audit = $audit, result_at = time::now();
       };
@@ -2292,7 +2298,7 @@ export class SurrealCompanyCore implements CompanyCore {
         };
       };
       IF !$heartbeat AND ($t.dispatch_attempt = NONE OR $checkpoint) {
-        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $next.version, at: time::now(), recovery_reason: $recovery_reason, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $next.version, at: time::now(), recovery_reason: $recovery_reason, delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
       };
       ${idem ? 'CREATE ONLY $idem CONTENT { at: time::now(), payload_digest: $digest, result: $next };' : ''}
       RETURN $next;
@@ -2391,7 +2397,7 @@ export class SurrealCompanyCore implements CompanyCore {
         current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE,
         version = $t.version + 1 RETURN AFTER;
       UPDATE employee SET active_task = NONE WHERE id = $actor AND active_task = $task;
-      CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'released', evidence: $evidence, version: $next.version, at: time::now(), phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
+      CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'released', evidence: $evidence, version: $next.version, at: time::now(), delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
       CREATE ONLY $idem CONTENT { at: time::now(), payload_digest: $digest, result: $next };
       RETURN $next;
       COMMIT;`;
@@ -2417,6 +2423,81 @@ export class SurrealCompanyCore implements CompanyCore {
       throw error;
     }
   }
+  /**
+   * 暂存一次交卷结论：受管执行轮次的耐久交接检查点。
+   *
+   * 暂存不是入审。它不写 submit 审计，不改任务状态，不续租，也不消费版本号；它只在自己的租约围栏内
+   * 落一条耐久记录，让同任务的新持有人能只读核实旧轮做过什么、交到哪一步。围栏按
+   * employee+delivery+fence 校验：旧轮、新 fence、跨任务与无权限的写入一律拒绝。摘要先脱敏再截断，
+   * 审计里只有必要的那一段，原始会话与凭证不进这条记录。
+   */
+  async stageSubmission(credential: Credential, proof: LeaseProof, payload: { text: string; sha?: string }): Promise<SubmissionRound> {
+    const actor = await this.authorized(credential);
+    if (!Number.isSafeInteger(proof.fence) || proof.fence < 1 || !proof.deliveryId) throw new CompanyError('invalid', 'Invalid lease proof');
+    const body = String(payload.text ?? '').trim();
+    if (!body) throw new CompanyError('invalid', 'Staged result needs text');
+    const excerpt = stagedExcerpt(body);
+    const digest = stagedDigest(body);
+    const sha = payload.sha && /^[0-9a-f]{40}$/i.test(payload.sha) ? payload.sha.toLowerCase() : undefined;
+    const auditId = id('audit', randomUUID());
+    const query = `BEGIN;
+      LET $now = time::unix(time::now());
+      LET $who = SELECT * FROM ONLY $actor;
+      LET $t = SELECT * FROM ONLY $task;
+      IF $who = NONE OR $who.revoked = true OR $t = NONE { THROW 'not found or revoked' };
+      IF $t.state = 'void' { THROW 'task retired' };
+      IF $t.lease_expires_at <= $now { THROW 'lease expired' };
+      IF $t.current_employee != $employee OR $t.delivery_id != $delivery OR $t.fence != $fence { THROW 'stale lease or version' };
+      IF 'execute' NOT IN $who.capabilities OR $t.state != 'doing' OR $t.executor_role != $who.role { THROW 'execute denied' };
+      LET $existing = (SELECT VALUE id FROM audit WHERE task = $task AND action = 'submit_staged' AND delivery = $delivery AND summary_digest = $digest LIMIT 1)[0];
+      IF $existing = NONE {
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'submit_staged', evidence: $excerpt,
+          version: $t.version, at: time::now(), delivery: $delivery, fence: $fence, staged_action: 'submit',
+          summary_digest: $digest, sha: $sha, phase: 'execute' };
+      };
+      RETURN $audit;
+      COMMIT;`;
+    await this.txTask(query, {
+      actor: id('employee', actor.employeeId), employee: actor.employeeId,
+      task: id('task', proof.taskId), delivery: proof.deliveryId, fence: proof.fence,
+      excerpt, digest, sha: sha ?? null, audit: auditId,
+    });
+    // 回执引用的是真正落库的那条检查点（同一投递的重复暂存不会另起一行）。
+    const rows = await this.db.query<[Array<{ id?: unknown }>]>(
+      `SELECT id FROM audit WHERE task = $task AND action = 'submit_staged' AND delivery = $delivery ORDER BY at DESC, id DESC LIMIT 1;`,
+      { task: id('task', proof.taskId) });
+    const ref = rows?.[0]?.[0]?.id;
+    const auditRef = ref === undefined || ref === null ? undefined : String(ref);
+    return {
+      state: 'staged', label: SUBMISSION_LABELS.staged, delivery: proof.deliveryId, fence: proof.fence,
+      boundary: 'current', summaryDigest: digest, summaryExcerpt: excerpt, ...(sha ? { sha } : {}),
+      ...(auditRef ? { auditRef } : {}),
+      note: submissionNote('staged', proof.deliveryId, proof.deliveryId, undefined, auditRef),
+    };
+  }
+
+  /**
+   * 只读：一个任务的交卷回执。三态里只有权威审计算「已入审」；旧轮的暂存结论保持可辨，并标明
+   * 旧轮与当前投递的边界，调用方只读核实，不得据此自动接纳或复投。
+   */
+  async submissionState(credential: Credential, taskId: TaskId): Promise<SubmissionView> {
+    const task = await this.getTask(credential, taskId);
+    return this.submissionOf(task);
+  }
+
+  /** 交卷回执的投影：暂存检查点与权威动作都从审计读，任务授权已在上游完成。 */
+  private async submissionOf(task: TaskView): Promise<SubmissionView> {
+    const rows = await this.db.query<[SubmissionAuditRow[]]>(
+      `SELECT id, action, delivery, staged_action, fence, version, evidence, summary_digest, sha, <string>at AS at FROM audit
+        WHERE task = $task AND action IN ['submit_staged', 'submit', 'owner_submit'] ORDER BY at DESC, id DESC LIMIT 200;`,
+      { task: id('task', task.id) });
+    return buildSubmission({
+      ...(task.deliveryId ? { deliveryId: task.deliveryId } : {}),
+      ...(task.fence !== undefined ? { fence: task.fence } : {}),
+      taskState: task.state,
+    }, rows?.[0] ?? []);
+  }
+
   /**
    * `quotaResetsAt` is set only for a subscription quota or rate-limit block. The task then stays
    * quiet for owner until that instant, and the employee's provider leaves dispatch until then too.

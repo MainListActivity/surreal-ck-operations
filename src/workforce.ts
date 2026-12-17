@@ -1243,7 +1243,7 @@ export class Workforce {
         current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE,
         handover = true, previous_employee = $employee, version = $t.version + 1 RETURN AFTER;
       UPDATE employee SET active_task = NONE WHERE active_task = $task;
-      CREATE audit CONTENT { task: $task, actor: $actor, action: 'revoked', evidence: $evidence, version: $next.version, at: time::now() };
+      CREATE audit CONTENT { task: $task, actor: $actor, action: 'revoked', evidence: $evidence, version: $next.version, at: time::now(), delivery: $t.delivery_id };
       COMMIT;`, { task: id('task', taskId), employee: employeeId, evidence, actor }).responses();
     return responses.every(r => r.success);
   }
