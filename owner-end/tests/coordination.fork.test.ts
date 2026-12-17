@@ -83,6 +83,8 @@ beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), 'coordination-fork-'));
   await start();
   await company.bootstrap();
+  await company.db.query("UPSERT ONLY $p CONTENT { name: 'coordination_test', repo_path: 'fixture' };",
+    { p: new RecordId('project', 'coordination_test') });
   await mcpPrincipalUpsert(company.db, { sub: subject, providers: ['company-coordinator'], enabled: true, label: '合成协调身份' },
     { subject, enabled: true, projects: ['coordination_test'], tasks: [], roles: ['engineering'] });
 }, 60000);
@@ -391,4 +393,91 @@ run('SQL 快照与对全部审计和活动事实的完整重放一致；同一�
   for (const row of fromSql.tasks) for (const event of [row.progress, row.activity, row.selfReport, row.acceptance]) {
     if (event) expect(event.at).toMatch(ISO_MS);
   }
+});
+
+
+run('协调席可控新建：授权项目与显式岗位内建就绪普通工单；幂等重放、同键异内容冲突、范围与保留边界拒绝', async () => {
+  const creator = 'synthetic-create-check';
+  await mcpPrincipalUpsert(company.db, { sub: creator, providers: ['company-coordinator'], enabled: true, label: '新建验证' },
+    { subject: creator, enabled: true, projects: ['coordination_test'], tasks: [], roles: ['engineering', 'qa'] });
+  const make = new CoordinationDesk(company.db, creator);
+  const requestKey = crypto.randomUUID();
+  const input = { project: 'coordination_test', title: '合成新建工单', context: '在授权范围内新建一张普通工单',
+    executorRole: 'engineering', reviewerRole: 'qa', requirement: '只读检查', acceptanceText: '有审计记录', requestKey };
+  const created = await make.create(input);
+  expect(created).toMatchObject({ project: 'coordination_test', executorRole: 'engineering', reviewerRole: 'qa', state: 'ready', version: 1 });
+  const taskId = String(created.taskId).replace(/^task:/, '');
+  expect(await make.create(input)).toEqual(created);
+  const [same] = await company.db.query<[Array<Record<string, unknown>>]>(
+    "SELECT id FROM task WHERE title = '合成新建工单';");
+  expect(same).toHaveLength(1);
+  await expect(make.create({ ...input, title: '同键另一张工单' })).rejects.toMatchObject({ code: 'conflict' });
+  const [audits] = await company.db.query<[Array<Record<string, unknown>>]>(
+    "SELECT action, version FROM audit WHERE task = $task AND action = 'coordination_create';", { task: new RecordId('task', taskId) });
+  expect(audits).toHaveLength(1);
+  expect(audits[0]).toMatchObject({ action: 'coordination_create', version: 1 });
+  await expect(make.create({ ...input, project: 'another_project', requestKey: crypto.randomUUID() })).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(make.create({ ...input, executorRole: 'cs', requestKey: crypto.randomUUID() })).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(make.create({ ...input, reviewerRole: 'owner', requestKey: crypto.randomUUID() })).rejects.toMatchObject({ code: 'forbidden' });
+  const [still] = await company.db.query<[Array<Record<string, unknown>>]>(
+    "SELECT id FROM task WHERE title = '合成新建工单';");
+  expect(still).toHaveLength(1);
+});
+
+run('协调派工：只对授权内 ready 工单推进版本并留痕，重放读回首次结果；非 ready 与范围外拒绝', async () => {
+  const creator = 'synthetic-create-check';
+  const make = new CoordinationDesk(company.db, creator);
+  const created = await make.create({ project: 'coordination_test', title: '合成派工工单',
+    context: '派工与版本推进复验', executorRole: 'engineering', reviewerRole: 'qa', requestKey: crypto.randomUUID() });
+  const taskId = String(created.taskId).replace(/^task:/, '');
+  const key = crypto.randomUUID();
+  const input = { taskId, expectedVersion: 1, reason: '授权内派工复验', requestKey: key };
+  const d = await make.dispatch(input);
+  expect(d).toMatchObject({ beforeVersion: 1, afterVersion: 2, beforeState: 'ready', afterState: 'ready' });
+  expect(await make.dispatch(input)).toEqual(d);
+  await expect(make.dispatch({ ...input, requestKey: crypto.randomUUID() })).rejects.toMatchObject({ code: 'conflict' });
+  const doing = await seed({ state: 'doing', version: 2 }, false);
+  await expect(make.dispatch({ taskId: doing, expectedVersion: 2, reason: '非 ready 拒绝', requestKey: crypto.randomUUID() }))
+    .rejects.toMatchObject({ code: 'conflict' });
+  const outsider = 'synthetic-scope-check';
+  await mcpPrincipalUpsert(company.db, { sub: outsider, providers: ['company-coordinator'], enabled: true, label: '范围外验证' },
+    { subject: outsider, enabled: true, projects: ['another_project'], tasks: [], roles: ['engineering'] });
+  await expect(new CoordinationDesk(company.db, outsider).dispatch({ taskId, expectedVersion: 2, reason: '范围外派工', requestKey: crypto.randomUUID() }))
+    .rejects.toMatchObject({ code: 'forbidden' });
+});
+
+run('协调返工/补证裁决：review 退回 ready、留 return 审计、不通过验收', async () => {
+  const make = new CoordinationDesk(company.db, 'synthetic-create-check');
+  const id = await seed({ state: 'review', version: 5, submitted_by: 'synthetic-worker' }, false);
+  const key = crypto.randomUUID();
+  const input = { taskId: id, expectedVersion: 5, mode: 'supplement', reason: '提交报告引用不全，需补证',
+    references: ['audit:synthetic-submit'], requestKey: key };
+  const r = await make.rework(input);
+  expect(r).toMatchObject({ mode: 'supplement', beforeVersion: 5, afterVersion: 6, beforeState: 'review', afterState: 'ready' });
+  expect(await make.rework(input)).toEqual(r);
+  expect(await company.db.select(new RecordId('task', id))).toMatchObject({ state: 'ready', version: 6 });
+  const [returns] = await company.db.query<[Array<Record<string, unknown>>]>(
+    "SELECT action, version, phase FROM audit WHERE task = $task AND action = 'return';", { task: new RecordId('task', id) });
+  expect(returns).toHaveLength(1);
+  expect(returns[0]).toMatchObject({ action: 'return', version: 6, phase: 'review' });
+  await expect(make.rework({ ...input, requestKey: crypto.randomUUID() })).rejects.toMatchObject({ code: 'conflict' });
+});
+
+run('协调只读工单明细与不可变交卷证据；范围外拒绝', async () => {
+  const make = new CoordinationDesk(company.db, 'synthetic-create-check');
+  const id = await seed({ state: 'review', version: 3 }, false);
+  await company.db.query(`CREATE $ev CONTENT { task: $task, ac_id: 'AC-BASE-IMPL-1', kind: 'machine', sha: $sha,
+      evidence_type: 'ci-run', source: $source,
+      verified: true, verifier: 'github-actions', actor: 'fixture', at: time::now(), criteria_version: 1, task_version: 3, digest: $digest };
+    CREATE audit CONTENT { task: $task, actor: 'synthetic-submitter', action: 'submit', evidence: '合成提交报告正文', version: 3, at: time::now() };`,
+  { ev: new RecordId('acceptance_evidence', crypto.randomUUID()), task: new RecordId('task', id), sha: 'b'.repeat(40),
+    source: { provider: 'github-actions', runUrl: 'https://github.com/x/y/actions/runs/1' }, digest: crypto.randomUUID() });
+  const detail = await make.detail(id);
+  expect(detail.task).toMatchObject({ state: 'review', version: 3 });
+  const reports = detail.reports as Array<Record<string, unknown>>;
+  expect(reports.some(row => row.action === 'submit' && String(row.text ?? '').includes('合成提交报告'))).toBe(true);
+  const evidence = detail.evidence as Array<Record<string, unknown>>;
+  expect(evidence).toHaveLength(1);
+  expect(evidence[0]).toMatchObject({ acId: 'AC-BASE-IMPL-1', kind: 'machine', verified: true });
+  await expect(new CoordinationDesk(company.db, 'synthetic-scope-check').detail(id)).rejects.toMatchObject({ code: 'forbidden' });
 });

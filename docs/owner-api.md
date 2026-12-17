@@ -114,5 +114,9 @@
 - `coordination_takeover`：传 `seat`、`session`、`expectedRevision`、`handoff`、`requestKey`；初始修订为 0。成功后修订加一。先读交接再接管；旧修订及旧会话重放不得覆盖新席位。员工任务和租约不受影响。
 - `coordination_unblock`：传 `taskId`、`seat`、`session`、`seatRevision`、`expectedVersion`、`reason`、`explanation`、`supplement`、`references`、`requestKey`；`reason` 为 `missing_tool`、`unclear_context`、`verified_model_limit` 或 `unknown`。仅恢复当前版本有真实阻塞审计、无有效员工租约且非保留关口的任务。分类为模型能力不足（`verified_model_limit`）目前一律拒绝：仓库内尚无服务端可核验的模型能力探针种类，自报、任意 `acceptance_evidence` 行或自称的 `coordination_reason` 都不能通过；待可信探针落地后再开放。在此之前请改用 `missing_tool`、`unclear_context` 或 `unknown`，不自动归罪模型。
 - `coordination_resolutions`：传 `taskId`，只读实际成功解阻记录；完工后仍可复盘。
+- `coordination_create`（最窄项目级新建）：传 `project`、`title`、`context`、`executorRole`、`reviewerRole`，可选 `requirement`、`acceptanceText`、`tag`、`requestKey`。只在授权的 `projects` 与显式 `roles` 内建一张就绪的普通工单（`kind=task`、`state=ready`，无代码写入工作意向）。老板复核、发布/部署/门禁类与老板专属字段不在本动作内。与 `requestKey` 绑定：同键同内容重放返回首次结果，同键异内容冲突；任务 audit 记 `coordination_create`。
+- `coordination_dispatch`（派工）：传 `taskId`、`expectedVersion`、`reason`、`requestKey`。只作用于授权内、`ready`、无派工尝试在途且无有效员工租约的工单；版本相符才推进版本并留痕（`coordination_dispatch`），不打断在途员工。
+- `coordination_return`（非审批性质返工/补证裁决）：传 `taskId`、`expectedVersion`、`mode`（`rework` 或 `supplement`）、`reason`、`references`、`acIds`、`requestKey`。只作用于授权内 `review` 工单，把任务退回 `ready`、作废未采纳提议并解除员工占用；不通过验收、不代老板放行。
+- `coordination_task`（只读工单与不可变交卷证据）：传 `taskId`，返回授权范围内该任务的进度字段、最近报告（`submit`/`checkpoint`/`block` 审计正文）、`acceptance_evidence` 行（sha、核验、来源、版本）与解阻记录；范围外拒绝。
 本次具体补充与任务状态、阻塞审计引用在同一事务落库；下一棒认领时随交接窗口带给员工，标为“协调席补充”，不冒充老板答复。原审批、独立验收、发布/高影响保护保持不变。#2356 的报告裁决和 #2357 的身份签发、派工/退回工具不在本单冒充实现；完整自主协调闭环由其调用这些领域接口集成。
 验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。
