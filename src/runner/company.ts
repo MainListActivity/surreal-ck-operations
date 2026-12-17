@@ -26,6 +26,7 @@ import { ownerApi, RUNNER_ONLY_COMMANDS } from "../owner-api.ts";
 import type { CloudRoute } from "./sidecar.ts";
 import type { RuntimeHost as PaseoApi } from "./host.ts";
 import type { AgentRuntime } from "./contracts.ts";
+import type { ReportFacts } from "../self-test.ts";
 
 export interface Company {
   routineSweep?: PeriodicSweep;
@@ -49,6 +50,8 @@ export interface Company {
   messages: OutboundMessageStore;
   /** 协调退回后回收任务工作树（与员工退回同一事件点）；没有工作树配置时为空操作。 */
   reclaimWorktree?: (treeId: string) => Promise<unknown>;
+  /** 读一个任务的自测报告与其证据索引（只读该任务自己的证据目录）；协调身份的裁决用它。 */
+  selfTestReader?: (taskId: string) => Promise<ReportFacts>;
   steward?: NodeSteward;
   /** Absolute path of the sck CLI, as the dispatcher resolves it. */
   sckBin: string;
@@ -398,6 +401,7 @@ export function company(): Promise<Company> {
     }) : undefined;
     return readyCompany={ routineSweep, runtime: paseo, native: runtimeOptions?.native, runnerId: runtimeOptions?.runner?.id, nodeId, runnerVersion: async () => runtimeOptions?.release?.version ?? "dev", runnerSha: runtimeOptions?.release?.sha ?? "dev", messages, steward, db, owner, workforce, dispatcher, core, sidecar, opsRepo, ops, sckBin, opsJobs,
       reclaimWorktree: (treeId: string) => core.worktrees?.reclaimEvent(treeId, 'return') ?? Promise.resolve(),
+      selfTestReader: selfTestReaderFor(join(dirname(runDir), "evidence")),
       get paseo(){ return currentHost(); } };
   })();
   boot.catch(() => { boot = undefined; }); // a failed boot must not poison later calls

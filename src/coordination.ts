@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
+import { isoDateTimeOf } from './iso-time.ts';
 import { redactText } from './ops/redact.ts';
 
 /** #2357 的身份适配层只传已验签 subject；作用域和撤销始终从公司库重读，不信请求参数。 */
@@ -197,17 +198,10 @@ const keyOf = (value: unknown): string | undefined => value instanceof RecordId 
   : typeof value === 'string' ? canon(value) : undefined;
 const recordText = (value: unknown): string => value instanceof RecordId ? value.toString() : String(value ?? '');
 /**
- * 数据库 datetime 的 JS 形态随 SDK 变化：Date，或者 String() 即带纳秒的 ISO 文本的对象。统一截到毫秒 ISO；
- * 无法识别的时间返回空串，排在最前，不会冒充最新事实。
+ * 数据库 datetime 的 JS 形态随 SDK 变化（见 src/iso-time.ts）：Date，或 String() 即带纳秒的 ISO 文本的对象。
+ * 统一截到毫秒 ISO；无法识别的时间返回空串，排在最前，不会冒充最新事实。
  */
-const ISO_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
-const isoOf = (value: unknown): string => {
-  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : '';
-  const match = ISO_TIME.exec(String(value ?? ''));
-  if (!match) return '';
-  const ms = Date.parse(`${match[1]}.${(match[2] ?? '').padEnd(3, '0').slice(0, 3)}${match[3]}`);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
-};
+const isoOf = isoDateTimeOf;
 const bodyOf = (evidence: string): string => redactText(evidence).slice(0, 2000);
 /** 模型自报正文：脱敏、截断；空正文视为没有正文，不写 text 字段。 */
 const textOf = (evidence: unknown): string | undefined => {

@@ -9,6 +9,7 @@
 import { RecordId, type Surreal } from 'surrealdb';
 import type { CoordPrincipal } from './coordinator.ts';
 import { CompanyError } from './core-errors.ts';
+import { isoDateTimeOf } from './iso-time.ts';
 import { redactText } from './ops/redact.ts';
 
 const TASK_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -18,7 +19,7 @@ const SESSION = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const COORD_UNBLOCK_REASONS = ['missing_tool', 'unclear_context', 'verified_model_limit', 'unknown'] as const;
 export type CoordUnblockReason = (typeof COORD_UNBLOCK_REASONS)[number];
 
-interface ActionContext {
+export interface ActionContext {
   db: Surreal;
   principal: CoordPrincipal;
   now: Date;
@@ -67,7 +68,7 @@ const referencesOf = (value: unknown): string[] => {
 };
 
 /** 库内 THROW 的消息映射到对外错误码；其余原样抛。 */
-function actionError(error: unknown): CompanyError {
+export function coordActionError(error: unknown): CompanyError {
   if (error instanceof CompanyError) return error;
   const message = error instanceof Error ? error.message : String(error);
   if (/coordinator revoked|coordinator expired/.test(message)) return new CompanyError('unauthorized', '协调凭证已失效');
@@ -85,18 +86,19 @@ export interface CoordSeat {
   subject: string;
   session: string;
   handoff: string;
-  at: unknown;
+  /** 毫秒 ISO；库里是数据库 datetime，SDK 给的是 DateTime 对象，统一归一化后再给调用方。 */
+  at: string | null;
 }
 
 /** 授权范围在事务内的复核：范围维度都用 OR 连接，与 coordinator.ts 的 coordInScope、进度查询的 scopeWhere 同一语义。 */
-const SCOPE_SQL = `
+export const COORD_SCOPE_SQL = `
   LET $in_scope = ($t.id IN $scope_tasks)
     OR (array::len($scope_projects) > 0 AND ($t.project IN $scope_projects OR (($t.project IS NONE OR $t.project IS NULL) AND $t.goal.project IN $scope_projects)))
     OR (array::len($scope_roles) > 0 AND ($t.executor_role IN $scope_roles OR $t.reviewer_role IN $scope_roles));
   IF $t = NONE OR !$in_scope { THROW 'coordinator forbidden' };
 `;
 /** 凭证仍有效：以库里当前登记为准（撤销即时生效）；过期按调用时刻 $at 判定。摘要比对的是凭证本身（$digest），不是请求摘要。 */
-const LIVE_SQL = `
+export const COORD_LIVE_SQL = `
   LET $p = SELECT principals FROM ONLY $principals;
   LET $list = IF $p != NONE AND $p.principals != NONE THEN $p.principals ELSE [] END;
   LET $me = $list[WHERE sub = $sub][0] ?? NONE;
@@ -104,13 +106,13 @@ const LIVE_SQL = `
   IF (<datetime>$me.expires_at) <= $at { THROW 'coordinator expired' };
 `;
 /** 老板保留边界（任务侧）：老板复核的任务，以及发布、部署、门禁类任务，协调身份不处理。命令级的老板保护在 coordinator-api.ts 判定。 */
-const BOUNDARY_SQL = `
+export const COORD_BOUNDARY_SQL = `
   IF $t.reviewer_role = 'owner' OR $t.kind IN ['release', 'deploy', 'gate'] { THROW 'coordinator forbidden' };
 `;
 /** 员工租约仍有效：在途员工的任务不被协调动作打断。 */
 const LEASE_HELD_SQL = `($t.current_employee != NONE AND ($t.lease_expires_at ?? 0) > time::unix(time::now()))`;
 
-const scopeVars = (principal: CoordPrincipal) => ({
+export const coordScopeVars = (principal: CoordPrincipal) => ({
   sub: principal.sub,
   digest: principal.digest ?? '',
   principals: new RecordId('company_meta', 'coordinator_principals'),
@@ -123,7 +125,7 @@ const scopeVars = (principal: CoordPrincipal) => ({
 type Receipt = { digest?: string; tree?: unknown; result?: Record<string, unknown> };
 
 /** 语句失败的原因：第一条真正的失败，其余“因前面失败而未执行”的不作为原因。 */
-function failureOf(responses: ReadonlyArray<{ success: boolean; error?: { message?: string } }>): Error | undefined {
+export function coordFailureOf(responses: ReadonlyArray<{ success: boolean; error?: { message?: string } }>): Error | undefined {
   const failed = responses.filter((response) => !response.success);
   if (failed.length === 0) return undefined;
   const message = failed.map((response) => response.error?.message ?? '').find((text) => !text.includes('not executed due to'))
@@ -139,10 +141,10 @@ const resultOf = (response: unknown): unknown => (typeof response === 'object' &
  * 读回同键回执。先复核凭证仍有效（撤销与过期即使是重放也立即拒绝）；同键同内容返回首次结果，同键异内容冲突；没有回执返回 undefined。
  */
 async function readReceipt(ctx: ActionContext, receipt: RecordId, digest: string): Promise<Receipt | undefined> {
-  const responses = await ctx.db.query<unknown[]>(`${LIVE_SQL}\nSELECT * FROM ONLY $receipt;`, { ...scopeVars(ctx.principal), at: ctx.now, receipt })
-    .responses().catch((error: unknown) => { throw actionError(error); });
-  const failure = failureOf(responses);
-  if (failure) throw actionError(failure);
+  const responses = await ctx.db.query<unknown[]>(`${COORD_LIVE_SQL}\nSELECT * FROM ONLY $receipt;`, { ...coordScopeVars(ctx.principal), at: ctx.now, receipt })
+    .responses().catch((error: unknown) => { throw coordActionError(error); });
+  const failure = coordFailureOf(responses);
+  if (failure) throw coordActionError(failure);
   const row = resultOf(responses.at(-1));
   if (row === undefined || row === null) return undefined;
   const prior = row as Receipt;
@@ -158,8 +160,8 @@ async function runAction(ctx: ActionContext, receipt: RecordId, digest: string, 
   const prior = await readReceipt(ctx, receipt, digest);
   if (prior) return { receipt: prior, replayed: true };
   try {
-    const responses = await ctx.db.query<unknown[]>(sql, { ...scopeVars(ctx.principal), at: ctx.now, req_digest: digest, receipt, ...vars }).responses();
-    const failure = failureOf(responses);
+    const responses = await ctx.db.query<unknown[]>(sql, { ...coordScopeVars(ctx.principal), at: ctx.now, req_digest: digest, receipt, ...vars }).responses();
+    const failure = coordFailureOf(responses);
     if (failure) throw failure;
     const row = resultOf(responses.at(-2));
     if (!row || typeof row !== 'object') throw new Error('transaction returned no receipt');
@@ -167,12 +169,22 @@ async function runAction(ctx: ActionContext, receipt: RecordId, digest: string, 
   } catch (error) {
     const written = await readReceipt(ctx, receipt, digest);
     if (written) return { receipt: written, replayed: true };
-    throw actionError(error);
+    throw coordActionError(error);
   }
 }
 
+/** 一次席位交接：修订、会话、时间与上一棒会话，供下一棒直接续接。 */
+export interface CoordSeatHandoff {
+  at: string | null;
+  subject: string;
+  seat: string;
+  revision: number;
+  session: string;
+  previousSession?: string;
+}
+
 /** 当前席位：同一协调身份的同一席位，跨会话复用；修订号从 0 起。 */
-export async function readCoordSeat(db: Surreal, principal: CoordPrincipal, seatInput: unknown): Promise<{ current: CoordSeat | null; history: unknown[] }> {
+export async function readCoordSeat(db: Surreal, principal: CoordPrincipal, seatInput: unknown): Promise<{ current: CoordSeat | null; history: CoordSeatHandoff[] }> {
   const seat = textOf(seatInput, 'seat', 1, 128);
   if (!SEAT.test(seat)) throw new CompanyError('invalid', 'seat invalid');
   const record = new RecordId('company_meta', `coord-seat:${principal.sub}:${seat}`);
@@ -183,9 +195,15 @@ export async function readCoordSeat(db: Surreal, principal: CoordPrincipal, seat
   const row = rows?.[0];
   const current: CoordSeat | null = row ? {
     seat, revision: Number(row.revision ?? 0), subject: String(row.subject ?? principal.sub),
-    session: String(row.session ?? ''), handoff: String(row.handoff ?? ''), at: row.at ?? null,
+    session: String(row.session ?? ''), handoff: String(row.handoff ?? ''), at: isoDateTimeOf(row.at) || null,
   } : null;
-  return { current, history: history ?? [] };
+  // 交接历史的时间同样归一化：调用方按时间倒序读它来决定接哪一棒。
+  const handoffs = (history ?? []).map((item) => ({
+    at: isoDateTimeOf(item.at) || null, subject: String(item.subject ?? ''), seat: String(item.seat ?? seat),
+    revision: Number(item.revision ?? 0), session: String(item.session ?? ''),
+    ...(item.previousSession !== undefined ? { previousSession: String(item.previousSession) } : {}),
+  }));
+  return { current, history: handoffs };
 }
 
 /**
@@ -201,9 +219,9 @@ export async function coordTakeover(ctx: ActionContext, input: Record<string, un
   const expected = wholeNumber(input.expectedRevision, 'expectedRevision');
   const handoff = cleanText(input.handoff, 'handoff', 1, 8000);
   const requestKey = keyOf(input.requestKey, 'requestKey');
-  const digest = await sha(JSON.stringify({ seat, session, expected, handoff }));
+  const digest = await sha256Hex(JSON.stringify({ seat, session, expected, handoff }));
   const { receipt } = await runAction(ctx, new RecordId('company_meta', `coord-handoff:${principal.sub}:${requestKey}`), digest, `BEGIN;
-    ${LIVE_SQL}
+    ${COORD_LIVE_SQL}
     LET $seat_now = SELECT * FROM ONLY $seat_record;
     IF ($seat_now.revision ?? 0) != $expected { THROW 'coordinator seat conflict' };
     LET $next = UPSERT ONLY $seat_record CONTENT { kind: 'coord-seat', seat: $seat_id, revision: $expected + 1, subject: $subject, session: $session_id, handoff: $handoff, at: time::now() } RETURN AFTER;
@@ -216,7 +234,7 @@ export async function coordTakeover(ctx: ActionContext, input: Record<string, un
   const result = receipt.result ?? {};
   return {
     seat, revision: Number(result.revision), subject: String(result.subject ?? principal.sub), session: String(result.session ?? session),
-    handoff: String(result.handoff ?? handoff), at: result.at ?? null,
+    handoff: String(result.handoff ?? handoff), at: isoDateTimeOf(result.at) || null,
   };
 }
 
@@ -240,13 +258,13 @@ export async function coordUnblock(ctx: ActionContext, input: Record<string, unk
   const references = referencesOf(input.references);
   const requestKey = keyOf(input.requestKey, 'requestKey');
   const verification = optionalTextOf(input.verification, 'verification', 128);
-  const digest = await sha(JSON.stringify({ taskId, seat, session, expected, reason, explanation, supplement, references, verification: verification ?? null }));
+  const digest = await sha256Hex(JSON.stringify({ taskId, seat, session, expected, reason, explanation, supplement, references, verification: verification ?? null }));
   const task = new RecordId('task', taskId);
   const { receipt } = await runAction(ctx, new RecordId('company_meta', `coord-unblock:${principal.sub}:${requestKey}`), digest, `BEGIN;
-    ${LIVE_SQL}
+    ${COORD_LIVE_SQL}
     LET $t = SELECT * FROM ONLY $task;
-    ${SCOPE_SQL}
-    ${BOUNDARY_SQL}
+    ${COORD_SCOPE_SQL}
+    ${COORD_BOUNDARY_SQL}
     IF $t.version != $expected OR $t.state != 'blocked' OR $t.blocked_to != 'owner' OR $t.dispatch_attempt != NONE OR ${LEASE_HELD_SQL} {
       THROW 'coordinator task conflict'
     };
@@ -286,13 +304,13 @@ export async function coordDispatch(ctx: ActionContext, input: Record<string, un
   const expected = wholeNumber(input.expectedVersion, 'expectedVersion');
   const reason = cleanText(input.reason, 'reason', 2, 2000);
   const requestKey = keyOf(input.requestKey, 'requestKey');
-  const digest = await sha(JSON.stringify({ taskId, expected, reason }));
+  const digest = await sha256Hex(JSON.stringify({ taskId, expected, reason }));
   const task = new RecordId('task', taskId);
   const { receipt } = await runAction(ctx, new RecordId('company_meta', `coord-dispatch:${principal.sub}:${requestKey}`), digest, `BEGIN;
-    ${LIVE_SQL}
+    ${COORD_LIVE_SQL}
     LET $t = SELECT * FROM ONLY $task;
-    ${SCOPE_SQL}
-    ${BOUNDARY_SQL}
+    ${COORD_SCOPE_SQL}
+    ${COORD_BOUNDARY_SQL}
     IF $t.version != $expected OR $t.state != 'ready' OR $t.dispatch_attempt != NONE OR ${LEASE_HELD_SQL} { THROW 'coordinator task conflict' };
     LET $next = UPDATE ONLY $task SET version = $t.version + 1 RETURN AFTER;
     CREATE ONLY $receipt CONTENT { kind: 'coord-dispatch', task: $task, subject: $subject, digest: $req_digest, at: time::now(),
@@ -322,13 +340,13 @@ export async function coordReturn(ctx: ActionContext, input: Record<string, unkn
   const references = referencesOf(input.references);
   const acIds = Array.isArray(input.acIds) ? input.acIds.filter((item): item is string => typeof item === 'string' && item.length <= 80).slice(0, 20) : [];
   const requestKey = keyOf(input.requestKey, 'requestKey');
-  const digest = await sha(JSON.stringify({ taskId, expected, mode, reason, references, acIds }));
+  const digest = await sha256Hex(JSON.stringify({ taskId, expected, mode, reason, references, acIds }));
   const task = new RecordId('task', taskId);
   const { receipt, replayed } = await runAction(ctx, new RecordId('company_meta', `coord-return:${principal.sub}:${requestKey}`), digest, `BEGIN;
-    ${LIVE_SQL}
+    ${COORD_LIVE_SQL}
     LET $t = SELECT * FROM ONLY $task;
-    ${SCOPE_SQL}
-    ${BOUNDARY_SQL}
+    ${COORD_SCOPE_SQL}
+    ${COORD_BOUNDARY_SQL}
     IF $t.version != $expected OR $t.state != 'review' OR $t.dispatch_attempt != NONE OR ${LEASE_HELD_SQL} { THROW 'coordinator task conflict' };
     UPDATE lane_note SET state = 'removed', updated_at = time::now() WHERE source_task = $task AND state = 'proposed' AND phase = 'execute';
     LET $sid = SELECT VALUE <string>record::id(id) FROM audit WHERE task = $task AND action = 'submit' ORDER BY at DESC LIMIT 1;
@@ -355,6 +373,6 @@ export async function coordReturn(ctx: ActionContext, input: Record<string, unkn
   return receipt.result ?? {};
 }
 
-async function sha(value: string): Promise<string> {
+export async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
