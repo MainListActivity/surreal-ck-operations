@@ -158,7 +158,7 @@ run('the real CLI adjudicates a submitted report, and a replay from another sess
   mkdirSync(join(taskDir, 'shots'), { recursive: true });
   writeFileSync(join(taskDir, file), content);
   writeFileSync(join(taskDir, SELF_TEST_REPORT_FILE), JSON.stringify({
-    schema: 'self-test-report/v1', taskId: task.id, targetSha: head, targetVersion: '0.13.117',
+    schema: 'self-test-report/v1', taskId: task.id, targetSha: head, targetVersion: '0.13.118',
     environment: { name: '真实 CLI + fork 隔离库', client: 'cli', entry: 'sck coord coord-cli coord.task' },
     startedAt: '2026-12-16T10:00:00.000Z', finishedAt: '2026-12-16T10:05:00.000Z',
     steps: [{ id: 'S1', acId: 'AC1', operation: '读 coord.task', expected: '报告与证据时间非空', actual: '时间非空', result: 'pass', evidence: [file] }],

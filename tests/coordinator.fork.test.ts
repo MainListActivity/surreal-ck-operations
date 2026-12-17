@@ -318,7 +318,7 @@ const reportOf = (taskId: string, head: string, steps: Array<Record<string, unkn
   schema: 'self-test-report/v1',
   taskId,
   targetSha: head,
-  targetVersion: '0.13.117',
+  targetVersion: '0.13.118',
   environment: { name: '隔离 fork 库', client: 'cli', entry: 'bun test（隔离库，不碰生产）' },
   startedAt: '2026-12-16T10:00:00.000Z',
   finishedAt: '2026-12-16T10:05:00.000Z',
