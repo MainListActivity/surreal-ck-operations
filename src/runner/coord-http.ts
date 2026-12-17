@@ -50,7 +50,7 @@ export function createCoordHttp(opts: CoordHttpOptions): (req: Request) => Promi
         }
         return json({ error: auth.reason, code: 'unauthorized' }, 401);
       }
-      return json(await coordinatorApi(c.db.db, input, auth.principal, now, { reclaimWorktree: c.reclaimWorktree }));
+      return json(await coordinatorApi(c.db.db, input, auth.principal, now, { reclaimWorktree: c.reclaimWorktree, selfTestReader: c.selfTestReader }));
     } catch (error) {
       const code = error instanceof CompanyError ? error.code : 'error';
       const message = error instanceof Error ? error.message : String(error);

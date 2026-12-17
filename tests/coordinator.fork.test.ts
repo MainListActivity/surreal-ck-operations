@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { RecordId } from 'surrealdb';
 import { authenticateCoord, issueCoordPrincipal, parseCoordIssue, revokeCoordPrincipal, type CoordPrincipal } from '../src/coordinator.ts';
-import { coordinatorApi } from '../src/coordinator-api.ts';
+import { coordinatorApi, type CoordActionDeps } from '../src/coordinator-api.ts';
 import { SurrealCompanyCore } from '../src/core.ts';
 import { CompanyDatabase } from '../src/database.ts';
 import { CompanyError } from '../src/core-errors.ts';
 import { LocalEnrollmentAdmin } from '../src/enrollment.ts';
+import { selfTestReaderFor } from '../src/self-test-files.ts';
 
 setDefaultTimeout(60000);
 // 协调身份对公司 fork 库的读取与判定（#2357）。与 owner-commands.fork.test.ts 同一个门控：私有 RocksDB 库，不碰生产数据。
@@ -289,4 +291,235 @@ run('a command the owner keeps owner-only in the protected list is refused to th
   } finally {
     await db.db.query("DELETE protected_command WHERE command = 'coord.dispatch';");
   }
+});
+
+// ---- #2365 联合补口：真实 SDK 日期形态下的时间、活跃租约、席位与裁决 ----
+
+/** 毫秒 ISO：库里是数据库 datetime，SDK 给的是 DateTime 对象；读出来必须是毫秒 ISO，而不是 null。 */
+const isoMs = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const readWith = (input: Record<string, unknown>, p: CoordPrincipal, deps: CoordActionDeps, now = new Date()) =>
+  coordinatorApi(db.db, input, p, now, deps);
+const evidenceRoot = () => join(dir, 'evidence');
+const reader = () => selfTestReaderFor(evidenceRoot());
+const sha256Of = (text: string) => createHash('sha256').update(text).digest('hex');
+const versionOf = async (taskId: string) => (await db.db.query<[Array<{ version: number }>]>('SELECT version FROM $t;', { t: new RecordId('task', taskId) }))[0]?.[0]?.version;
+
+/** 一个送审中的合成工单：带送审版本、验收条目与送审审计。 */
+const reviewTask = async (proj: string, head: string, criteria = ['AC1']) => {
+  const t = await task({ project: proj });
+  await db.db.query("UPDATE $t SET state = 'review', submitted_by = 'fixture-worker', acceptance_head = $head, acceptance_criteria = $criteria WHERE id = $t;",
+    { t: new RecordId('task', t.id), head, criteria: criteria.map((id) => ({ id, text: `验收条目 ${id}` })) });
+  await db.db.query("CREATE audit CONTENT { task: $t, actor: 'fixture-worker', action: 'submit', evidence: '自测报告已提交', version: 1, at: time::now() };",
+    { t: new RecordId('task', t.id) });
+  return t;
+};
+const reportOf = (taskId: string, head: string, steps: Array<Record<string, unknown>>,
+  evidence: Array<{ path: string; sha256: string }>, extra: Record<string, unknown> = {}) => ({
+  schema: 'self-test-report/v1',
+  taskId,
+  targetSha: head,
+  targetVersion: '0.13.117',
+  environment: { name: '隔离 fork 库', client: 'cli', entry: 'bun test（隔离库，不碰生产）' },
+  startedAt: '2026-12-16T10:00:00.000Z',
+  finishedAt: '2026-12-16T10:05:00.000Z',
+  steps,
+  unfinished: [],
+  evidence,
+  summary: {
+    total: steps.length,
+    passed: steps.filter((step) => step.result === 'pass').length,
+    failed: steps.filter((step) => step.result === 'fail').length,
+    notRun: steps.filter((step) => step.result === 'not_run').length,
+  },
+  rollback: '删除隔离库目录即可回滚，任务回到 ready 重新派工。',
+  ...extra,
+});
+/** 把自测报告与它引用的证据写进该任务自己的证据目录（读取器只读这里）。 */
+const writeSelfTest = (taskId: string, report: Record<string, unknown>, files: Record<string, string>) => {
+  const taskDir = join(evidenceRoot(), taskId);
+  mkdirSync(taskDir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    const target = join(taskDir, name);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
+  writeFileSync(join(taskDir, 'self-test-report.json'), JSON.stringify(report));
+};
+
+run('AC1: the reports and the acceptance evidence carry real times, newest first', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const t = await task({ project: proj });
+  await db.db.query("CREATE audit CONTENT { task: $t, actor: 'fixture-worker', action: 'submit', evidence: '早一次送审', at: d'2026-12-16T10:00:00Z' };", { t: new RecordId('task', t.id) });
+  await db.db.query("CREATE audit CONTENT { task: $t, actor: 'fixture-worker', action: 'checkpoint', evidence: '晚一次送审', at: d'2026-12-16T11:00:00Z' };", { t: new RecordId('task', t.id) });
+  await db.db.query("CREATE acceptance_evidence CONTENT { task: $t, ac_id: 'ac-1', kind: 'machine', sha: 'abc123', evidence_type: 'ci-run', source: { url: 'https://example.invalid/run/1' }, verified: true, verifier: 'ci', actor: 'system', at: d'2026-12-16T09:00:00Z', criteria_version: 1, task_version: 1, digest: $digest };",
+    { t: new RecordId('task', t.id), digest: crypto.randomUUID() });
+  const { p } = await issueFor('coord-times', ['read'], { projects: [proj] });
+  const detail = await read({ command: 'coord.task', taskId: t.id }, p) as { reports: Array<{ at: string | null; action: string }>; evidence: Array<{ at: string | null; acId: string }> };
+  expect(detail.reports).toHaveLength(2);
+  expect(detail.reports[0].at).toMatch(isoMs);
+  expect(detail.reports[1].at).toMatch(isoMs);
+  expect(detail.reports[0].at! > detail.reports[1].at!).toBe(true);
+  expect(detail.reports[0].action).toBe('checkpoint');
+  expect(detail.evidence[0].at).toMatch(isoMs);
+  expect(detail.evidence[0].acId).toBe('ac-1');
+});
+
+run('AC1: the progress row shows the holder only while the lease is live', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const t = await task({ project: proj });
+  const { p } = await issueFor('coord-holder', ['read'], { projects: [proj] });
+  const holderOf = async () => (await read({ command: 'coord.progress' }, p) as { tasks: Array<{ taskId: string; holder: string | null }> }).tasks.find((item) => item.taskId === t.id)?.holder;
+  // 没有租约时没有负责人（任务刚建好，谁也没在跑）。
+  expect(await holderOf()).toBeNull();
+  await db.db.query("UPDATE $t SET state = 'doing', current_employee = 'fixture-holder', lease_expires_at = time::unix(time::now()) + 3600;", { t: new RecordId('task', t.id) });
+  expect(await holderOf()).toBe('fixture-holder');
+  await db.db.query('UPDATE $t SET lease_expires_at = time::unix(time::now()) - 10;', { t: new RecordId('task', t.id) });
+  expect(await holderOf()).toBeNull();
+});
+
+run('AC1: the seat and its handoff history carry real times', async () => {
+  const { p } = await issueFor('coord-seat-time', ['read', 'takeover'], { projects: [projectName()] });
+  const taken = await read({ command: 'coord.takeover', seat: 's1', session: 'sess-a', expectedRevision: 0, handoff: '第一次交接。', requestKey: key() }, p) as { at: string | null; revision: number };
+  expect(taken.at).toMatch(isoMs);
+  const seat = await read({ command: 'coord.seat', seat: 's1' }, p) as { current: { at: string | null; revision: number } | null; history: Array<{ at: string | null; revision: number; session: string }> };
+  expect(seat.current?.at).toMatch(isoMs);
+  expect(seat.history[0]?.at).toMatch(isoMs);
+  expect(seat.history[0]?.session).toBe('sess-a');
+});
+
+run('AC3: a complete report is forwarded and still awaits the independent review; another session replays the same answer and writes nothing twice', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const head = 'a'.repeat(40);
+  const t = await reviewTask(proj, head);
+  const file = 'evidence/report.md';
+  const content = '# 自测报告\n时间非空且倒序。\n';
+  const evidence = [{ path: file, sha256: sha256Of(content), capturedAt: '2026-12-16T10:04:00.000Z' }];
+  writeSelfTest(t.id, reportOf(t.id, head, [{ id: 's1', acId: 'AC1', operation: '读 coord.task', expected: '报告与证据时间非空且倒序', actual: '与预期一致', result: 'pass', evidence: [file] }], evidence), { [file]: content });
+  const { p } = await issueFor('coord-judge', ['read', 'adjudicate'], { projects: [proj] });
+  const first = await readWith({ command: 'coord.adjudicate', taskId: t.id, seat: 's1', session: 'sess-a' }, p, { selfTestReader: reader() }) as { verdict: string; replayed: boolean; state: string; key: string; reasons: unknown[]; subject: string; scopeBasis: string };
+  expect(first.verdict).toBe('forward');
+  expect(first.replayed).toBe(false);
+  expect(first.state).toBe('review');
+  expect(first.reasons).toEqual([]);
+  expect(first.subject).toBe(p.sub);
+  expect(first.scopeBasis).toContain('项目');
+  // 放行不是验收：任务仍在 review，仍待独立复核。
+  expect(await rowOf(t.id)).toMatchObject({ state: 'review' });
+  expect(await versionOf(t.id)).toBe(1);
+  // 另一个会话重放同一送审：读回同一个答案，不再写一次。
+  const again = await readWith({ command: 'coord.adjudicate', taskId: t.id, seat: 's1', session: 'sess-b' }, p, { selfTestReader: reader() }) as typeof first;
+  expect(again.replayed).toBe(true);
+  expect(again.key).toBe(first.key);
+  expect(again.verdict).toBe('forward');
+  const [audits] = await db.db.query<[Array<{ n: number }>]>("SELECT count() AS n FROM audit WHERE task = $t AND action = 'coordinator_adjudication';", { t: new RecordId('task', t.id) });
+  expect(audits[0].n).toBe(1);
+  // 审计记身份、范围、版本、时间、理由与验收条目。
+  const [rows] = await db.db.query<[Array<{ actor: string; action: string; version: number; at: unknown; evidence: string; adjudication: Record<string, unknown> }>]>(
+    "SELECT actor, action, version, at, evidence, adjudication FROM audit WHERE task = $t AND action = 'coordinator_adjudication';", { t: new RecordId('task', t.id) });
+  const row = rows[0];
+  expect(row.actor).toBe(`coordinator:${p.sub}`);
+  expect(row.version).toBe(1);
+  expect(String(row.at)).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  expect(row.adjudication.subject).toBe(p.sub);
+  expect(String(row.adjudication.scopeBasis)).toContain('项目');
+  expect(String(row.adjudication.key)).toBe(first.key);
+});
+
+run('AC3: a report without evidence goes back for supplement, and the reasons name the acceptance items', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const head = 'a'.repeat(40);
+  const t = await reviewTask(proj, head);
+  writeSelfTest(t.id, reportOf(t.id, head, [{ id: 's1', acId: 'AC1', operation: '跑一遍', expected: '通过', actual: '通过', result: 'pass', evidence: [] }], []), {});
+  const { p } = await issueFor('coord-supplement', ['read', 'adjudicate'], { projects: [proj] });
+  const result = await readWith({ command: 'coord.adjudicate', taskId: t.id }, p, { selfTestReader: reader() }) as { verdict: string; state: string; reasons: Array<{ code: string; acIds: string[] }> };
+  expect(result.verdict).toBe('supplement');
+  expect(result.state).toBe('ready');
+  expect(result.reasons.map((reason) => reason.code)).toContain('pass_without_evidence');
+  expect(result.reasons[0].acIds).toEqual(['AC1']);
+  expect(await rowOf(t.id)).toMatchObject({ state: 'ready' });
+  expect(await versionOf(t.id)).toBe(2);
+  const [rows] = await db.db.query<[Array<{ action: string; evidence: string; adjudication: Record<string, unknown> }>]>(
+    "SELECT action, evidence, adjudication FROM audit WHERE task = $t AND action = 'return' ORDER BY at DESC LIMIT 1;", { t: new RecordId('task', t.id) });
+  expect(rows[0].evidence).toContain('但没有任何证据');
+  expect((rows[0].adjudication as { reasons?: Array<{ acIds: string[] }> }).reasons?.[0]?.acIds).toEqual(['AC1']);
+  // 退回补证后任务已回 ready：同一送审重放仍读回那次结论，不再写第二条退回审计。
+  const again = await readWith({ command: 'coord.adjudicate', taskId: t.id }, p, { selfTestReader: reader() }) as { replayed: boolean; verdict: string; state: string };
+  expect(again).toMatchObject({ replayed: true, verdict: 'supplement', state: 'ready' });
+  const [returns] = await db.db.query<[Array<{ n: number }>]>("SELECT count() AS n FROM audit WHERE task = $t AND action = 'return';", { t: new RecordId('task', t.id) });
+  expect(returns[0].n).toBe(1);
+});
+
+run('AC3: a report that contradicts its evidence goes back for rework, and the verdict never calls it forgery', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const head = 'a'.repeat(40);
+  const t = await reviewTask(proj, head);
+  const file = 'evidence/report.md';
+  const content = '# 自测报告\n真实内容。\n';
+  // 报告声明的哈希与文件内容不符：可核验的矛盾，不是“造假”。
+  const evidence = [{ path: file, sha256: 'b'.repeat(64), capturedAt: '2026-12-16T10:04:00.000Z' }];
+  writeSelfTest(t.id, reportOf(t.id, head, [{ id: 's1', acId: 'AC1', operation: '读 coord.task', expected: '时间非空', actual: '时间非空', result: 'pass', evidence: [file] }], evidence), { [file]: content });
+  const { p } = await issueFor('coord-rework', ['read', 'adjudicate'], { projects: [proj] });
+  const result = await readWith({ command: 'coord.adjudicate', taskId: t.id }, p, { selfTestReader: reader() }) as { verdict: string; state: string; reasons: Array<{ code: string; detail: string }> };
+  expect(result.verdict).toBe('rework');
+  expect(result.state).toBe('ready');
+  expect(result.reasons.map((reason) => reason.code)).toContain('evidence_conflict');
+  const [rows] = await db.db.query<[Array<{ evidence: string }>]>("SELECT evidence FROM audit WHERE task = $t AND action = 'return' ORDER BY at DESC LIMIT 1;", { t: new RecordId('task', t.id) });
+  const text = rows[0].evidence;
+  expect(text).toContain('两者冲突');
+  expect(text).not.toContain('造假');
+  expect(text).not.toContain('伪造');
+  expect(text).not.toContain('作伪');
+});
+
+run('AC3: a goal that was not reached goes back for rework', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const head = 'a'.repeat(40);
+  const t = await reviewTask(proj, head);
+  const file = 'evidence/stop.md';
+  const content = '# 停工说明\n浏览器入口拿不到。\n';
+  const evidence = [{ path: file, sha256: sha256Of(content), capturedAt: '2026-12-16T10:04:00.000Z' }];
+  writeSelfTest(t.id, reportOf(t.id, head, [{ id: 's1', acId: 'AC1', operation: '浏览器里点一遍', expected: '看到结果', actual: '未能进入', result: 'not_run', evidence: [file] }], evidence), { [file]: content });
+  const { p } = await issueFor('coord-unmet', ['read', 'adjudicate'], { projects: [proj] });
+  const result = await readWith({ command: 'coord.adjudicate', taskId: t.id }, p, { selfTestReader: reader() }) as { verdict: string; reasons: Array<{ code: string }> };
+  expect(result.verdict).toBe('rework');
+  expect(result.reasons.map((reason) => reason.code)).toContain('goal_not_met');
+});
+
+run('AC3: a read-only identity cannot adjudicate, out-of-scope and missing tasks are the same refusal, and the owner-reserved, revoked and expired paths are refused without writing', async () => {
+  const proj = projectName();
+  await makeProject(proj);
+  const head = 'a'.repeat(40);
+  const t = await reviewTask(proj, head);
+  const { p: readOnly } = await issueFor('coord-read-only', ['read'], { projects: [proj] });
+  await expect(readWith({ command: 'coord.adjudicate', taskId: t.id }, readOnly, { selfTestReader: reader() })).rejects.toMatchObject({ code: 'forbidden' });
+  // 范围外与不存在是同一条拒绝。
+  const { p: outsider } = await issueFor('coord-outsider', ['read', 'adjudicate'], { projects: [await newProject()] });
+  const outside = await readWith({ command: 'coord.adjudicate', taskId: t.id }, outsider, { selfTestReader: reader() }).catch((error: unknown) => error);
+  const missing = await readWith({ command: 'coord.adjudicate', taskId: `missing-${crypto.randomUUID()}` }, outsider, { selfTestReader: reader() }).catch((error: unknown) => error);
+  expect(outside).toBeInstanceOf(CompanyError);
+  expect((outside as CompanyError).code).toBe('forbidden');
+  expect((outside as CompanyError).message).toBe((missing as CompanyError).message);
+  // 老板自己的复核路径：协调身份不处理，也不写。
+  const { p: judge } = await issueFor('coord-reserved', ['read', 'adjudicate'], { projects: [proj] });
+  await db.db.query("UPDATE $t SET reviewer_role = 'owner' WHERE id = $t;", { t: new RecordId('task', t.id) });
+  await expect(readWith({ command: 'coord.adjudicate', taskId: t.id }, judge, { selfTestReader: reader() })).rejects.toMatchObject({ code: 'forbidden' });
+  await db.db.query("UPDATE $t SET reviewer_role = 'qa' WHERE id = $t;", { t: new RecordId('task', t.id) });
+  // 撤销与过期：事务内复核凭证，两种都拒绝。
+  const { p: revoked } = await issueFor('coord-revoked-judge', ['read', 'adjudicate'], { projects: [proj] });
+  await revokeCoordPrincipal(db.db, revoked.sub, new Date());
+  await expect(readWith({ command: 'coord.adjudicate', taskId: t.id }, revoked, { selfTestReader: reader() })).rejects.toMatchObject({ code: 'unauthorized' });
+  const { p: expired } = await issueFor('coord-expired-judge', ['read', 'adjudicate'], { projects: [proj] });
+  const later = new Date(Date.parse(expired.expires_at) + 60_000);
+  await expect(readWith({ command: 'coord.adjudicate', taskId: t.id }, expired, { selfTestReader: reader() }, later)).rejects.toMatchObject({ code: 'unauthorized' });
+  // 未送审的任务：冲突，不写。
+  await db.db.query("UPDATE $t SET state = 'ready' WHERE id = $t;", { t: new RecordId('task', t.id) });
+  await expect(readWith({ command: 'coord.adjudicate', taskId: t.id }, judge, { selfTestReader: reader() })).rejects.toMatchObject({ code: 'conflict' });
+  expect(await rowOf(t.id)).toMatchObject({ state: 'ready' });
+  expect(await versionOf(t.id)).toBe(1);
 });

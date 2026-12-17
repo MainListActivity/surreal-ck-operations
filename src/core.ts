@@ -44,6 +44,7 @@ type FaultReportOutcome = FaultReportResult;
 
 import { CompanyError } from './core-errors.ts';
 import { adjudicationKey, adjudicationText, judgeSelfTest, type ReportFacts } from './self-test.ts';
+import { ADJUDICATION_RETURN_BODY } from './adjudication-sql.ts';
 import type { SelfTestAdjudication, SelfTestReason, SelfTestVerdict } from './contracts.ts';
 import { hostIO } from './host-io.ts';
 import { parseBrokerConfig } from './ops/config.ts';
@@ -438,20 +439,10 @@ const ADJUDICATE_FORWARD_SQL = `${ADJUDICATE_GUARDS}
   CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'coordinator_adjudication', evidence: $evidence, version: $t.version, at: time::now(), phase: 'review', adjudication: $adjudication };
   SELECT * FROM ONLY $task;
   COMMIT;`;
-/** Supplement or rework: the task goes back to ready the way a reviewer's return sends it, with the reasons in the audit. */
+/** Supplement or rework: the task goes back to ready the way a reviewer's return sends it, with the reasons in the audit.
+ * The body is shared with the coordinator identity's lane (adjudication-sql.ts); the guards above stay with the employee seat. */
 const ADJUDICATE_RETURN_SQL = `${ADJUDICATE_GUARDS}
-  IF $t.current_employee != NONE AND $t.lease_expires_at > $now { THROW 'leased by another' };
-  UPDATE lane_note SET state = 'removed', updated_at = time::now() WHERE source_task = $task AND state = 'proposed' AND phase = 'execute';
-  LET $sid = SELECT VALUE <string>record::id(id) FROM audit WHERE task = $task AND action = 'submit' ORDER BY at DESC LIMIT 1;
-  LET $proposal_rows = SELECT * FROM task WHERE parent = $task AND proposed_in IN ($sid ?? []) AND state = 'planned';
-  UPDATE task SET state = 'void', version += 1 WHERE parent = $task AND proposed_in IN ($sid ?? []) AND state = 'planned';
-  FOR $c IN $proposal_rows {
-    CREATE audit CONTENT { task: $c.id, actor: $actor, action: 'proposal_voided', evidence: '提交被退回，提议任务作废', version: $c.version + 1, at: time::now() };
-  };
-  UPDATE ONLY $task SET state = 'ready', current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE,
-    previous_employee = NONE, handover = NONE, version = $t.version + 1;
-  UPDATE employee SET active_task = NONE WHERE active_task = $task;
-  CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: 'return', evidence: $evidence, version: $t.version + 1, at: time::now(), phase: 'review', adjudication: $adjudication };
+${ADJUDICATION_RETURN_BODY}
   SELECT * FROM ONLY $task;
   COMMIT;`;
 export class SurrealCompanyCore implements CompanyCore {

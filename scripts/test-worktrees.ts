@@ -57,6 +57,8 @@ try {
     // 老板回复受阻任务：经真实接口与 OwnerDesk 事务；会话失去身份后恢复或明确暂时不可用，不把权限失败报成任务不存在（自建隔离库，RUN_SCK_OWNER_REPLY_TESTS）。
     'tests/owner-reply.fork.test.ts',
     'tests/coordination.test.ts', 'owner-end/tests/coordination.fork.test.ts',
+    // #2365 协调身份：真实 fork 库上的读、写、裁决与真实 CLI 入口（RUN_SCK_OWNER_COMMANDS_TESTS）。
+    'tests/coordinator.fork.test.ts', 'tests/coord-cli.fork.test.ts',
     // 同一组：令牌过期降为匿名、服务端会话到期（4 秒会话）两种真实服务端行为，并与“任务确实不存在”对照。
     'tests/owner-session-identity.fork.test.ts',
     // #2356 协调席自测裁决：隔离库验证放行、退回、去重、自审与证据边界。

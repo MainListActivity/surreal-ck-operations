@@ -11,7 +11,8 @@ import { ROLES } from './contracts.ts';
 import { CompanyError } from './core-errors.ts';
 
 export const COORD_TOKEN_PREFIX = 'sckc_';
-export const COORD_CAPABILITIES = ['read', 'dispatch', 'return', 'unblock', 'takeover'] as const;
+/** 能力只在签发时显式给出。读（read）与裁决（adjudicate）分开：只读身份不裁决，裁决身份也不必读。 */
+export const COORD_CAPABILITIES = ['read', 'dispatch', 'return', 'unblock', 'takeover', 'adjudicate'] as const;
 export type CoordCapability = (typeof COORD_CAPABILITIES)[number];
 export const COORD_TTL_DAYS = { default: 30, max: 90 } as const;
 export const COORD_PRINCIPALS_RECORD = new RecordId('company_meta', 'coordinator_principals');
@@ -250,6 +251,8 @@ export const COORD_COMMANDS: Readonly<Record<string, CoordCommand>> = {
   'coord.return': { capability: 'return', taskBound: true },
   'coord.unblock': { capability: 'unblock', taskBound: true },
   'coord.takeover': { capability: 'takeover', taskBound: false },
+  // 裁决（#2365）：与读分开的能力，只放行到独立复核，不代替验收。
+  'coord.adjudicate': { capability: 'adjudicate', taskBound: true },
 };
 
 /** 不读任务的判定：命令在白名单内，且主体持有它需要的能力。任务范围由调用方读出任务后核对。 */
