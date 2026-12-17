@@ -570,6 +570,7 @@ export class CoordinationDesk {
     const g = await this.grant();
     const project = key(input.project, 'project');
     if (!g.projects.includes(project)) throw new CompanyError('forbidden', '项目不在协调授权范围');
+    if (input.reviewerRole === 'owner') throw new CompanyError('forbidden', '老板复核的工单属于保留决策边界');
     const executorRole = roleOf(input.executorRole, 'executorRole');
     const reviewerRole = roleOf(input.reviewerRole, 'reviewerRole');
     if (!g.roles.includes(executorRole) || !g.roles.includes(reviewerRole)) {
