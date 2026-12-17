@@ -12,13 +12,14 @@ import { CompanyError } from './core-errors.ts';
 import { isoDateTimeOf, isoSecondsOf } from './iso-time.ts';
 import type { ReportFacts } from './self-test.ts';
 import { clip, redactText } from './ops/redact.ts';
+import { buildSubmission, type SubmissionAuditRow } from './submission-receipt.ts';
 
 /** 单次进度明细的上限；汇总总数不受分页影响，超出时明示 truncated。 */
 export const COORD_PROGRESS_LIMIT_MAX = 100;
 const PROGRESS_LIMIT_DEFAULT = 50;
 const TASK_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** 进度与详情共用的任务列；goal.project 是目标所属项目（任务没有覆盖时的有效项目）。created_at 只为排序：没有进展的任务按创建时间倒序。 */
-const TASK_COLUMNS = 'id, title, state, project, goal.project AS goal_project, executor_role, reviewer_role, current_employee, lease_expires_at, progress_at, created_at, blocked_to, resume_state';
+const TASK_COLUMNS = 'id, title, state, project, goal.project AS goal_project, executor_role, reviewer_role, current_employee, lease_expires_at, progress_at, created_at, blocked_to, resume_state, delivery_id, fence';
 
 interface TaskRow {
   id?: unknown;
@@ -33,6 +34,8 @@ interface TaskRow {
   progress_at?: unknown;
   blocked_to?: unknown;
   resume_state?: unknown;
+  delivery_id?: unknown;
+  fence?: unknown;
 }
 
 const textOf = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
@@ -120,7 +123,23 @@ async function progressOf(db: Surreal, principal: CoordPrincipal, input: Record<
   const list = rows ?? [];
   const total = counted?.[0]?.n ?? 0;
   const nowSec = Math.floor(now.getTime() / 1000);
-  return { tasks: list.map((row) => taskView(keyOf(row.id, 'task') ?? '', row, nowSec)), total, truncated: total > list.length };
+  // 一页任务的交卷回执一次读完：协调席在进度列表里就能看出「暂存未入审」与「中断待核实」。
+  const stagedRows = await submissionRowsOf(db, list.map((row) => keyOf(row.id, 'task') ?? '').filter(Boolean));
+  const tasks = list.map((row) => {
+    const id = keyOf(row.id, 'task') ?? '';
+    const bucket = stagedRows.get(id) ?? [];
+    const delivery = textOf(row.delivery_id);
+    const fence = typeof row.fence === 'number' ? row.fence : undefined;
+    return {
+      ...taskView(id, row, nowSec),
+      submission: buildSubmission({
+        ...(delivery ? { deliveryId: delivery } : {}),
+        ...(fence !== undefined ? { fence } : {}),
+        ...(textOf(row.state) ? { taskState: textOf(row.state)! } : {}),
+      }, bucket),
+    };
+  });
+  return { tasks, total, truncated: total > tasks.length };
 }
 
 /** 读出任务并核对范围。范围外与不存在返回同一条 forbidden，不让人据此探测任务是否存在。 */
@@ -131,6 +150,28 @@ async function scopedTask(db: Surreal, principal: CoordPrincipal, id: string): P
   if (!row) throw denied();
   if (!coordInScope(principal.scope, { id, ...factsOf(row) })) throw denied();
   return row;
+}
+
+/**
+ * 交卷回执：暂存检查点与权威动作都从审计读。只有权威动作（submit/owner_submit 等）算「已入审」，
+ * 交卷工具返回 ok、结果暂存与外发草稿都不算。旧轮的暂存结论保持可辨，并标明旧轮与当前投递的
+ * 边界：协调席据此判断是否要人工核实，不得据此自动接纳或复投。
+ */
+async function submissionRowsOf(db: Surreal, taskIds: string[]): Promise<Map<string, SubmissionAuditRow[]>> {
+  const views = new Map<string, SubmissionAuditRow[]>();
+  if (!taskIds.length) return views;
+  const [rows] = await db.query<[Array<SubmissionAuditRow & { task?: unknown }>]>(
+    `SELECT task, id, action, delivery, staged_action, fence, version, evidence, summary_digest, sha, <string>at AS at FROM audit
+      WHERE task IN $tasks AND action IN ['submit_staged', 'submit', 'owner_submit'] ORDER BY at DESC, id DESC LIMIT 2000;`,
+    { tasks: taskIds.map(id => new RecordId('task', id)) });
+  const grouped = new Map<string, Array<SubmissionAuditRow>>();
+  for (const row of rows ?? []) {
+    const key = keyOf(row.task, 'task');
+    if (!key) continue;
+    grouped.set(key, [...(grouped.get(key) ?? []), row]);
+  }
+  for (const [key, group] of grouped) views.set(key, group);
+  return views;
 }
 
 /** 任务详情：进度行，加执行者提交的报告（最近 5 条）、验收证据引用（最近 20 条）与协调身份自己的动作（最近 20 条）。 */
@@ -146,8 +187,16 @@ async function taskDetailOf(db: Surreal, row: TaskRow, id: string, now: Date) {
     "SELECT at, action, actor, version, string::slice(evidence ?? '', 0, 1000) AS evidence FROM audit WHERE task = $task AND string::starts_with(type::string(actor ?? ''), 'coordinator:') ORDER BY at DESC LIMIT 20;",
     { task });
   const evidence = proofs ?? [];
+  const stagedRows = (await submissionRowsOf(db, [id])).get(id) ?? [];
+  const delivery = textOf(row.delivery_id);
+  const fence = typeof row.fence === 'number' ? row.fence : undefined;
   return {
     ...taskView(id, row, Math.floor(now.getTime() / 1000)),
+    submission: buildSubmission({
+      ...(delivery ? { deliveryId: delivery } : {}),
+      ...(fence !== undefined ? { fence } : {}),
+      ...(textOf(row.state) ? { taskState: textOf(row.state)! } : {}),
+    }, stagedRows),
     reports: (reports ?? []).map((item) => ({
       at: isoOf(item.at), action: textOf(item.action) ?? null, actor: textOf(item.actor) ?? null, text: clipped(item.evidence, 4000),
     })),

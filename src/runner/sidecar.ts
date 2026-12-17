@@ -28,6 +28,7 @@ import { arriving, SNAPSHOT_TOOLS, withinReplyCeiling } from "../reply-clock.ts"
 import { STEWARD_RELAY_OPS_ALLOWLIST, STEWARD_RELAY_WRITE_OPS, stewardRelayOutbound, type StewardAssistOutcome } from "../steward/steward.ts";
 import { clip, redactSecrets } from "../ops/redact.ts";
 import { runCompanyTool, type CompanyToolFace } from "./company-tools.ts";
+import { SUBMISSION_LABELS } from "../submission-receipt.ts";
 
 /** The release the runner's self-update made live (the `current` symlink to plugin-releases/<sha>/<runtime dir>); undefined when it cannot be read. */
 const qaRuntimeRelease = (): string | undefined => {
@@ -857,6 +858,8 @@ export class SidecarPool {
       const row = this.journal.reserve(inst.id, result.task.state === 'review' ? 'review' : 'doing', this.claims.get(inst.id)!.proof);
       row.agent = inst.paseoAgentId ?? undefined;
       await this.changed(row);
+      // 上一轮暂存的结果随任务留下，不随本地文件改名消失。
+      this.preserveStaged(inst.id, this.lastTask.get(inst.id) ?? task.id);
       this.archive(join(dir, 'result.json'), 'stale');
     }
     this.startBeat(inst.id);
@@ -986,6 +989,18 @@ export class SidecarPool {
     const live = this.claims.get(instId);
     if (!live || (taskId !== undefined && live.taskId !== taskId)) return;
     this.endLease(instId);
+  }
+
+  /**
+   * 保留本轮暂存的结果：轮次被中断时，暂存内容随任务留在证据目录里，不随本地文件一起消失，
+   * 下一位持有人才能在交接里只读核实上一轮交到哪一步。
+   */
+  private preserveStaged(instId: string, taskId: string | undefined): void {
+    if (!taskId) return;
+    const path = join(this.commDirFor(instId), 'result.json');
+    const text = readTextFile(path);
+    if (text === undefined) return;
+    this.orphan(instId, taskId, text, path, 'stale');
   }
 
   /** The instance no longer holds a lease: stop keepalive and drop every ops session opened under it. */
@@ -1157,7 +1172,7 @@ export class SidecarPool {
     const evidenceDir = join(dirname(this.deps.runDir), "evidence", task.id);
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
     // Artifacts of another delivery are not this lease's closeout; keep them with their task.
-    if (!trustedArtifacts) for (const path of [reportPath(dir), blockerPath(dir)]) {
+    if (!trustedArtifacts) for (const path of [reportPath(dir), blockerPath(dir), join(dir, 'result.json')]) {
       const text = readTextFile(path);
       if (text !== undefined) this.orphan(inst.id, prior?.task?.id, text, path, "stale");
     }
@@ -1251,7 +1266,7 @@ export class SidecarPool {
         return false;
       }
       this.log(`heartbeat ${instId} failed: ${(error as Error).message}`);
-      if (this.claims.get(instId) === live) this.endLease(instId);
+      if (this.claims.get(instId) === live) { this.preserveStaged(instId, live.taskId); this.endLease(instId); }
       return false;
     }
   }
@@ -1269,6 +1284,28 @@ export class SidecarPool {
     const beat = this.beats.get(instId);
     if (beat) clearInterval(beat);
     this.beats.delete(instId);
+  }
+
+  /**
+   * 受管轮次的暂存落库：把本轮结论写成一条耐久检查点，并如实回报它是否落库。
+   * 落库失败不影响本轮结果本身（结果文件已写），但回报必须说清没有检查点：没有检查点的暂存
+   * 在本轮被中断后就不可核实。
+   */
+  private async stageStaged(instId: string, claim: LiveClaim, value: { summary: string; sha?: string }): Promise<Record<string, unknown>> {
+    const text = String(value.summary ?? '').trim();
+    if (!text) return { state: 'staged', label: SUBMISSION_LABELS.staged, checkpointRecorded: false, checkpointReason: 'empty_result' };
+    const stage = this.deps.core.stageSubmission?.bind(this.deps.core);
+    if (!stage) return { state: 'staged', label: SUBMISSION_LABELS.staged, checkpointRecorded: false, checkpointReason: 'unsupported' };
+    try {
+      const receipt = await this.callWithCred(instId, cred => stage(cred, claim.proof, { text, ...(value.sha ? { sha: value.sha } : {}) }));
+      return { state: receipt.state, label: receipt.label, delivery: receipt.delivery, fence: receipt.fence,
+        checkpointRecorded: true, checkpointRef: receipt.auditRef };
+    } catch (error) {
+      if (SidecarPool.isAuthError(error)) throw error;
+      const reason = String((error as { code?: string }).code ?? 'error');
+      this.log(`staged checkpoint not recorded for ${instId} ${claim.taskId}: ${reason}`);
+      return { state: 'staged', label: SUBMISSION_LABELS.staged, checkpointRecorded: false, checkpointReason: reason };
+    }
   }
 
   /** Injected-proof write tools plus identity-scoped reads; capability enforcement stays in core. */
@@ -1289,10 +1326,17 @@ export class SidecarPool {
       if (tool === 'checkpoint' || tool === 'heartbeat') return { recorded: true, managedBy: 'runner' };
       if (['create_task', 'resume_task', 'retire_task'].includes(tool)) return { managedBy: 'runner', message: '任务推进由执行端管理；请在工作结论中说明后续建议。' };
       // Compatibility for an already-running old prompt. This stores business output only.
+      const declaredSha = args.sha ?? (args.acceptance as { sha?: string } | undefined)?.sha;
+      const sha = typeof declaredSha === 'string' && declaredSha ? declaredSha : undefined;
       const value = { summary: String(args.text ?? ''), ...(tool === 'review' ? { review: args.decision } : {}),
-        ...(tool === 'report_blocker' ? { outcome: 'blocked' } : {}), ...((args.sha ?? (args.acceptance as {sha?:string} | undefined)?.sha) ? { sha: args.sha ?? (args.acceptance as {sha?:string}).sha } : {}) };
+        ...(tool === 'report_blocker' ? { outcome: 'blocked' } : {}), ...(sha ? { sha } : {}) };
       writeFileAtomic(join(this.commDirFor(instId), 'result.json'), JSON.stringify(value));
-      return { recorded: true, managedBy: 'runner', message: '工作结果已保存，结束本轮即可，执行端自动处理。' };
+      // 暂存不是入审。交卷落一条耐久检查点，同任务的新持有人才能只读核实旧轮交到哪一步；回报里说清是暂存。
+      const staged = tool === 'submit' ? await this.stageStaged(instId, requestLease, value) : undefined;
+      return { recorded: true, managedBy: 'runner', ...(staged ?? {}),
+        message: staged?.checkpointRecorded === true
+          ? '仅暂存，结束本轮后送审：结果已暂存并留下交接检查点；尚未入审，以权威审计为准。'
+          : '工作结果已保存，结束本轮即可，执行端自动处理。' };
     }
     if (tool === "__list__") return { tools: [...BASE_TOOLS.filter(tool => !this.journal || !lifecycleTools.has(tool)), ...(ops?.tools ?? []), ...(media?.tools ?? []), ...(browser?.tools ?? []), ...(sync?.tools ?? [])] };
     if (tool === "heartbeat") return { ok: true }; // the sidecar owns keepalive

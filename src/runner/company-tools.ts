@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import { redactText, clip } from '../ops/redact.ts';
 import type { CommResponse } from '../comm.ts';
+import { SUBMISSION_LABELS } from '../submission-receipt.ts';
 
 /** 调用方面对的执行端能力（sidecar dispatch 内构造；插件薄壳不直接用）。 */
 export interface CompanyToolFace {
@@ -44,7 +45,7 @@ export const COMPANY_TOOL_SPECS: ReadonlyArray<CompanyToolSpec> = [
   },
   {
     name: 'task_context', title: '任务全貌',
-    description: '读你当前在租任务的全貌（需求、验收、历史等）。taskId 必须是当前在租任务（可用 task: 前缀）。',
+    description: '读你当前在租任务的全貌（需求、验收、历史等），含交卷回执：仅暂存/已入审/中断待核实三态、旧轮交接摘要与证据引用。taskId 必须是当前在租任务（可用 task: 前缀）。',
     input: z.object({ taskId: z.string() }),
   },
   {
@@ -54,7 +55,7 @@ export const COMPANY_TOOL_SPECS: ReadonlyArray<CompanyToolSpec> = [
   },
   {
     name: 'task_submit', title: '执行交卷',
-    description: '执行阶段交卷：summary 写清完成情况、验证结果和产物位置（20..8000 字）；可选 PR 链接与完整 40 位提交 sha。taskId 必须是当前在租任务。',
+    description: '执行阶段交卷：summary 写清完成情况、验证结果和产物位置（20..8000 字）；可选 PR 链接与完整 40 位提交 sha。受管执行轮次里这只是暂存，结束本轮后由执行端送审；是否已入审以权威审计为准，工具返回 ok 不算入审。taskId 必须是当前在租任务。',
     input: z.object({ taskId: z.string(), summary: z.string(), pr: z.string().optional(), sha: z.string().optional() }),
   },
   {
@@ -95,6 +96,26 @@ const bindTask = (face: CompanyToolFace, taskIdArg: unknown): { taskId: string; 
   return { taskId, lease };
 };
 
+/**
+ * 交卷回执的统一形状：受管执行轮次里交卷只暂存（结束本轮后由执行端送审），直接送审的路径已经
+ * 写入权威审计。工具返回 ok 不等于已入审，回执里说清是哪一种。
+ */
+const withSubmission = (value: unknown): unknown => {
+  const row = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  if (row.managedBy === 'runner') {
+    return { ...row, submission: {
+      state: 'staged', label: SUBMISSION_LABELS.staged,
+      ...(row.delivery !== undefined ? { delivery: row.delivery } : {}),
+      ...(row.fence !== undefined ? { fence: row.fence } : {}),
+      ...(row.checkpointRecorded !== undefined ? { checkpointRecorded: row.checkpointRecorded } : {}),
+      ...(row.checkpointRef !== undefined ? { checkpointRef: row.checkpointRef } : {}),
+      ...(row.checkpointReason !== undefined ? { checkpointReason: row.checkpointReason } : {}),
+      note: '仅暂存，结束本轮后送审：交卷工具返回 ok 不等于已入审，以权威审计为准。',
+    } };
+  }
+  return { ...row, submission: { state: 'submitted', label: SUBMISSION_LABELS.submitted, note: '已入审：本次交卷直接写入权威审计。' } };
+};
+
 /** 内层 dispatch：CommResponse 的 error 形如 "code: message"；失败转成带 code 的异常。 */
 const relay = async (face: CompanyToolFace, tool: string, args: Record<string, unknown>): Promise<unknown> => {
   const res = await face.call(tool, args);
@@ -122,8 +143,9 @@ export async function runCompanyTool(name: string, args: unknown, face: CompanyT
         return ok({ tasks: lease ? [{ taskId: lease.taskId, phase: lease.phase, leaseExpiresAt: lease.leaseExpiresAt }] : [] });
       }
       case 'task_context': {
-        bindTask(face, input.taskId);
-        return ok(await relay(face, 'get_context', {}));
+        const { taskId } = bindTask(face, input.taskId);
+        // 读自己这一件事的全貌（含交卷回执），不返回整张工作集。
+        return ok(await relay(face, 'get_context', { taskId }));
       }
       case 'company_ops': {
         if (typeof input.tool !== 'string' || !face.capabilityTools().includes(input.tool))
@@ -139,7 +161,7 @@ export async function runCompanyTool(name: string, args: unknown, face: CompanyT
         if (input.pr !== undefined && !pr) invalid('pr 需要形如 https://github.com/<owner>/<repo>/pull/<n> 的链接');
         const sha = input.sha === undefined ? undefined : String(input.sha).trim().toLowerCase();
         if (input.sha !== undefined && !(sha && SHA_RE.test(sha))) invalid('本机交卷的 sha 需要完整 40 位提交');
-        return ok(await relay(face, 'submit', { text: pr ? `${summary}\nPR: ${pr}` : summary, ...(sha ? { sha } : {}) }));
+        return ok(withSubmission(await relay(face, 'submit', { text: pr ? `${summary}\nPR: ${pr}` : summary, ...(sha ? { sha } : {}) })));
       }
       case 'task_review': {
         const { lease } = bindTask(face, input.taskId);

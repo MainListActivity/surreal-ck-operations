@@ -71,11 +71,12 @@ describe('runCompanyTool：清单、绑定与校验', () => {
     expect(valOf(await runTool(fakeFace().face, 'task_current', {}))).toEqual({ tasks: [] });
   });
 
-  test('task_context 绑定后走 get_context（支持 task: 前缀）', async () => {
+  test('task_context 绑定后走 get_context（支持 task: 前缀），且只读自己这一件事', async () => {
     const { face, calls } = fakeFace({ taskId: 'task-3', phase: 'doing' });
     const res = await runTool(face, 'task_context', { taskId: 'task:task-3' });
     expect(res.ok).toBe(true);
-    expect(calls).toEqual([{ tool: 'get_context', args: {} }]);
+    // 只读自己这一件事的全貌（含交卷回执），不返回整张工作集。
+    expect(calls).toEqual([{ tool: 'get_context', args: { taskId: 'task-3' } }]);
   });
 
   test('company_landscape 转发参数；未注入 landscape → not_configured', async () => {
@@ -112,6 +113,25 @@ describe('runCompanyTool：清单、绑定与校验', () => {
     expect(res.ok).toBe(true);
     expect(calls).toEqual([{ tool: 'submit', args: {
       text: '完成了公司工具适配的全部改动并跑过类型检查与测试\nPR: https://github.com/acme/widget/pull/7', sha: 'a'.repeat(40) } }]);
+    // 直接送审的路径已经写入权威审计：回执说「已入审」，不是只靠工具返回 ok 推断。
+    expect(valOf(res)).toMatchObject({ submission: { state: 'submitted', label: '已入审' } });
+  });
+
+  test('受管轮次的交卷回执是「仅暂存」：工具 ok 不等于已入审', async () => {
+    const calls: Relay[] = [];
+    const face: CompanyToolFace = {
+      lease: () => ({ taskId: 't', phase: 'doing' }),
+      call: async (tool, args) => {
+        calls.push({ tool, args });
+        return { ok: true, data: { recorded: true, managedBy: 'runner', state: 'staged', label: '仅暂存，结束本轮后送审', delivery: 'd-1', fence: 2, checkpointRecorded: true } };
+      },
+      capabilityTools: () => [],
+    };
+    const res = await runTool(face, 'task_submit', { taskId: 't', summary: '本轮工作已经完成，证据与产物位置都写在这里了' });
+    expect(res.ok).toBe(true);
+    expect(valOf(res)).toMatchObject({
+      submission: { state: 'staged', label: '仅暂存，结束本轮后送审', delivery: 'd-1', fence: 2, checkpointRecorded: true },
+    });
   });
 
   test('task_review：pass→accept、return→return；执行阶段被拒', async () => {
@@ -169,7 +189,16 @@ afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, for
 async function world(state: 'doing' | 'review' = 'doing') {
   const runDir = mkdtempSync(join(tmpdir(), 'sck-agent-tools-'));
   dirs.push(runDir);
-  const core = { claim: async (_c: string, taskId: string) => claimResult(taskId, state) };
+  const staged: Array<{ taskId: string; delivery: string; text: string; sha?: string }> = [];
+  const core = {
+    claim: async (_c: string, taskId: string) => claimResult(taskId, state),
+    // 真实 core 的暂存围栏替身：只在本人投递上落一条耐久检查点。
+    stageSubmission: async (_c: string, proof: { taskId: string; deliveryId: string }, payload: { text: string; sha?: string }) => {
+      staged.push({ taskId: proof.taskId, delivery: proof.deliveryId, text: payload.text, ...(payload.sha ? { sha: payload.sha } : {}) });
+      return { state: 'staged', label: '仅暂存，结束本轮后送审', delivery: proof.deliveryId,
+        fence: 7, boundary: 'current', summaryDigest: 'digest', summaryExcerpt: payload.text.slice(0, 40), auditRef: 'audit:fixture' };
+    },
+  };
   const pool = new SidecarPool({ core: core as never, workforce: { rotate: async () => 'tok' } as never,
     runDir, managedLifecycle: true, heartbeatMs: 60_000, sweepMs: 10_000 });
   // env() 在 bindAgent 之前：带 paseoAgentId 的实例先开通道（无 agent 绑定时按新实例建），
@@ -184,13 +213,13 @@ async function world(state: 'doing' | 'review' = 'doing') {
     const path = join(commDir(runDir, 'e1'), 'result.json');
     return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown> : undefined;
   };
-  return { call, pool, resultJson, taskId: `task-${state}` };
+  return { call, pool, resultJson, staged, taskId: `task-${state}` };
 }
 
 
 describe('真池 company_tool：写工具落 result.json 且被 workResult 解析', () => {
-  test('task_submit：summary 落盘；带 pr 时末行 PR；sha 透传', async () => {
-    const { call, resultJson, taskId } = await world('doing');
+  test('task_submit：summary 落盘；带 pr 时末行 PR；sha 透传；回执说清只是暂存', async () => {
+    const { call, resultJson, staged, taskId } = await world('doing');
     const sha = 'a'.repeat(40);
     const res = await call('task_submit', { taskId, summary: '完成了公司工具适配的全部改动并跑过类型检查与测试',
       sha: sha.toUpperCase(), pr: 'https://github.com/acme/widget/pull/7' });
@@ -201,6 +230,10 @@ describe('真池 company_tool：写工具落 result.json 且被 workResult 解�
     const parsed = workResult('终稿', 'doing', value);
     expect(parsed.action).toBe('submit');
     expect(parsed.evidence.sha).toBe(sha);
+    // 受管轮次里交卷只是暂存：回执说「仅暂存」，并且留下了一条耐久检查点。
+    expect(res.data).toMatchObject({ submission: { state: 'staged', label: '仅暂存，结束本轮后送审', checkpointRecorded: true } });
+    expect(staged).toHaveLength(1);
+    expect(staged[0]).toMatchObject({ taskId, delivery: `d-${taskId}` });
   });
 
   test('task_review：pass→accept、return→return；复核阶段 task_submit 被拒', async () => {
