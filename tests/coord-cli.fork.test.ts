@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RecordId } from 'surrealdb';
@@ -63,7 +63,10 @@ const cli = async (command: string, payload: Record<string, unknown>) => {
     env: { ...process.env, SCK_SERVICE_HOME: serviceHome }, stdout: 'pipe', stderr: 'pipe',
   });
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  return { stdout, stderr, code };
+  // 验证运行时可选把每次真实 CLI 的入参与输出落到指定文件，供任务证据附上同 SHA 的实际 CLI 回执。
+  const transscript = process.env.SCK_COORD_CLI_TRANSCRIPT;
+  if (transscript) appendFileSync(transscript, `${JSON.stringify({ command, payload, exitCode: code, stdout: stdout.slice(0, 4000), stderr: stderr.slice(0, 500) })}\n`, { encoding: 'utf8' });
+  return { stdout: stdout, stderr, code };
 };
 
 run('the real CLI reads the progress and the task of an in-scope task, and the times are real', async () => {
