@@ -4,11 +4,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { NodeUpgradeStatus } from '../src/node-release.ts';
 import {
   awaitingConfirmation,
+  bootIsCurrent,
   confirmSwitch,
+  readBootRelease,
   runNodeUpdate,
   settlePending,
   type NodeCloud,
@@ -279,6 +281,17 @@ function settleDeps(h: Harness) {
   return { home: h.home, cloud: h.cloud, now: () => new Date(h.clock), log: (line: string) => h.logs.push(line) };
 }
 
+/** 以发行目录里的真实入口和 CWD 提取身份，不通过 current 转译进程的入口。 */
+function bootIn(h: Harness, workdir = currentReal(h), legacy = false) {
+  const path = realpathSync(workdir);
+  const entry = join(path, legacy ? 'server/vendor/src/runner/run.ts' : 'src/runner/run.ts');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, '');
+  const boot = readBootRelease(h.home, entry, path);
+  if (!boot) throw new Error('fixture has no boot identity');
+  return boot;
+}
+
 /** 发布并跑一轮，期望切换成功。 */
 async function switchTo(h: Harness, fixture: Fixture): Promise<void> {
   h.release.publish(fixture);
@@ -418,9 +431,70 @@ describe('切换与确认', () => {
     expect(JSON.parse(meta!)).toEqual({ to: { version: '0.6.0', sha: SHA_NEW }, from: { version: '0.5.0', sha: SHA_OLD }, at: NOW.getTime() });
     expect(h.cloud.schemaCalls).toEqual(['0.6.0']);
     expect(h.cloud.upgrades).toEqual([]);
-    expect(awaitingConfirmation(h.home)).toBe(true);
+    expect(awaitingConfirmation(h.home, bootIn(h))).toBe(true);
     // 未确认前不再切换。
     expect(await runNodeUpdate(h.deps)).toEqual({ kind: 'deferred', reason: '上一次切换尚未确认' });
+  });
+
+  test('旧进程遇到启动期间切链：不消费目标标记、不查目标 schema，仍可进入原有排空', async () => {
+    const h = harness();
+    const old = installCurrent(h, '0.5.0', SHA_OLD);
+    await switchTo(h, await buildFixture({ payload: 'runtime' }));
+    const stale = bootIn(h, old, true); // 即使读身份时 current 已改变，仍只能识别实际旧入口。
+    expect(stale).toEqual({ path: realpathSync(old), sha: SHA_OLD, version: '0.5.0' });
+    expect(bootIsCurrent(h.home, stale)).toBe(false);
+    const prior = pendingLines(h);
+    expect(awaitingConfirmation(h.home, stale)).toBe(false);
+    expect(await settlePending(settleDeps(h), stale)).toEqual({ kind: 'none' });
+    expect(await confirmSwitch(settleDeps(h), stale)).toBe('none');
+    expect(h.cloud.schemaCalls).toEqual(['0.6.0']); // 只有切换前核验了 schema。
+    expect(h.cloud.upgrades).toEqual([]);
+    expect(pendingLines(h)).toEqual(prior);
+    const target = bootIn(h);
+    expect(bootIsCurrent(h.home, target)).toBe(true);
+    expect(await confirmSwitch(settleDeps(h), target)).toBe('confirmed');
+    expect(await confirmSwitch(settleDeps(h), target)).toBe('none');
+    expect(h.cloud.upgrades.map(r => r.status)).toEqual(['ok']);
+  });
+
+  test('入口与 CWD、发行目录和包版本必须一致，不能用 current 链接作为启动证据', async () => {
+    const h = harness();
+    const old = installCurrent(h, '0.5.0', SHA_OLD);
+    const oldBoot = bootIn(h, old, true);
+    await switchTo(h, await buildFixture({ payload: 'runtime' }));
+    const target = bootIn(h);
+    const entry = join(target.path, 'src/runner/run.ts');
+    expect(readBootRelease(h.home, entry, oldBoot.path)).toBeUndefined();
+    expect(readBootRelease(h.home, join(h.home, 'current/src/runner/run.ts'), target.path)).toBeUndefined();
+    const badVersion = { ...target, version: '0.5.0' };
+    expect(awaitingConfirmation(h.home, badVersion)).toBe(false);
+    expect(await confirmSwitch(settleDeps(h), badVersion)).toBe('none');
+    expect(await confirmSwitch(settleDeps(h), undefined)).toBe('none');
+    writeFileSync(join(target.path, 'package.json'), JSON.stringify({ version: '0.5.0' }));
+    expect(readBootRelease(h.home, entry, target.path)).toBeUndefined();
+    expect(h.cloud.upgrades).toEqual([]);
+    expect(existsSync(join(h.home, 'updater/pending'))).toBe(true);
+  });
+
+  test('云端核验时切换代次变化：上一次核验成功或失败均不得消费新代次', async () => {
+    for (const reject of [false, true]) {
+      const h = harness();
+      installCurrent(h, '0.5.0', SHA_OLD);
+      await switchTo(h, await buildFixture());
+      const target = bootIn(h);
+      const [to, from, raw] = pendingLines(h);
+      const latest = [to, from, JSON.stringify({ ...JSON.parse(raw!), at: h.clock + 1 }), ''];
+      h.cloud.verifySchema = async () => {
+        await Promise.resolve();
+        writeFileSync(join(h.home, 'updater/pending'), latest.join('\n'));
+        if (reject) throw new Error('only the previous attempt fails schema validation');
+      };
+      expect(await confirmSwitch(settleDeps(h), target)).toBe('none');
+      expect(h.cloud.upgrades).toEqual([]);
+      expect(h.cloud.rollbacks).toEqual([]);
+      expect(currentReal(h)).toBe(target.path);
+      expect(pendingLines(h)).toEqual(latest);
+    }
   });
 
   test('首次安装（没有 current）：切换，待确认标记没有旧版本', async () => {
@@ -439,16 +513,16 @@ describe('切换与确认', () => {
     mkdirSync(join(h.home, 'bin'), { recursive: true });
     writeFileSync(binFile(h, 'sck'), SCK_PREVIOUS);
     await switchTo(h, await buildFixture({ scripts: { 'sck.sh': SCK_V2, 'bun-runtime.sh': BUN_V2 } }));
-    expect(await settlePending(settleDeps(h))).toEqual({ kind: 'confirming', to: { version: '0.6.0', sha: SHA_NEW }, from: { version: '0.5.0', sha: SHA_OLD } });
-    expect(await confirmSwitch(settleDeps(h))).toBe('confirmed');
+    expect(await settlePending(settleDeps(h), bootIn(h))).toEqual({ kind: 'confirming', to: { version: '0.6.0', sha: SHA_NEW }, from: { version: '0.5.0', sha: SHA_OLD } });
+    expect(await confirmSwitch(settleDeps(h), bootIn(h))).toBe('confirmed');
     expect(readFileSync(binFile(h, 'sck'), 'utf8')).toBe(SCK_V2);
     expect(readFileSync(binFile(h, 'bun-runtime.sh'), 'utf8')).toBe(BUN_V2);
     expect(statSync(binFile(h, 'sck')).mode & 0o777).toBe(0o700);
     expect(readdirSync(pluginReleasesDir(h)).sort()).toEqual([SHA_NEW, SHA_OLD, 'not-a-release'].sort());
     expect(h.cloud.upgrades).toEqual([expect.objectContaining({ status: 'ok', target: { version: '0.6.0', sha: SHA_NEW } })]);
     expect(existsSync(join(h.home, 'updater', 'pending'))).toBe(false);
-    expect(awaitingConfirmation(h.home)).toBe(false);
-    expect(await confirmSwitch(settleDeps(h))).toBe('none');
+    expect(awaitingConfirmation(h.home, bootIn(h))).toBe(false);
+    expect(await confirmSwitch(settleDeps(h), bootIn(h))).toBe('none');
   });
 
   test('确认时 schema 核验失败：current 指回旧版本，记录回退并进入 24 小时冷却，过后再试', async () => {
@@ -457,7 +531,7 @@ describe('切换与确认', () => {
     const f = await buildFixture();
     await switchTo(h, f);
     h.cloud.schemaFailAt.add(2);
-    expect(await confirmSwitch(settleDeps(h))).toBe('rolled_back');
+    expect(await confirmSwitch(settleDeps(h), bootIn(h))).toBe('rolled_back');
     expect(currentReal(h)).toBe(realpathSync(old));
     expect(h.cloud.rollbacks).toEqual([expect.objectContaining({ from: { version: '0.6.0', sha: SHA_NEW }, to: { version: '0.5.0', sha: SHA_OLD }, outcome: 'rolled_back' })]);
     expect(h.cloud.upgrades).toEqual([expect.objectContaining({ status: 'rolled_back' })]);
@@ -477,8 +551,8 @@ describe('切换与确认', () => {
     rmSync(join(h.home, 'current'));
     symlinkSync(old, join(h.home, 'current'));
     writeFileSync(join(h.home, 'updater', 'pending.rolled-back'), '3\n');
-    expect(awaitingConfirmation(h.home)).toBe(false);
-    const state = await settlePending(settleDeps(h));
+    expect(awaitingConfirmation(h.home, bootIn(h))).toBe(false);
+    const state = await settlePending(settleDeps(h), bootIn(h));
     expect(state).toEqual({ kind: 'rolled_back', to: { version: '0.6.0', sha: SHA_NEW }, from: { version: '0.5.0', sha: SHA_OLD } });
     expect(h.cloud.rollbacks).toEqual([expect.objectContaining({ outcome: 'rolled_back', reason: expect.stringContaining('启动 3 次') })]);
     expect(h.cloud.upgrades).toEqual([expect.objectContaining({ status: 'rolled_back' })]);
@@ -493,7 +567,7 @@ describe('切换与确认', () => {
     const other = makeReleaseDir(h.home, SHA_THIRD, '0.7.0');
     rmSync(join(h.home, 'current'));
     symlinkSync(other, join(h.home, 'current'));
-    expect(await settlePending(settleDeps(h))).toEqual({ kind: 'stale' });
+    expect(await settlePending(settleDeps(h), bootIn(h))).toEqual({ kind: 'stale' });
     expect(h.cloud.rollbacks).toEqual([]);
     expect(existsSync(join(h.home, 'updater', 'pending'))).toBe(false);
   });
@@ -544,6 +618,18 @@ describe('版本与状态门禁', () => {
     expect(await runNodeUpdate(h.deps)).toEqual({ kind: 'current', version: '0.6.0', sha: SHA_NEW });
     expect(h.cloud.touches).toHaveLength(1);
     expect(h.cloud.upgrades).toEqual([]);
+  });
+
+  test('即使目录 SHA 相同，缺失或矛盾的包版本也不确认 current，软链不动', async () => {
+    for (const v of ['0.5.9', '']) {
+      const h = harness();
+      const plugin = installCurrent(h, v, SHA_NEW);
+      h.release.publish(await buildFixture());
+      const out = await runNodeUpdate(h.deps);
+      expect(out.kind).toBe('refused');
+      expect(reasonOf(out)).toContain('版本与正式发行清单不一致');
+      expect(realpathSync(join(h.home, 'current'))).toBe(realpathSync(plugin));
+    }
   });
 
   test('没有正式发行：no_release', async () => {

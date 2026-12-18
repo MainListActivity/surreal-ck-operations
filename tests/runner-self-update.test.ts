@@ -80,6 +80,48 @@ test('结果摘要', () => {
   expect(summarize({ kind: 'no_release' })).toBe('没有正式发行版本');
 });
 
+const release = { version: '1.2.3', sha: 'a'.repeat(40) };
+const current = { kind: 'current' as const, ...release };
+
+test('更新回执区分发行目录、启动记录和待重启', () => {
+  expect(summarize(current, release)).toContain('与本进程启动记录一致');
+  expect(summarize(current, release)).toContain(release.sha);
+  for (const boot of [undefined, { ...release, sha: 'b'.repeat(40) }, { ...release, version: '1.2.2' }]) {
+    const text = summarize(current, boot);
+    expect(text).toContain('运行版本未核实');
+    expect(text).not.toContain('已是最新');
+  }
+  expect(summarize({ ...release, kind: 'switched' }, release)).toContain('排空后重启确认');
+});
+
+test('同一正式发行的目录不能替旧进程或无启动记录的进程解除暂缓告警', async () => {
+  for (const [boot, recover] of [
+    [{ ...release, sha: 'b'.repeat(40) }, false], [undefined, false],
+    [{ ...release, version: '1.2.2' }, false], [release, true],
+  ] as const) {
+    const home = tempHome(), nodeId = 'test-node', events: boolean[] = [];
+    await observeUpdateDelay(home, nodeId, 'deferred', 0, async () => {});
+    await observeUpdateDelay(home, nodeId, 'deferred', 7_200_000, async () => {});
+    const db = { db: { query: (_: string, args: { restored: boolean }) => ({
+      retry: () => ({ signal: async () => { events.push(args.restored); } }),
+    }) } };
+    let runs = 0, stop: () => void = () => {};
+    try {
+      await new Promise<void>(done => { stop = startSelfUpdate({
+        home, nodeId, bootRelease: boot, db: db as never, idle: async () => true,
+        firstDelayMs: 1, intervalMs: 1, retire: async () => {}, log: () => {},
+        runOnce: async () => runs++ === 0 ? current : { ...release, kind: 'switched' },
+        onSwitched: done,
+      }); });
+    } finally { stop(); }
+    expect(runs).toBe(2);
+    expect(events).toEqual(recover ? [true] : []);
+    const after: string[] = [];
+    await observeUpdateDelay(home, nodeId, 'current', Date.now(), async e => { after.push(e.category); });
+    expect(after).toEqual(recover ? [] : ['deferred']);
+  }
+});
+
 const freePort = () => new Promise<number>((resolve, reject) => {
   const server = createServer();
   server.once('error', reject);

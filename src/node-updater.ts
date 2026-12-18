@@ -28,6 +28,8 @@ export type UpdateOutcome =
   | { kind: 'switched'; version: string; sha: string };
 
 export interface ReleaseRef { version: string; sha: string }
+/** 由已加载入口和启动目录确认的本进程发行身份，不从 current 反推。 */
+export type BootRelease = Readonly<ReleaseRef & { path: string }>;
 
 export interface ReleaseSource {
   /** 最新正式 Release 的 tag（非草稿、非预发布）；没有则 undefined。 */
@@ -162,7 +164,10 @@ async function runLocked(deps: UpdaterDeps, staging: string): Promise<UpdateOutc
 
   // 4. 现役版本：current 必须在服务目录之内。
   const cur = currentOf(home);
-  if (cur.sha === manifest.sha) return { kind: 'current', version: cur.version ?? manifest.version, sha: manifest.sha };
+  if (cur.sha === manifest.sha) {
+    if (cur.version !== manifest.version) throw new StepError('refused', '发行目录的包版本与正式发行清单不一致，无法确认');
+    return { kind: 'current', version: manifest.version, sha: manifest.sha };
+  }
   if (cur.version !== undefined && compareVersions(manifest.version, cur.version) <= 0) {
     throw new StepError('refused', '清单版本不高于现役版本，不降级');
   }
@@ -219,27 +224,62 @@ async function runLocked(deps: UpdaterDeps, staging: string): Promise<UpdateOutc
 // ---------------------------------------------------------------------------
 // 切换后的收尾：新版本启动时 settlePending，健康后 confirmSwitch。
 
+/** Bun 提供的入口是加载时的物理路径。旧 launcher 仍支持，但不能事后通过 current 解析入口。 */
+export function readBootRelease(home: string, entry: string, cwd = '.'): BootRelease | undefined {
+  const path = realOrUndefined(cwd);
+  const releases = realOrUndefined(join(home, RELEASES));
+  if (path === undefined || releases === undefined || dirname(dirname(path)) !== releases
+    || !PAYLOAD_DIRS.some(name => basename(path) === name) || !isAbsolute(entry) || !isInside(entry, path)) return undefined;
+  const releaseDir = dirname(path);
+  const release = refOf(readJson(join(releaseDir, 'release.json')));
+  const pkg = readJson(join(path, 'package.json')) as { version?: unknown } | null | undefined;
+  if (release === undefined || release.sha !== basename(releaseDir) || !SHA40.test(release.sha)
+    || !SEMVER.test(release.version) || pkg?.version !== release.version) return undefined;
+  return { ...release, path };
+}
+
+export function bootIsCurrent(home: string, boot: BootRelease | undefined): boot is BootRelease {
+  return boot !== undefined && realOrUndefined(join(home, CURRENT_LINK)) === boot.path;
+}
+
 interface Pending { toPath: string; fromPath?: string; to: ReleaseRef; from?: ReleaseRef; at: number }
+
+function pendingMatchesBoot(home: string, pending: Pending, boot: BootRelease | undefined): boolean {
+  return bootIsCurrent(home, boot) && realOrUndefined(pending.toPath) === boot.path
+    && pending.to.version === boot.version && pending.to.sha === boot.sha;
+}
+
+/** 云端核验期间若换了尝试，不能用本轮的结果清掉后来写入的标记。 */
+function isSameAttempt(home: string, pending: Pending): boolean {
+  const latest = readPending(home);
+  return latest !== undefined && latest.at === pending.at && latest.toPath === pending.toPath && latest.fromPath === pending.fromPath
+    && latest.to.sha === pending.to.sha && latest.to.version === pending.to.version
+    && latest.from?.sha === pending.from?.sha && latest.from?.version === pending.from?.version;
+}
+
+function clearAttempt(home: string, pending: Pending, log: SettleDeps['log']): void {
+  if (isSameAttempt(home, pending)) clearPending(home, log);
+}
 
 export type SettleState =
   | { kind: 'none' }
-  /** current 指向新版本：等健康后调用 confirmSwitch。 */
+  /** current 与本进程均匹配待确认目标，下次健康心跳可确认。 */
   | { kind: 'confirming'; to: ReleaseRef; from?: ReleaseRef }
   /** 启动脚本已回退到旧版本，本次补记了回退。 */
   | { kind: 'rolled_back'; to: ReleaseRef; from: ReleaseRef }
   /** 标记与 current 对不上（人工改过 current），已清理。 */
   | { kind: 'stale' };
 
-/** 同步只读：current 是否指向待确认的新版本。执行端启动最早一刻据此装确认看门狗，不连云端。 */
-export function awaitingConfirmation(home: string): boolean {
+/** 同步只读：本进程是否有资格确认本次切换，不连云端。 */
+export function awaitingConfirmation(home: string, boot: BootRelease | undefined): boolean {
   const pending = readPending(home);
-  return pending !== undefined && sameDir(join(home, CURRENT_LINK), pending.toPath);
+  return pending !== undefined && pendingMatchesBoot(home, pending, boot);
 }
 
 /** 执行端连上云端后调用一次：识别启动脚本的回退并补记，或报告待确认。 */
-export async function settlePending(deps: SettleDeps): Promise<SettleState> {
-  const { home, cloud, log } = deps;
-  if (!existsSync(join(home, PENDING_FILE))) return { kind: 'none' };
+export async function settlePending(deps: SettleDeps, boot: BootRelease | undefined): Promise<SettleState> {
+  const { home, log } = deps;
+  if (!bootIsCurrent(home, boot) || !existsSync(join(home, PENDING_FILE))) return { kind: 'none' };
   const pending = readPending(home);
   if (pending === undefined) {
     log('待确认标记损坏，已清理');
@@ -247,12 +287,15 @@ export async function settlePending(deps: SettleDeps): Promise<SettleState> {
     return { kind: 'stale' };
   }
   const link = join(home, CURRENT_LINK);
-  if (sameDir(link, pending.toPath)) return { kind: 'confirming', to: pending.to, from: pending.from };
+  if (sameDir(link, pending.toPath)) {
+    if (!pendingMatchesBoot(home, pending, boot)) return { kind: 'none' };
+    return { kind: 'confirming', to: pending.to, from: pending.from };
+  }
   if (pending.fromPath !== undefined && pending.from !== undefined && sameDir(link, pending.fromPath)) {
     const attempts = readCount(join(home, `${PENDING_FILE}.rolled-back`)) ?? readCount(join(home, `${PENDING_FILE}.attempts`));
     const reason = `新版本 ${pending.to.version} 未能健康启动${attempts ? `（启动 ${attempts} 次）` : ''}，启动脚本已回退`;
     await recordRolledBack(deps, pending.to, pending.from, reason);
-    clearPending(home, log);
+    clearAttempt(home, pending, log);
     return { kind: 'rolled_back', to: pending.to, from: pending.from };
   }
   log('待确认标记与 current 不一致（current 被人工改动），已清理');
@@ -265,18 +308,20 @@ export async function settlePending(deps: SettleDeps): Promise<SettleState> {
  * 回收旧发行目录，记录升级成功并清除标记。schema 不满足时自己把 current 指回旧版本，返回 rolled_back，
  * 调用方随后排空退出。
  */
-export async function confirmSwitch(deps: SettleDeps): Promise<'confirmed' | 'rolled_back' | 'none'> {
+export async function confirmSwitch(deps: SettleDeps, boot: BootRelease | undefined): Promise<'confirmed' | 'rolled_back' | 'none'> {
   const { home, cloud, log } = deps;
   const pending = readPending(home);
-  if (pending === undefined || !sameDir(join(home, CURRENT_LINK), pending.toPath)) return 'none';
+  if (pending === undefined || !pendingMatchesBoot(home, pending, boot)) return 'none';
+  const canFinish = () => pendingMatchesBoot(home, pending, boot) && isSameAttempt(home, pending);
   try {
     await cloud.verifySchema(pending.to.version);
   } catch (error) {
+    if (!canFinish()) return 'none';
     const reason = `新版本 ${pending.to.version} 启动后 schema 核验失败：${errorText(error)}`;
     if (pending.fromPath === undefined || pending.from === undefined) {
       log(`${reason}；没有可回退的旧版本`);
       await recordSafe(log, '升级结果', () => cloud.recordUpgrade({ status: 'failed', target: pending.to, at: deps.now(), error: reason }));
-      clearPending(home, log);
+      clearAttempt(home, pending, log);
       return 'none';
     }
     try {
@@ -286,13 +331,14 @@ export async function confirmSwitch(deps: SettleDeps): Promise<'confirmed' | 'ro
       log(failed);
       await recordSafe(log, '回退记录', () => cloud.recordRollback({ from: pending.to, to: pending.from!, at: deps.now(), reason: failed, outcome: 'rollback_failed' }));
       await recordSafe(log, '升级结果', () => cloud.recordUpgrade({ status: 'rollback_failed', target: pending.to, at: deps.now(), error: failed }));
-      clearPending(home, log);
+      clearAttempt(home, pending, log);
       return 'none';
     }
     await recordRolledBack(deps, pending.to, pending.from, reason);
-    clearPending(home, log);
+    clearAttempt(home, pending, log);
     return 'rolled_back';
   }
+  if (!canFinish()) return 'none';
   try {
     installToolScripts(home, dirname(pending.toPath), log);
   } catch (error) {
@@ -301,7 +347,7 @@ export async function confirmSwitch(deps: SettleDeps): Promise<'confirmed' | 'ro
   clearRolledBack(home, log);
   recycle(home, [pending.to.sha, pending.from?.sha], log);
   await recordSafe(log, '升级结果', () => cloud.recordUpgrade({ status: 'ok', target: pending.to, at: deps.now() }));
-  clearPending(home, log);
+  clearAttempt(home, pending, log);
   log(`升级成功：${pending.to.version}`);
   return 'confirmed';
 }

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { CompanyDatabase } from '../database.ts';
 import { DEFAULT_RELEASE_REPO, githubReleaseSource, nodeCloud, packageTools } from '../node-update-sources.ts';
-import { runNodeUpdate, updateLockHeld, type UpdateOutcome } from '../node-updater.ts';
+import { runNodeUpdate, updateLockHeld, type ReleaseRef, type UpdateOutcome } from '../node-updater.ts';
 import { redactText } from '../ops/redact.ts';
 import { publishRunnerAlert } from './health-alert.ts';
 import { observeUpdateDelay } from './update-delay.ts';
@@ -23,6 +23,8 @@ export interface SelfUpdateOptions {
   home: string;
   nodeId: string;
   db: CompanyDatabase;
+  /** 服务启动时取得的发行记录；不能在自更新循环里重新读取可变的 current。 */
+  bootRelease?: Readonly<ReleaseRef>;
   /** 本执行端没有运行中的会话。 */
   idle(): Promise<boolean>;
   /** current 已切到新版本：调用方停止派工并在排空后退出。 */
@@ -63,8 +65,9 @@ export function startSelfUpdate(options: SelfUpdateOptions): () => void {
     } catch (error) {
       outcome = { kind: 'failed', reason: errorText(error) };
     }
-    options.log(`[自更新] ${summarize(outcome)}`);
-    await observeUpdateDelay(options.home, options.nodeId, outcome.kind, Date.now(),
+    options.log(`[自更新] ${summarize(outcome, options.bootRelease)}`);
+    const observed = outcome.kind === 'current' && !matchesBoot(outcome, options.bootRelease) ? 'unverified' : outcome.kind;
+    await observeUpdateDelay(options.home, options.nodeId, observed, Date.now(),
       event => publishRunnerAlert(options.db.db, event)).catch(() => options.log('[自更新] 暂缓监控失败，下轮重试'));
     if (outcome.kind === 'switched') {
       stopped = true;
@@ -111,10 +114,15 @@ export async function retireLegacyUpdater(options: {
   return 'retired';
 }
 
-/** 一行中文摘要。 */
-export function summarize(outcome: UpdateOutcome): string {
+// current 的版本/SHA 已由 runNodeUpdate 对正式清单及发行目录校验。单凭目录不能证明旧进程已重启。
+function matchesBoot(current: ReleaseRef, boot?: Readonly<ReleaseRef>): boolean {
+  return current.version === boot?.version && current.sha === boot?.sha;
+}
+
+/** 一行中文摘要；不是云端收到节点心跳的回执。 */
+export function summarize(outcome: UpdateOutcome, boot?: Readonly<ReleaseRef>): string {
   switch (outcome.kind) {
-    case 'current': return `已是最新 版本=${outcome.version}`;
+    case 'current': return `发行目录与正式发行一致 版本=${outcome.version} sha=${outcome.sha}；${matchesBoot(outcome, boot) ? '与本进程启动记录一致' : '运行版本未核实'}`;
     case 'no_release': return '没有正式发行版本';
     case 'deferred': return `暂缓 原因=${sanitize(outcome.reason)}`;
     case 'refused': return `拒绝 原因=${sanitize(outcome.reason)}`;
