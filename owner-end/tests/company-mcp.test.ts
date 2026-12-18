@@ -209,6 +209,37 @@ describe('公司 MCP 工具', () => {
         'coordination_progress', 'coordination_seat', 'coordination_takeover', 'coordination_unblock', 'coordination_resolutions'].sort());
   });
 
+  test('协调席工具按人展示已观测与未知，不能把无观测当停工或把提交当质量', async () => {
+    KEY ??= await keyFixture();
+    const grant = { subject: SUB, enabled: true, projects: ['ops'], tasks: [], roles: ['engineering'] };
+    const syntheticRows = [
+      { id: 'task:work-a', state: 'doing', version: 1, current_employee: 'worker-a', lease_expires_at: 4_000_000_000, events: [], live: [] },
+      { id: 'task:work-b', state: 'doing', version: 1, current_employee: 'worker-b', lease_expires_at: 4_000_000_000, events: [],
+        live: [{ id: 'agent_activity:live-b', employee: 'worker-b', last_at: 1_800_000_000_000, state: 'running' }] },
+      { id: 'task:review-a', state: 'review', version: 1, submitted_by: 'worker-a', events: [], live: [] },
+      { id: 'task:waiting', state: 'ready', version: 1, events: [], live: [] },
+    ];
+    const { db } = mcpDb({ principals: [{ ...PRINCIPAL, providers: ['company-coordinator'] }],
+      responses: [['FROM task WHERE state', syntheticRows]] });
+    const select = db.select.bind(db);
+    const grantId = new RecordId('company_meta', 'coordination:grant:' + SUB);
+    (db as {select: (id: RecordId) => Promise<unknown>}).select = async (id) =>
+      String(id) === String(grantId) ? grant : select(id);
+    const reply = await callTool(await mcpToken(), db, 'coordination_progress', {});
+    expect(reply.status).toBe(200);
+    expect(resultOf(reply.body)?.isError).not.toBe(true);
+    expect(resultOf(reply.body)?.structuredContent?.workforce).toMatchObject({
+      basis: 'visible_tasks_only', efficiency: 'not_assessed', quality: 'not_assessed',
+      people: [
+        { employee: 'worker-a', held: 1, observed: 0, observationUnknown: 1, submittedAwaitingReview: 1,
+          independentlyAccepted: 0, lastActivity: null },
+        { employee: 'worker-b', held: 1, observed: 1, observationUnknown: 0, submittedAwaitingReview: 0,
+          lastActivity: { taskId: 'work-b', eventId: 'agent_activity:live-b' } },
+      ],
+      openWithoutHolder: { none: 2, expired: 0, unknown: 0 },
+    });
+  });
+
   test('task_context 返回投影：分支/仓库/需求，不含本机路径与 secrets', async () => {
     const token = await mcpToken();
     const { db, calls } = boundDb({

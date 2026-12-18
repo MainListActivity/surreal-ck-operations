@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { isoDateTimeOf } from './iso-time.ts';
+import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
 import { redactText } from './ops/redact.ts';
 
 /** #2357 的身份适配层只传已验签 subject；作用域和撤销始终从公司库重读，不信请求参数。 */
@@ -465,9 +466,10 @@ export class CoordinationDesk {
   }
 
   /** 只读快照：协调身份只读授权范围。 */
-  async snapshot(): Promise<CoordinationSnapshot> {
+  async snapshot(): Promise<CoordinationSnapshot & { workforce: CoordinationWorkforce }> {
     const grant = await this.grant();
-    return readCoordinationSnapshot(this.db, { kind: 'grant', grant });
+    const snapshot = await readCoordinationSnapshot(this.db, { kind: 'grant', grant });
+    return { ...snapshot, workforce: summarizeCoordinationWork(snapshot.tasks) };
   }
 
   async resolutions(taskId: string): Promise<CoordinationResolution[]> {
