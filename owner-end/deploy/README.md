@@ -61,6 +61,32 @@ sudo systemctl enable sck-owner-backend.service
 curl --fail --silent http://127.0.0.1:39125/healthz
 ```
 
+### 可选受管 MCP 就绪门禁
+
+默认不变。只有主机管理员在已有 root 私有配置目录 /etc/sck-owner 下创建
+mcp-readiness.required（内容是一行 required，0600），发布接收器才启用额外门禁。
+不要先启用再补配置。启用前须具备：
+
+- mcp-readiness.json（0600）：固定字段 schema（整数 1）、project、subject、roles。
+  project/roles 需要与专用探针主体的有效公司协调授权**完全相符**；只配置一个范围小的探针项目，
+  不用老板或全项目令牌。示例：{"schema":1,"project":"approved-probe-project","subject":"approved-probe-subject","roles":["engineering"]}。
+- mcp-readiness.jwt（0600）：按现有受管 OAuth 流程发给此主体的短期 JWT，
+  scope 包含 company.work，寿命不超过 15 分钟。由受控发行方在有效期内更新，原子替换同名普通文件。
+  接收器不获取、不签发、不保存其他凭证；受控读取与轮换不经过 Git、CI 日志或发布参数。
+- 已有 backend.env（0600）中唯一 OWNER_PROXY_KEY：同一个受控值，不复制到探针文件。
+  启用此门禁接受 32–256 位字母数字或 . _ ~ + / = - 的字面量，或其单/双引号表示；
+  格式不符先协调管理员更正，而不是让发布脚本解释任意环境语句。
+
+标记存在而配置/凭证缺失或不合法，在切换当前版本之前拒绝。进程健康与 SHA 通过后，
+接收器仅向固定回环后端发出一次只读 coordination_progress；真实鉴权、项目及岗位不符、
+非 200 或回复字段不对都算未就绪。接管、派工、报告和审批不在探针中。没有请求可指定命令、
+路径、网址或重定向；不会回显凭证、响应正文或工单内容。
+
+新版本未就绪时，原有回滚会恢复旧版，并以**同一个门禁**重新核验旧版。旧版也不就绪就报告
+恢复未通过，不会仅凭进程存活冒充恢复。上线前先在已获批的独立预发布验证该主体、
+凭证轮换以及旧版也支持只读探针。恢复默认行为须管理员显式撤掉本地标记，
+不要用删除配置或 JWT 来跳过门禁。
+
 ## Caddy 与 cron 切换顺序
 
 在已有 `data.maplayer.top` site 中加入独立的 prefix handler，保留现有其他 handler：
