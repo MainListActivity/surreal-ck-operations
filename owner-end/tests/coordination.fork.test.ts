@@ -11,13 +11,24 @@ import { SurrealCompanyCore } from '../../src/core.ts';
 import { LocalEnrollmentAdmin } from '../../src/enrollment.ts';
 import { installNodeHost } from '../../src/host-node.ts';
 import { latestAnswer } from '../../src/dispatcher/brief.ts';
-import { handleCompanyMcp } from '../src/mcp.ts';
+import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
 import { keyFixture, signToken, testConfig, type KeyFixture } from './_support.ts';
 
 const run = test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS !== '1');
 let server: ReturnType<typeof Bun.spawn>, company: CompanyDatabase, desk: CoordinationDesk;
 let dir: string, port: number;
 let keys: KeyFixture;
+function fixtureDeps(): McpDeps {
+  return { cfg: testConfig(), keys: keys.keys, sessions: {
+    gateway: async () => {
+      const db = new Surreal({ streaming: false });
+      await db.connect(`ws://127.0.0.1:${port}/rpc`, { namespace: 'coordination_fixture', database: 'main',
+        authentication: { username: 'root', password: 'coordination-fixture-only' } });
+      return db;
+    },
+    owner: async () => { throw new Error('协调动作不许依赖老板登录'); },
+  } as never };
+}
 async function mcp(name: string, input: Record<string, unknown>, sub = subject, expired = false) {
   keys ??= await keyFixture('coordination-fixture');
   const resource = 'https://company.fixture.invalid/api/mcp';
@@ -26,15 +37,7 @@ async function mcp(name: string, input: Record<string, unknown>, sub = subject, 
   const response = await handleCompanyMcp(new Request(resource, { method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: input } }),
-  }), { cfg: testConfig(), keys: keys.keys, sessions: {
-    gateway: async () => {
-      const db = new Surreal({ streaming: false });
-      await db.connect(`ws://127.0.0.1:${port}/rpc`, { namespace: 'coordination_fixture', database: 'main',
-        authentication: { username: 'root', password: 'coordination-fixture-only' } });
-      return db;
-    },
-    owner: async () => { throw new Error('协调动作不许依赖老板登录'); },
-  } as never });
+  }), fixtureDeps());
   return { status: response.status, body: await response.json() as { result: { isError?: boolean; structuredContent?: Record<string, unknown> } } };
 }
 async function start() {
@@ -391,4 +394,54 @@ run('SQL 快照与对全部审计和活动事实的完整重放一致；同一�
   for (const row of fromSql.tasks) for (const event of [row.progress, row.activity, row.selfReport, row.acceptance]) {
     if (event) expect(event.at).toMatch(ISO_MS);
   }
+});
+
+/** 本切片以真实 SDK 客户端经云电脑回环 HTTP 调用服务；库只连本测试 fork。 */
+async function readWorkforceUsingSdk(sub: string) {
+  keys ??= await keyFixture('coordination-fixture');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
+  const local = Bun.serve({ hostname:'127.0.0.1', port:0, fetch:req => handleCompanyMcp(req, fixtureDeps()) });
+  const client = new Client({name:'workforce-fixture', version:'1.0'});
+  try {
+    const url = new URL('/api/mcp', local.url);
+    const token = await signToken(keys, {sub, ac:'agent', rl:[], scope:'company.work'}, {audience:url.href});
+    await client.connect(new StreamableHTTPClientTransport(url, {requestInit:{headers:{authorization:`Bearer ${token}`}}}));
+    return await client.callTool({name:'coordination_progress', arguments:{}});
+  } finally {
+    try { await client.close(); } finally { await local.stop(true); }
+  }
+}
+
+run('正式协调客户端回执按人分列在手、未知、待审与已独立验收，零额外操作', async () => {
+  const doer = 'workforce-demo-worker', submitter = 'workforce-demo-sender';
+  // 专用合成主体和项目：其它用例撤销自己的授权、先后执行或单独运行都不改变本用例。
+  const reader = 'workforce-demo-reader', project = new RecordId('project', 'workforce_demo');
+  await mcpPrincipalUpsert(company.db, { sub:reader, providers:['company-coordinator'], enabled:true, label:'只读汇总合成主体' },
+    { subject:reader, enabled:true, projects:['workforce_demo'], tasks:[], roles:['engineering'] });
+  const lease = Math.floor(Date.now() / 1000) + 600;
+  const active = await seed({ project, state:'doing', current_employee:doer, lease_expires_at:lease }, false);
+  // 同一员工另一项仍有租约，但没有任何活动行，不得写成“停工”或“已完成”。
+  await seed({ project, state:'doing', current_employee:doer, lease_expires_at:lease }, false);
+  await seed({ project, state:'review', submitted_by:submitter }, false);
+  const done = await seed({ project, state:'done', submitted_by:submitter, accepted_by:'workforce-demo-qa' }, false);
+  const privateActor = 'outside-visible-demo';
+  await seed({ state:'doing', current_employee:privateActor, lease_expires_at:lease,
+    project:new RecordId('project','workforce_other_project') }, false);
+  await company.db.query(`CREATE agent_activity CONTENT { task:$active, employee:$doer, activity:{state:'running',lastActivityAt:$now},
+      expires_at:time::now() + 1m };
+    CREATE audit CONTENT { task:$done, actor:employee:⟨workforce-demo-qa⟩, action:'accept', version:3, at:time::now() };`,
+  { active:new RecordId('task',active), done:new RecordId('task',done), doer, now:Date.now() });
+  const result = await readWorkforceUsingSdk(reader);
+  expect(result.isError).toBeUndefined();
+  expect(result.structuredContent).toMatchObject({workforce:{basis:'visible_tasks_only'}});
+  const data = result.structuredContent as unknown as Awaited<ReturnType<CoordinationDesk['snapshot']>>;
+  const worker = data.workforce.people.find(p => p.employee === doer);
+  expect(worker).toMatchObject({ held:2, observed:1, observationUnknown:1, lastActivity:{ taskId:active } });
+  expect(data.tasks.find(t => t.id === active)?.activity?.id).toBe(worker!.lastActivity!.eventId);
+  expect(data.workforce.people.find(p => p.employee === submitter)).toMatchObject({
+    held:0, submittedAwaitingReview:1, independentlyAccepted:1,
+  });
+  expect(data.workforce.people.some(p => p.employee === privateActor)).toBe(false);
+  expect(data.workforce).toMatchObject({basis:'visible_tasks_only', efficiency:'not_assessed', quality:'not_assessed'});
 });

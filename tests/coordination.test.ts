@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { summarizeCoordinationWork } from '../src/coordination-workforce.ts';
 import { buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, parseCoordinationGrant, parseOwnerProjects, type CoordinationFact, type CoordinationTask } from '../src/coordination.ts';
 import { latestAnswer, answerFile } from '../src/dispatcher/brief.ts';
 import { answerLead } from '../src/outbound-render.ts';
@@ -181,4 +182,49 @@ test('协调席具体补充进入下一棒交接，不冒充老板，不遗失�
   expect(answer).toEqual({ blocker: '缺少工具说明', reply: '使用公司工具 capability_X', source: 'coordinator' });
   expect(answerFile(answer!)).toContain('协调席答复');
   expect(answerLead(answer)).not.toContain('老板');
+});
+
+
+test('按人回放：只按有效持有人和原提交人记账，不把旧租约、自报、审核人或待审当通过', () => {
+  const tasks = [
+    task('a', 'doing', { employee: 'eng', leaseExpiresAt: now / 1000 + 20 }),
+    task('b', 'doing', { employee: 'eng', leaseExpiresAt: now / 1000 + 20 }),
+    task('c', 'doing', { employee: 'eng', leaseExpiresAt: now / 1000 + 20 }),
+    task('old', 'doing', { employee: 'old-holder', leaseExpiresAt: now / 1000 }),
+    task('missing-time', 'doing', { employee: 'missing-holder' }),
+    task('review', 'review', { submittedBy: 'sender', employee: 'reviewer', leaseExpiresAt: now / 1000 + 20 }),
+    task('unknown-sender', 'review'),
+    task('closed', 'done', { employee: 'stale', leaseExpiresAt: now / 1000 + 20, submittedBy: 'sender', acceptedBy: 'qa' }),
+    task('no-proof', 'done', { submittedBy: 'not-verified', acceptedBy: 'qa' }),
+    task('new-stage', 'something-else'), task('gone', 'void'),
+  ];
+  const facts = [live('act-a','a','eng'), live('act-b','b','eng'), live('act-old','old','old-holder'),
+    live('other-user','c','other'), fact('self','c','checkpoint',{actor:'eng',text:'我已交付全部！'}),
+    fact('accepted','closed','accept',{actor:'qa'}), fact('past-accept','no-proof','accept',{actor:'qa',version:3})];
+  const rows = buildCoordinationSnapshot(tasks, facts, now, owner).tasks;
+  const work = summarizeCoordinationWork(rows);
+  expect(summarizeCoordinationWork([...rows].reverse())).toEqual(work);
+  expect(work.people).toEqual([
+    { employee:'eng', held:3, observed:2, observationUnknown:1, submittedAwaitingReview:0, independentlyAccepted:0,
+      lastActivity:{taskId:'b',eventId:'act-b',at:T1} },
+    { employee:'reviewer', held:1, observed:0, observationUnknown:1, submittedAwaitingReview:0, independentlyAccepted:0, lastActivity:null },
+    { employee:'sender', held:0, observed:0, observationUnknown:0, submittedAwaitingReview:1, independentlyAccepted:1, lastActivity:null },
+  ]);
+  expect(work.openWithoutHolder).toEqual({none:1, expired:1, unknown:1});
+  expect(work.reviewWithoutSubmitter).toBe(1);
+  expect(work.unknownStage).toBe(1);
+  expect(work.efficiency).toBe('not_assessed');
+  expect(work.quality).toBe('not_assessed');
+  expect(JSON.stringify(work)).not.toContain('我已交付全部');
+});
+
+test('空或部分可见的任务只汇总其本身；无观测不推断停工，无依据不发评分', () => {
+  const empty = summarizeCoordinationWork([]);
+  expect(empty).toEqual({basis:'visible_tasks_only', people:[], openWithoutHolder:{none:0,expired:0,unknown:0},
+    reviewWithoutSubmitter:0, unknownStage:0, efficiency:'not_assessed', quality:'not_assessed'});
+  const [row] = buildCoordinationSnapshot([task('visible','doing',{employee:'a',leaseExpiresAt:now / 1000 + 60})], [], now, owner).tasks;
+  const invalid = { id:'broken', task:row.id, actor:'a', action:'agent_activity', at:'' };
+  expect(summarizeCoordinationWork([{...row, activity:invalid}]).people[0]).toMatchObject({
+    employee:'a', observed:0, observationUnknown:1, lastActivity:null,
+  });
 });
