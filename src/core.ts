@@ -47,7 +47,7 @@ import {
 type FaultReportOutcome = FaultReportResult;
 
 import { CompanyError } from './core-errors.ts';
-import { adjudicationKey, adjudicationText, judgeSelfTest, type ReportFacts } from './self-test.ts';
+import { adjudicationKey, adjudicationText, judgeSelfTest, requiredExecutorSelfTestIds, type ReportFacts } from './self-test.ts';
 import { ADJUDICATION_RETURN_BODY } from './adjudication-sql.ts';
 import type { SelfTestAdjudication, SelfTestReason, SelfTestVerdict } from './contracts.ts';
 import { hostIO } from './host-io.ts';
@@ -2819,7 +2819,8 @@ export class SurrealCompanyCore implements CompanyCore {
     const prior = await this.db.select<AdjudicationAuditRow>(auditId);
     if (prior?.adjudication) return replyWith(prior.adjudication, true);
     if (before.state !== 'review') throw new CompanyError('conflict', 'Task is not awaiting review');
-    const judged = judgeSelfTest({ taskId, head, criteria: (before.acceptance_criteria ?? []).map(criterion => criterion.id), facts });
+    const judged = judgeSelfTest({ taskId, head, criteria: (before.acceptance_criteria ?? []).map(criterion => criterion.id),
+      requiredReportIds: requiredExecutorSelfTestIds(before.acceptance_criteria, before.kind), facts });
     const stored: StoredAdjudication = { key, verdict: judged.verdict, reasons: judged.reasons, head: head ?? null, rawSha256, submitId };
     let row: TaskRow;
     try {

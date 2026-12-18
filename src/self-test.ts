@@ -60,12 +60,32 @@ export type ReportFacts =
   | { status: 'invalid'; detail: string; rawSha256: string | null }
   | { status: 'parsed'; rawSha256: string; report: SelfTestReport; evidence: ReadonlyMap<string, EvidenceFact> };
 
+/**
+ * An implement-leg runtime artifact AC opts into executor report coverage with verify=executor-self-test.
+ * This is read only from the task declaration, never from the report. Legacy ids, optional ACs, CI,
+ * independent sign-offs and obligations of a different leg do not become executor tests.
+ */
+export function requiredExecutorSelfTestIds(criteria: unknown, taskKind: unknown): string[] {
+  if (taskKind !== 'task' || !Array.isArray(criteria)) return [];
+  const ids = new Set<string>();
+  for (const item of criteria) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Record<string, unknown>;
+    if (typeof c.id === 'string' && c.id.length > 0 && c.required === true && c.kind === 'machine'
+        && c.layer === 'runtime' && c.evidence === 'artifact' && c.verify === 'executor-self-test'
+        && (c.legs === undefined || (Array.isArray(c.legs) && c.legs.includes('implement')))) ids.add(c.id);
+  }
+  return [...ids];
+}
+
 export interface AdjudicationInput {
   taskId: string;
   /** The head the task was submitted with; the report must name this sha. */
   head: string | undefined;
   /** The task's acceptance criteria ids. When any are declared, every step and unfinished item must cite one of them. */
   criteria: readonly string[];
+  /** Explicitly required executor checks; an absent declaration preserves the historic path. */
+  requiredReportIds?: readonly string[];
   facts: ReportFacts;
 }
 export interface Adjudication { verdict: SelfTestVerdict; reasons: SelfTestReason[] }
@@ -157,6 +177,12 @@ export function judgeSelfTest(input: AdjudicationInput): Adjudication {
       } else {
         push('goal_not_met', 'rework', acIds, `未完成项 ${item.stepId} 仍未完成，目标未达。`);
       }
+    }
+    const addressed = new Set([...report.steps.map(step => step.acId), ...report.unfinished.map(item => item.acId)]);
+    const missing = (input.requiredReportIds ?? []).filter(id => !addressed.has(id));
+    if (missing.length) {
+      push('acceptance_item_unreported', 'supplement', missing,
+        '报告未覆盖列出的执行者必验项。请补逐项操作、实测结果及证据；未完成须如实说明。');
     }
     const digestsByPath = new Map<string, Set<string>>();
     for (const entry of report.evidence) {
