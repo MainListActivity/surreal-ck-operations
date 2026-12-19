@@ -1509,7 +1509,7 @@ export class SidecarPool {
           if (!live || live !== requestLease || live.taskId !== args.taskId || (live.leaseExpiresAt ?? 0) <= Date.now()) return result;
           // This is a private local diagnostic, not part of the shared cloud task or submission history.
           // Match the current DB lease in the authoritative response as well as the locally authenticated claim.
-          const task = result.tasks.find(item => item.id === live.taskId);
+          const task = result.tasks?.find(item => item.id === live.taskId);
           const staged = task?.submission as { current?: { state?: string; delivery?: string; fence?: number } } | undefined;
           const same = live.phase === 'doing' && task?.state === 'doing' && task.currentEmployee === instId &&
             task.deliveryId === live.proof.deliveryId && task.fence === live.proof.fence &&
