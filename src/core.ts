@@ -32,7 +32,7 @@ import { CLEANUP_BUDGET_MS, SnapshotStore, type SnapshotBuildStats, type Snapsho
 import { arrivedAt } from './reply-clock.ts';
 import {
   buildSubmission, stagedDigest, stagedExcerpt, submissionNote,
-  SUBMISSION_LABELS, type SubmissionAuditRow, type SubmissionRound, type SubmissionView,
+  SUBMISSION_LABELS, type FormalSubmitDiagnostic, type SubmissionAuditRow, type SubmissionRound, type SubmissionView,
 } from './submission-receipt.ts';
 import { HANDOVER_ROWS, HANDOVER_OPS_ROWS } from './handover-window.ts';
 import type { EmployeeDef, Workforce } from './workforce.ts';
@@ -2101,6 +2101,13 @@ export class SurrealCompanyCore implements CompanyCore {
     if (action === 'submit' || action === 'accept') {
       const row = await this.db.select<TaskRow>(id('task', proof.taskId));
       if (!row) throw new CompanyError('not_found', 'Task not found');
+      // Do not attach task-specific diagnostics to an expired, mismatched or non-holder proof.
+      // This only gates the extra details; the existing rejection and transaction behavior stay unchanged.
+      const formalDetails = (formalSubmit: FormalSubmitDiagnostic) =>
+        action === 'submit' && row.state === 'doing' && row.current_employee === actor.employeeId &&
+        row.executor_role === actor.role && actor.capabilities.includes('execute') && row.version === proof.expectedVersion &&
+        row.delivery_id === proof.deliveryId && row.fence === proof.fence && (row.lease_expires_at ?? 0) > Date.now() / 1000
+          ? { formalSubmit } : undefined;
       const gate = await loadAcceptanceGate(this.db);
       const evidenceRows = await loadAcceptanceEvidence(this.db, proof.taskId);
       const criteria = validateAcceptanceCriteria(row.acceptance_criteria);
@@ -2114,10 +2121,12 @@ export class SurrealCompanyCore implements CompanyCore {
         // declared head is refused only while the gate is on for a non-legacy row. With the gate off, or on a legacy row,
         // the old path is kept: a submit that merely names its PR must not be turned away for a head it never declared.
         if (declared !== undefined && declared !== prHead) {
-          throw new CompanyError('conflict', `the submitted acceptance head ${declared} is not the PR head ${prHead}; update the acceptance evidence to the current head`);
+          throw new CompanyError('conflict', `the submitted acceptance head ${declared} is not the PR head ${prHead}; update the acceptance evidence to the current head`,
+            false, formalDetails({ reason: 'acceptance_head_mismatch' }));
         }
         if (declared === undefined && gate.enabled && !legacy) {
-          throw new CompanyError('conflict', `the submitted acceptance head is missing; the PR head is ${prHead}; update the acceptance evidence to the current head`);
+          throw new CompanyError('conflict', `the submitted acceptance head is missing; the PR head is ${prHead}; update the acceptance evidence to the current head`,
+            false, formalDetails({ reason: 'acceptance_head_mismatch' }));
         }
       }
       const head = action === 'submit' ? (prHead ?? declared) : row.acceptance_head;
@@ -2127,7 +2136,8 @@ export class SurrealCompanyCore implements CompanyCore {
       // persisted value. Undefined only matches undefined: it is a generic CI fact, never a wildcard for production.
       if (action === 'submit' && !legacy && submittedEnvironment !== declaredEnvironment) {
         throw new CompanyError('invalid',
-          `the submitted acceptance environment ${submittedEnvironment ?? 'is missing'} is not the declared environment ${declaredEnvironment ?? 'none'}`);
+          `the submitted acceptance environment ${submittedEnvironment ?? 'is missing'} is not the declared environment ${declaredEnvironment ?? 'none'}`,
+          false, formalDetails({ reason: 'acceptance_environment_mismatch' }));
       }
       // 软件线：按 sha 自动验收证据 — a submitted sha names one or more GitHub Actions runs in the task's code
       // repository. A successful completed run verifies every required machine criterion and records the evidence
@@ -2138,7 +2148,8 @@ export class SurrealCompanyCore implements CompanyCore {
         if (needed.length) {
           const slug = await this.acceptanceRepoSlug(row).catch(() => undefined);
           if (!slug) {
-            throw new CompanyError('invalid', `submit sha ${head}: the task's code repository has no GitHub remote; record the acceptance evidence with record_acceptance_evidence or fix the remote`);
+            throw new CompanyError('invalid', `submit sha ${head}: the task's code repository has no GitHub remote; record the acceptance evidence with record_acceptance_evidence or fix the remote`,
+              false, formalDetails({ reason: 'github_repository_missing', acIds: needed.map(criterion => criterion.id) }));
           }
           let runs: ActionRuns;
           try { runs = await this.acceptanceRuns(slug, head); } catch (error) {
@@ -2175,7 +2186,8 @@ export class SurrealCompanyCore implements CompanyCore {
             }
             if (!recorded) {
               throw new CompanyError('invalid',
-                `submit sha ${head}: no successful run verifies machine criterion ${criterion.id} (${reasons[0] ?? 'no successful completed GitHub Actions run'}); retry after the CI run completes`);
+                `submit sha ${head}: no successful run verifies machine criterion ${criterion.id} (${reasons[0] ?? 'no successful completed GitHub Actions run'}); retry after the CI run completes`,
+                false, formalDetails({ reason: 'verified_evidence_missing', acIds: [criterion.id] }));
             }
           }
           void covered;

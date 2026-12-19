@@ -45,7 +45,7 @@ export const COMPANY_TOOL_SPECS: ReadonlyArray<CompanyToolSpec> = [
   },
   {
     name: 'task_context', title: '任务全貌',
-    description: '读你当前在租任务的全貌（需求、验收、历史等），含交卷回执：仅暂存/已入审/中断待核实三态、旧轮交接摘要与证据引用。taskId 必须是当前在租任务（可用 task: 前缀）。',
+    description: '读你当前在租任务的全貌（需求、验收、历史等），含交卷回执：仅暂存/已入审/中断待核实三态、旧轮交接摘要与证据引用。taskId 必须是当前在租任务（可用 task: 前缀）。受管交卷未入审时，当前持有人可在 formalSubmitRefusal 查看该投递的正式拒绝原因与下一步；该字段不是入审凭证。',
     input: z.object({ taskId: z.string() }),
   },
   {

@@ -18,6 +18,58 @@ export const SUBMISSION_LABELS: Record<SubmissionState, string> = {
   none: '本轮暂无交卷记录',
 };
 
+/** Holder-only and local to the current managed round. Not an audit action or proof of submission. */
+const FORMAL_SUBMIT_NEXT = {
+  github_repository_missing: '请让项目负责人核对工单绑定的 GitHub 仓库。取得同一提交、同一验收环境的正式 CI 证据后再送审；当前仍未入审。',
+  acceptance_environment_mismatch: '按工单声明的验收环境补齐同一提交的已验证证据，再送审；不要切换环境或使用别的提交。',
+  acceptance_head_mismatch: '核对正式 PR 的当前提交与执行端提交。以当前正式提交重新取得验收证据后再送审。',
+  verified_evidence_missing: '在当前工单查看所缺验收项，补齐同一提交、同一环境的正式证据后再送审。',
+  ci_pending: '等待当前提交的正式 CI 结果。暂存不是入审，无需为了催结果重复交卷。',
+  ci_failed: '查看当前提交的失败 CI 检查，修复并重跑正式检查后再送审。',
+  refusal_detail_unavailable: '执行端没有收到可展示的具体拒绝项，请按当前工单查看验收要求或上报协调席；不要把暂存当作入审。',
+} as const;
+export type FormalSubmitReason = keyof typeof FORMAL_SUBMIT_NEXT;
+export interface FormalSubmitDiagnostic {
+  reason: FormalSubmitReason;
+  acIds?: string[];
+}
+export interface FormalSubmitRefusal extends FormalSubmitDiagnostic {
+  phase: 'formal-submit';
+  status: 'not-in-review';
+  nextStep: string;
+}
+const objectOf = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
+
+/** Never propagate server text, task text, paths or raw details, including when loading a durable local row. */
+function normalizeFormalSubmitDiagnostic(value: unknown): FormalSubmitDiagnostic | undefined {
+  const record = objectOf(value);
+  if (!record || typeof record.reason !== 'string' || !Object.hasOwn(FORMAL_SUBMIT_NEXT, record.reason)) return undefined;
+  const reason = record.reason as FormalSubmitReason;
+  const acIds = Array.isArray(record.acIds) ? [...new Set(record.acIds.filter((id): id is string =>
+    typeof id === 'string' && /^AC-[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(id) && redactText(id) === id))].slice(0, 8) : [];
+  return { reason, ...(acIds.length ? { acIds } : {}) };
+}
+
+/** Preserve only coded facts. Errors without a definite refusal cannot imply that a write failed. */
+export function diagnosticFromFormalSubmitError(error: unknown): FormalSubmitDiagnostic | undefined {
+  const err = objectOf(error);
+  const details = objectOf(err?.details);
+  const explicit = normalizeFormalSubmitDiagnostic(details?.formalSubmit);
+  if ((err?.code === 'invalid' || err?.code === 'conflict') && explicit) return explicit;
+  if (err?.code === 'invalid' && details?.phase === 'submit' && Array.isArray(details.unmet)) {
+    return normalizeFormalSubmitDiagnostic({ reason: 'verified_evidence_missing', acIds: details.unmet.map(item => objectOf(item)?.acId) });
+  }
+  if (err?.code === 'ci_pending' || err?.code === 'ci_failed') return { reason: err.code };
+  if (err?.code === 'invalid') return { reason: 'refusal_detail_unavailable' };
+  return undefined;
+}
+export function currentFormalSubmitRefusal(value: unknown): FormalSubmitRefusal | undefined {
+  const diagnostic = normalizeFormalSubmitDiagnostic(value);
+  if (!diagnostic) return undefined;
+  return { ...diagnostic, phase: 'formal-submit', status: 'not-in-review', nextStep: FORMAL_SUBMIT_NEXT[diagnostic.reason] };
+}
+
 /** 暂存检查点在审计里的动作名：与 submit/owner_submit 不同名，读侧不会把暂存读成入审。 */
 export const STAGED_AUDIT_ACTION = 'submit_staged';
 
