@@ -9,13 +9,13 @@ import type { OwnerBoard } from './types.ts';
 import {
   readBoardData, readChainsData, readDashboardData, readDispatchPausedData, readHeartbeatsData,
   readRequirementsWithStageData, readTaskSummariesData, runOwnerCommand, runsInPage, SourceError,
-  type HeartbeatPatch,
+  type HeartbeatPatch, type SourceDiagnostic,
 } from './source.ts';
 
 export type Outcome<T> =
   | { kind: 'ok'; result: T }
   | { kind: 'pending'; jobId?: string; message: string }
-  | { kind: 'error'; status: number; code: string; message: string; jobId?: string };
+  | { kind: 'error'; status: number; code: string; message: string; jobId?: string; diagnostic?: SourceDiagnostic };
 
 export interface Me {
   sub: string;
@@ -83,7 +83,7 @@ export async function outcomeOf<T>(res: Response): Promise<Outcome<T>> {
   return { kind: 'error', status: res.status, code, message: fields.message ?? '', jobId: fields.jobId };
 }
 
-const networkError = (): Outcome<never> => ({ kind: 'error', status: 0, code: 'network', message: '' });
+const networkError = (): Outcome<never> => ({ kind: 'error', status: 0, code: 'network', message: '', diagnostic: { phase: 'network' } });
 
 const unauthorized = (): Outcome<never> => {
   clearSession();
@@ -114,9 +114,9 @@ export async function runCommand<T = unknown>(command: string, input: Record<str
   } catch (error) {
     if (error instanceof SourceError) {
       if (error.code === 'unauthorized') return unauthorized();
-      if (error.code === 'forbidden') return { kind: 'error', status: 403, code: error.code, message: error.message };
-      if (error.code === 'unavailable') return { kind: 'error', status: 503, code: 'unavailable', message: error.message };
-      return { kind: 'error', status: 0, code: 'network', message: error.message };
+      if (error.code === 'forbidden') return { kind: 'error', status: 403, code: error.code, message: error.message, diagnostic: error.diagnostic };
+      if (error.code === 'unavailable') return { kind: 'error', status: 503, code: 'unavailable', message: error.message, diagnostic: error.diagnostic };
+      return { kind: 'error', status: 0, code: 'network', message: error.message, diagnostic: error.diagnostic };
     }
     const { failureOf } = await import('../errors.ts');
     const { status, body } = failureOf(error);
@@ -130,13 +130,13 @@ async function fromSource<T>(read: () => Promise<T>): Promise<Outcome<T>> {
   try {
     return { kind: 'ok', result: await read() };
   } catch (error) {
-    if (error instanceof SourceError && error.code === 'unauthorized') return unauthorized();
+    if (error instanceof SourceError && error.code === 'unauthorized') return { kind: 'error', status: 401, code: 'unauthorized', message: error.message, diagnostic: error.diagnostic };
     if (error instanceof SourceError && error.code === 'forbidden')
-      return { kind: 'error', status: 403, code: error.code, message: error.message };
+      return { kind: 'error', status: 403, code: error.code, message: error.message, diagnostic: error.diagnostic };
     if (error instanceof SourceError && error.code === 'unavailable')
-      return { kind: 'error', status: 503, code: 'unavailable', message: error.message };
+      return { kind: 'error', status: 503, code: 'unavailable', message: error.message, diagnostic: error.diagnostic };
     return error instanceof SourceError && error.message
-      ? { kind: 'error', status: 0, code: 'network', message: error.message }
+      ? { kind: 'error', status: 0, code: 'network', message: error.message, diagnostic: error.diagnostic }
       : networkError();
   }
 }
