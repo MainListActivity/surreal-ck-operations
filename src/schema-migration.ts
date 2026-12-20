@@ -34,7 +34,8 @@ export function migrationStatements(source: string): string[] {
   };
   for (let i = 0; i < source.length; i++) {
     const c = source[i], n = source[i + 1];
-    if (line) { if (c === '\n' || c === '\r') { line = false; buf += ' '; } continue; }
+    if (line) { if (c === '
+' || c === '\r') { line = false; buf += ' '; } continue; }
     if (block) {
       if (c === '/' && n === '*') { block++; i++; }
       else if (c === '*' && n === '/') { block--; i++; }
@@ -225,7 +226,8 @@ export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> 
   // 0.13.120：schema 仍为 078，计划逐位一致，沿用同一哈希（对齐 5f7c700f 补登先例：升版本即须登记）。
   '0.13.120': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
   // 0.13.121：schema 仍为 078，计划逐位一致，沿用同一哈希。
-  '0.13.121': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',\n  '0.13.122': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
+  '0.13.121': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
+  '0.13.122': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
 };
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
   const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];
@@ -255,7 +257,9 @@ function transactionalDelta(query: MigrationQuery, delta: string, options: Migra
   return async (statement, vars, signal) => {
     for (let attempt=0;;attempt++) {
       signal?.throwIfAborted();
-      try { return await query('BEGIN TRANSACTION;\n'+statement+'\nCOMMIT TRANSACTION;', vars, signal); }
+      try { return await query('BEGIN TRANSACTION;
+'+statement+'
+COMMIT TRANSACTION;', vars, signal); }
       catch (err) {
         if (attempt >= 2 || !isRetryableConflict(err) || signal?.aborted) throw err;
         options.log?.('migration delta='+delta+' retry=definitive_transaction_conflict attempt='+(attempt+2));
