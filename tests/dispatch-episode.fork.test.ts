@@ -165,7 +165,7 @@ run('B2 (SYS-DISP AC03/AC06): ten real ticks with a restart in the middle keep o
   }
 }, 120000);
 
-run('B3: unknown runtime never renews an unobservable lease and releases it after the bounded window', async () => {
+run('B3: unknown runtime never renews an expired holder and records an operational notice', async () => {
   const w = await startFork('b3-observe');
   try {
     await w.wf.upsertDef('fixture-eng', { role: 'engineering', provider: 'codex', model: 'fixture', maxInstances: 1 });
@@ -176,26 +176,20 @@ run('B3: unknown runtime never renews an unobservable lease and releases it afte
     const key = `runtime-uncertain:${employee.id}:${task.id}`;
     expect(await w.wf.extendLease(task.id, employee.id, 600, { deliveryId: 'other-delivery', fence: assigned.fence })).toBe(false);
     expect(await w.wf.extendLease(task.id, employee.id, 600, { deliveryId: assigned.deliveryId!, fence: assigned.fence + 1 })).toBe(false);
-    // Hide the Paseo status. An unobservable but still-bound runtime may keep its
-    // current lease briefly, but the supervisor must never renew it.
+    // Hide the Paseo status. Unknown is not evidence of a stop, so an expired
+    // holder remains for a late-result race, but its lease must never be renewed.
     w.hidden.add(employee.paseoAgentId!);
-    await w.db.db.query('UPDATE $t SET lease_expires_at = time::unix(time::now()) + 30;', { t: new RecordId('task', task.id) });
-    const uncertain = await w.newDispatcher().tick();
-    expect(uncertain.revoked).toEqual([]);
-    expect(uncertain.woke).toEqual([]);
-    const [beforeExpiry] = await w.rawQuery<[{ lease_expires_at: number }]>('SELECT lease_expires_at FROM ONLY $t;', { t: new RecordId('task', task.id) });
-    expect(beforeExpiry.lease_expires_at).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 30);
-    expect(uncertain.extended).toEqual([]);
-    // Once that original lease expires, the same unknown state releases it and
-    // cannot leave a dead holder blocking update/retirement.
     await w.db.db.query('UPDATE $t SET lease_expires_at = time::unix(time::now()) - 1;', { t: new RecordId('task', task.id) });
-    const released = await w.newDispatcher().tick();
-    expect(released.revoked).toEqual([task.id]);
-    expect(released.extended).toEqual([]);
-    expect(released.woke).toEqual([]);
-    expect(await w.core.getTask(w.gm, task.id)).toMatchObject({ state: 'ready', currentEmployee: undefined });
-    expect((await w.owner.openNotices()).filter(n => n.key === key)).toHaveLength(0);
-    expect(claimsOf(await w.auditRows(task.id))).toHaveLength(2);
+    const result = await w.newDispatcher().tick();
+    expect(result.revoked).toEqual([]);
+    expect(result.extended).toEqual([]);
+    expect(result.woke).toEqual([]);
+    expect(await w.core.getTask(w.gm, task.id)).toMatchObject({ state: 'doing', currentEmployee: employee.id,
+      deliveryId: assigned.deliveryId, fence: assigned.fence });
+    const [lease] = await w.rawQuery<[{ lease_expires_at: number }]>('SELECT lease_expires_at FROM ONLY $t;', { t: new RecordId('task', task.id) });
+    expect(lease.lease_expires_at).toBeLessThanOrEqual(Math.floor(Date.now() / 1000));
+    expect((await w.owner.openNotices()).filter(n => n.key === key)).toHaveLength(1);
+    expect(claimsOf(await w.auditRows(task.id))).toHaveLength(1);
   } finally { await w.close(); }
 }, 120000);
 
