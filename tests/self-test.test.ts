@@ -5,10 +5,11 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  SELF_TEST_REPORT_FILE, SELF_TEST_REPORT_MAX_BYTES, adjudicationKey, adjudicationText, judgeSelfTest,
+  SELF_TEST_REPORT_FILE, SELF_TEST_REPORT_MAX_BYTES, adjudicationKey, adjudicationText, judgeSelfTest, requiredExecutorSelfTestIds,
   type ReportFacts, type SelfTestReport,
 } from '../src/self-test.ts';
 import { readSelfTestFacts, selfTestDirFor } from '../src/self-test-files.ts';
+import { validateAcceptanceCriteria } from '../src/acceptance.ts';
 
 const HEAD = 'a'.repeat(40);
 const DIGEST = 'b'.repeat(64);
@@ -106,6 +107,48 @@ describe('verdict: complete evidence goes forward, missing or unverifiable evide
     const verdict = judge(parsed(report({ rollback: '', summary: { total: 1, passed: 0, failed: 0, notRun: 0 } })));
     expect(codesOf(verdict)).toEqual(expect.arrayContaining(['rollback_missing', 'summary_mismatch']));
     expect(verdict.verdict).toBe('rework');
+  });
+});
+
+describe('coverage of explicitly assigned executor self-tests', () => {
+  const ac = { id: 'AC-SEARCH', required: true, kind: 'machine', layer: 'runtime', evidence: 'artifact', verify: 'executor-self-test' };
+  const declared = [ac, { ...ac, id: 'AC-EXPORT', legs: ['implement'] }];
+  const ids = declared.map(criterion => criterion.id);
+  const assess = (steps: SelfTestReport['steps'], unfinished: SelfTestReport['unfinished'] = []) => judgeSelfTest({
+    taskId: 'task-2356', head: HEAD, criteria: ids, requiredReportIds: requiredExecutorSelfTestIds(declared, 'task'),
+    facts: parsed(report({ steps, unfinished, summary: { total: steps.length, passed: steps.filter(s => s.result === 'pass').length,
+      failed: steps.filter(s => s.result === 'fail').length, notRun: steps.filter(s => s.result === 'not_run').length } })),
+  });
+  const search = { ...report().steps[0]!, id: 'S1', acId: 'AC-SEARCH' };
+  const exp = { ...search, id: 'S2', acId: 'AC-EXPORT' };
+
+  test('a passing report missing one explicit item asks for that item only, even when another has multiple steps', () => {
+    const out = assess([search, { ...search, id: 'S2' }]);
+    expect(out.verdict).toBe('supplement');
+    expect(out.reasons.map(r => [r.code, r.acIds])).toEqual([['acceptance_item_unreported', ['AC-EXPORT']]]);
+  });
+  test('complete coverage forwards only to independent review', () => {
+    expect(assess([exp, search])).toEqual({ verdict: 'forward', reasons: [] });
+  });
+  test('a failed item remains rework even with another item unreported', () => {
+    const out = assess([{ ...search, result: 'fail' }]);
+    expect(out.verdict).toBe('rework');
+    expect(codesOf(out)).toEqual(expect.arrayContaining(['goal_not_met', 'acceptance_item_unreported']));
+  });
+  test('disclosed but unfinished is not an omission and still cannot pass', () => {
+    const unfinished = { stepId: 'S2', acId: 'AC-EXPORT', reason: '客户端导出失败', evidence: [SHOT] };
+    expect(codesOf(assess([search], [unfinished]))).toEqual(['goal_not_met']);
+    expect(codesOf(assess([search], [{ ...unfinished, evidence: [] }]))).toEqual(['stop_without_evidence']);
+  });
+  test('only controlled implement-task declarations opt in, not strings, optional AC, CI, sign-off or another leg', () => {
+    const other = [null, 'AC-OLD', { id: 'AC-LEGACY' }, { ...ac, id: 'AC-OPT', required: false },
+      { ...ac, id: 'AC-CI', layer: 'ci', evidence: 'ci-run' }, { ...ac, id: 'AC-QA', kind: 'human', evidence: 'review-signoff' },
+      { ...ac, id: 'AC-DEPLOY', legs: ['deploy'] }, { ...ac, id: 'AC-OTHER', verify: 'probe:other' }];
+    expect(requiredExecutorSelfTestIds(other, 'task')).toEqual([]);
+    expect(requiredExecutorSelfTestIds([...declared, ...other, ac], 'task')).toEqual(ids);
+    expect(requiredExecutorSelfTestIds(declared, 'release')).toEqual([]);
+    expect(requiredExecutorSelfTestIds(undefined, 'task')).toEqual([]);
+    expect(judgeSelfTest({ taskId: 'task-2356', head: HEAD, criteria: [], facts: parsed(report()) }).verdict).toBe('forward');
   });
 });
 
@@ -305,6 +348,30 @@ describe('file reads: only the task directory, digests checked, nothing followed
     expect(facts.status).toBe('parsed');
     if (facts.status === 'parsed') expect(facts.evidence.get(SHOT)?.state).toBe('verified');
     expect(judge(facts).verdict).toBe('forward');
+  });
+
+  test('validated task declarations and real report-file bytes yield supplement then forward', async () => {
+    const { dir } = freshDir();
+    const ids = ['AC-SEARCH', 'AC-EXPORT'];
+    const criteria = validateAcceptanceCriteria(ids.map(id =>
+      ({ id, required: true, kind: 'machine', layer: 'runtime', evidence: 'artifact', verify: 'executor-self-test', legs: ['implement'] })));
+    const requiredReportIds = requiredExecutorSelfTestIds(criteria, 'task');
+    expect(requiredReportIds).toEqual(ids);
+    const bytes = 'isolated synthetic client output';
+    writeFileSync(join(dir, SHOT), bytes);
+    const first = { ...report().steps[0]!, acId: ids[0]! };
+    const run = async (steps: SelfTestReport['steps']) => {
+      const body = withEvidence(bytes, { steps, summary: { total: steps.length, passed: steps.length, failed: 0, notRun: 0 } });
+      writeFileSync(join(dir, SELF_TEST_REPORT_FILE), JSON.stringify(body));
+      const facts = await readSelfTestFacts(dir);
+      expect(facts.status).toBe('parsed');
+      if (facts.status === 'parsed') expect(facts.evidence.get(SHOT)?.state).toBe('verified');
+      return judgeSelfTest({ taskId: body.taskId, head: HEAD, criteria: ids, requiredReportIds, facts });
+    };
+    const partial = await run([first]);
+    expect(partial.verdict).toBe('supplement');
+    expect(partial.reasons.map(r => r.acIds)).toEqual([['AC-EXPORT']]);
+    expect((await run([first, { ...first, id: 'S2', acId: ids[1]! }])).verdict).toBe('forward');
   });
 
   test('an indexed file changed after it was digested is hash_mismatch, and the verdict is rework', async () => {

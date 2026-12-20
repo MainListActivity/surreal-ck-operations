@@ -29,7 +29,7 @@ import {
 } from './coordinator-actions.ts';
 import type { SelfTestReason, SelfTestVerdict } from './contracts.ts';
 import { CompanyError } from './core-errors.ts';
-import { adjudicationKey, adjudicationText, judgeSelfTest, type ReportFacts } from './self-test.ts';
+import { adjudicationKey, adjudicationText, judgeSelfTest, requiredExecutorSelfTestIds, type ReportFacts } from './self-test.ts';
 
 const TASK_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SEAT = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -195,7 +195,8 @@ export async function coordAdjudicate(ctx: ActionContext, input: Record<string, 
   if (prior) return reply(ctx, taskId, prior, true, scopeBasis);
   if (state !== 'review') throw new CompanyError('conflict', '任务不在送审复核中');
 
-  const judged = judgeSelfTest({ taskId, head, criteria: criteriaOf(row.acceptance_criteria), facts: report });
+  const judged = judgeSelfTest({ taskId, head, criteria: criteriaOf(row.acceptance_criteria),
+    requiredReportIds: requiredExecutorSelfTestIds(row.acceptance_criteria, row.kind), facts: report });
   const stored: StoredAnswer = {
     key, verdict: judged.verdict, reasons: judged.reasons, head: head ?? null, rawSha256, submitId,
     subject: principal.sub, scopeBasis, seat, session,
