@@ -524,6 +524,21 @@ function buildServer(ctx: ToolContext): McpServer {
       references: z.array(z.string().min(1).max(500)).max(20).default([]), verification: coordinationKey.optional(), requestKey: coordinationKey }).strict(),
       description: '授权内原子恢复真实阻塞并留痕；不代生产批准、高影响操作或独立 QA。无已核验模型依据时分类为 unknown。' },
     { name: 'coordination_resolutions', input: z.object({ taskId: coordinationKey }).strict(), description: '只读实际成功解阻记录（含已完工任务），不生成模型推断的复盘。' },
+    { name: 'coordination_create', input: z.object({ project: coordinationKey, title: z.string().min(3).max(200),
+      context: z.string().min(1).max(20000), executorRole: coordinationKey, reviewerRole: coordinationKey,
+      requirement: z.string().min(1).max(20000).optional(), acceptanceText: z.string().min(1).max(20000).optional(),
+      tag: coordinationKey.optional(), requestKey: coordinationKey }).strict(),
+      description: '在授权项目与显式岗位内新建一张就绪的普通工程/QA 工单（state=ready, kind=task），带幂等与审计；不建发布/部署/门禁类或老板复核工单。' },
+    { name: 'coordination_dispatch', input: z.object({ taskId: coordinationKey, expectedVersion: z.number().int().nonnegative(),
+      reason: z.string().min(2).max(2000), requestKey: coordinationKey }).strict(),
+      description: '对授权内、ready、无有效员工租约的工单派工：版本相符才推进版本并留痕，不碰员工租约。' },
+    { name: 'coordination_return', input: z.object({ taskId: coordinationKey, expectedVersion: z.number().int().nonnegative(),
+      mode: z.enum(['rework', 'supplement']).default('rework'), reason: z.string().min(2).max(4000),
+      references: z.array(z.string().min(1).max(500)).max(20).default([]),
+      acIds: z.array(z.string().min(1).max(80)).max(20).default([]), requestKey: coordinationKey }).strict(),
+      description: '对授权内 review 工单作非审批性质的返工/补证裁决：写回因与引用并退回 ready；不通过验收、不代老板放行。' },
+    { name: 'coordination_task', input: z.object({ taskId: coordinationKey }).strict(),
+      description: '只读授权范围内一张工单的进度、报告、不可变交卷证据（acceptance_evidence）与解阻记录。' },
   ] as const;
   for (const tool of coordinationTools) {
     server.registerTool(tool.name, { description: tool.description,
@@ -536,6 +551,10 @@ function buildServer(ctx: ToolContext): McpServer {
       else if (tool.name === 'coordination_seat') value = await desk.seat(String(args.seat ?? ''));
       else if (tool.name === 'coordination_takeover') value = await desk.takeover(args);
       else if (tool.name === 'coordination_resolutions') value = { resolutions: await desk.resolutions(String(args.taskId ?? '')) };
+      else if (tool.name === 'coordination_create') value = await desk.create(args);
+      else if (tool.name === 'coordination_dispatch') value = await desk.dispatch(args);
+      else if (tool.name === 'coordination_return') value = await desk.rework(args);
+      else if (tool.name === 'coordination_task') value = await desk.detail(String(args.taskId ?? ''));
       else {
         value = await desk.unblock(args);
         const taskId = String(args.taskId).replace(/^task:/, '');
