@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { outcomeOf } from './api.ts';
-import { openLive, type LiveState } from './source.ts';
+import { openLive, type LiveState, type SourceDiagnostic } from './source.ts';
 export type { LiveState };
 type Listener = (tables: string[]) => void;
 const listeners = new Set<Listener>();
 const stateListeners = new Set<(s: LiveState) => void>();
+const diagnosticListeners = new Set<(d: SourceDiagnostic | undefined) => void>();
+let liveDiagnostic: SourceDiagnostic | undefined;
 let state: LiveState = 'connecting';
 let close: (() => void) | undefined;
 let reconnect: ReturnType<typeof setTimeout> | undefined;
@@ -20,6 +22,7 @@ let holds = 0;
 const wanted = () => holds > 0 || listeners.size > 0;
 const status = (s: LiveState) => {
   state = s;
+  if (s === 'live') { liveDiagnostic = undefined; for (const fn of diagnosticListeners) fn(undefined); }
   for (const fn of stateListeners) fn(s);
 };
 const broadcast = (tables: string[]) => {
@@ -60,12 +63,14 @@ function connect() {
       status('offline');
       void outcomeOf(new Response('', { status: 401 }));
     },
-    failed(accessDenied) {
+    failed(diagnostic) {
       stop();
+      liveDiagnostic = diagnostic;
+      for (const fn of diagnosticListeners) fn(diagnostic);
       status('offline');
       if (!wanted()) return;
-      if (accessDenied) {
-        for (const notify of denialListeners) notify(accessDenied);
+      if (diagnostic?.phase === 'auth' && diagnostic.detail) {
+        for (const notify of denialListeners) notify(diagnostic.detail);
         return;
       }
       reconnect = setTimeout(() => {
@@ -159,5 +164,11 @@ export function useLiveState() {
       stateListeners.delete(set);
     };
   }, []);
+  return value;
+}
+
+export function useLiveDiagnostic() {
+  const [value, set] = useState<SourceDiagnostic | undefined>(liveDiagnostic);
+  useEffect(() => { diagnosticListeners.add(set); set(liveDiagnostic); return () => { diagnosticListeners.delete(set); }; }, []);
   return value;
 }
