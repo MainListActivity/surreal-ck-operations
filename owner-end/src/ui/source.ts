@@ -169,7 +169,7 @@ export function ownerAdmissionError(error: unknown): SourceError | undefined {
 
 async function open(channel: DbChannel): Promise<Surreal> {
   const cfg = await loadConfig();
-  if (!cfg.db?.url || !dbConfig.namespace || !dbConfig.database) {
+  if (!cfg.db?.url || !cfg.db.namespace || !cfg.db.database) {
     clearConfigCache();
     throw new SourceError('unavailable', '登录配置缺少公司库地址或库名', { phase: 'config' });
   }
