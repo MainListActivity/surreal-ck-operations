@@ -1376,18 +1376,11 @@ export class Dispatcher {
         continue;
       }
       if (state === 'unknown' || state === undefined) {
+        // An expired unknown holder is intentionally retained with an operational
+        // notice until the runtime stop is confirmed. It is no longer an active
+        // lease (and is never renewed), so it cannot block self-update; releasing
+        // the task without a stop proof could race a late result.
         await keepUncertain(task, inst);
-        // A task with no bound Paseo agent is a known orphan, not an active
-        // execution. Revoke it immediately. For a bound-but-unobservable agent,
-        // revoke once its existing lease expires; never extend it from uncertainty.
-        if (!inst?.paseoAgentId || expired) {
-          await owner.resolveNotice(`runtime-uncertain:${task.currentEmployee}:${task.id}`);
-          await this.revoke(task,
-            !inst?.paseoAgentId
-              ? `员工 ${task.currentEmployee} 未绑定 Paseo 运行端，停止续租并释放悬空租约`
-              : `员工 ${task.currentEmployee} 运行状态未知且租约已过期，停止续租并释放租约`,
-            inst, report, expired ? 'expire' : 'revoke');
-        }
         continue;
       }
       if (state === 'busy') {
