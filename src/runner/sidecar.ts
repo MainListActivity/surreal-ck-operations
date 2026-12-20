@@ -28,7 +28,7 @@ import { arriving, SNAPSHOT_TOOLS, withinReplyCeiling } from "../reply-clock.ts"
 import { STEWARD_RELAY_OPS_ALLOWLIST, STEWARD_RELAY_WRITE_OPS, stewardRelayOutbound, type StewardAssistOutcome } from "../steward/steward.ts";
 import { clip, redactSecrets } from "../ops/redact.ts";
 import { runCompanyTool, type CompanyToolFace } from "./company-tools.ts";
-import { SUBMISSION_LABELS } from "../submission-receipt.ts";
+import { currentFormalSubmitRefusal, diagnosticFromFormalSubmitError, SUBMISSION_LABELS } from "../submission-receipt.ts";
 import type { ManagedReportSlot, ManagedSubmissionReportSnapshots } from "./managed-submission-reports.ts";
 
 /** The release the runner's self-update made live (the `current` symlink to plugin-releases/<sha>/<runtime dir>); undefined when it cannot be read. */
@@ -512,6 +512,8 @@ export class SidecarPool {
       let code = String((error as { code?: string }).code ?? 'unavailable');
       let message = String((error as Error).message ?? '').slice(0, 300);
       row.lastRefusal = message || undefined;
+      row.formalSubmitDiagnostic = row.phase === 'doing' && row.result.action === 'submit'
+        ? diagnosticFromFormalSubmitError(error) : undefined;
       // A failure with no server code is transport loss: the write may have committed while its reply was
       // lost. Replay the identical frozen write once before judging; the core answers a stored transition
       // for this idempotency key, so a delivered result settles. A coded refusal already proved the write
@@ -525,6 +527,8 @@ export class SidecarPool {
           code = String((replayError as { code?: string }).code ?? 'unavailable');
           message = String((replayError as Error).message ?? '').slice(0, 300);
           if (message) row.lastRefusal = message;
+          row.formalSubmitDiagnostic = row.phase === 'doing' && row.result.action === 'submit'
+            ? diagnosticFromFormalSubmitError(replayError) : undefined;
         }
       }
       // Before spending another write on this result, ask the authoritative task/employee facts. A delivery the
@@ -591,7 +595,7 @@ export class SidecarPool {
   }
   /** Terminal record for a delivered result: the work is committed server-side, the live lease can end. */
   private async markResultSettled(row: ExecutionAttempt, via?: string): Promise<void> {
-    row.state = 'settled'; row.error = undefined;
+    row.state = 'settled'; row.error = undefined; row.formalSubmitDiagnostic = undefined;
     await this.changed(row);
     const live = this.claims.get(row.employee);
     if (live?.proof.deliveryId === row.proof.deliveryId) {
@@ -1545,9 +1549,23 @@ export class SidecarPool {
         if (core.contextView) {
           const result = await core.contextView(cred, args);
           const live = this.claims.get(instId);
-          return live?.selfTestReportSlot && live === requestLease && live.taskId === args.taskId
+          const withSlot = live?.selfTestReportSlot && live === requestLease && live.taskId === args.taskId
             && (live.leaseExpiresAt ?? 0) > Date.now()
             ? { ...result, selfTestReportSlot: live.selfTestReportSlot } : result;
+          if (!live || live !== requestLease || live.taskId !== args.taskId || (live.leaseExpiresAt ?? 0) <= Date.now()) return withSlot;
+          const task = result.tasks?.find(item => item.id === live.taskId);
+          const staged = task?.submission as { current?: { state?: string; delivery?: string; fence?: number } } | undefined;
+          const same = live.phase === 'doing' && task?.state === 'doing' && task.currentEmployee === instId &&
+            task.deliveryId === live.proof.deliveryId && task.fence === live.proof.fence &&
+            staged?.current?.state === 'staged' && staged.current.delivery === live.proof.deliveryId &&
+            staged.current.fence === live.proof.fence;
+          const row = same ? this.journal?.read(instId, live.proof.deliveryId) : undefined;
+          const diagnostic = row?.state === 'pending' && row.phase === 'doing' && row.result?.action === 'submit' &&
+            row.employee === instId && row.task === live.taskId && row.proof.taskId === live.taskId &&
+            row.proof.deliveryId === live.proof.deliveryId && row.proof.fence === live.proof.fence &&
+            row.proof.expectedVersion === task?.version
+            ? currentFormalSubmitRefusal(row.formalSubmitDiagnostic) : undefined;
+          return diagnostic ? { ...withSlot, formalSubmitRefusal: diagnostic } : withSlot;
         }
         const withCompany = args.includeCompany === true;
         return {
