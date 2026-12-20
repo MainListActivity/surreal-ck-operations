@@ -229,10 +229,11 @@ export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> 
   '0.13.122': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
   '0.13.123': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
   '0.13.124': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
+  '0.13.125': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
 };
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
   const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];
-  const current = release === '0.13.104' || release === '0.13.105' || release === '0.13.106' || release === '0.13.107' || release === '0.13.108' || release === '0.13.109' || release === '0.13.110' || release === '0.13.111' || release === '0.13.112' || release === '0.13.113' || release === '0.13.114' || release === '0.13.115' || release === '0.13.116' || release === '0.13.117' || release === '0.13.118' || release === '0.13.119' || release === '0.13.120' || release === '0.13.121' || release === '0.13.122' || release === '0.13.123' || release === '0.13.124' ? 78 : 77;
+  const current = release === '0.13.104' || release === '0.13.105' || release === '0.13.106' || release === '0.13.107' || release === '0.13.108' || release === '0.13.109' || release === '0.13.110' || release === '0.13.111' || release === '0.13.112' || release === '0.13.113' || release === '0.13.114' || release === '0.13.115' || release === '0.13.116' || release === '0.13.117' || release === '0.13.118' || release === '0.13.119' || release === '0.13.120' || release === '0.13.121' || release === '0.13.122' || release === '0.13.123' || release === '0.13.124' || release === '0.13.125' ? 78 : 77;
   if (!certified || installed !== current || target !== current) fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
