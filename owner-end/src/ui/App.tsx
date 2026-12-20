@@ -3,13 +3,13 @@ import { beginLogin, CALLBACK_PATH, completeLogin, LOGIN_LABEL, LOGIN_HINT } fro
 import { logout, onUnauthorized, readMe, type Me } from './api.ts';
 import { Dialog, Loading, NoticeLine, useAction } from './common.tsx';
 import { onDuty } from './meeting-rooms.ts';
-import { clockText, hrefOf, routeOf, SYSTEM_PAGES, withDraft, withoutDraft, type Drafts, type PageId } from './model.ts';
+import { clockText, diagnosticText, hrefOf, routeOf, SYSTEM_PAGES, withDraft, withoutDraft, type Drafts, type PageId } from './model.ts';
 import { Palette } from './Palette.tsx';
 import { ProjectsPage } from './pages/Projects.tsx';
 import { TodayPage } from './pages/Today.tsx';
 import { resetShared, useDispatch, useLiveDashboard, useRequirements, useTasks } from './store.ts';
 import { decisionQueue, projectTone } from './today.ts';
-import { holdLive, useLiveState } from './realtime.ts';
+import { holdLive, useLiveDiagnostic, useLiveState } from './realtime.ts';
 
 function lazyPage<P extends object>(load: () => Promise<preact.ComponentType<P>>) {
   let Cached: preact.ComponentType<P> | undefined;
@@ -38,10 +38,14 @@ const CoordinationPage = lazyPage(() => import('./pages/Coordination.tsx').then(
 
 function LiveIndicator() {
   const state = useLiveState();
+  const diagnostic = useLiveDiagnostic();
   return (
-    <span class={`top-status live-indicator live-${state}`} role="status">
-      <span class={`dot is-${state === 'live' ? 'done' : state === 'connecting' ? 'idle' : 'blocked'}`} aria-hidden="true" />
-      {state === 'live' ? '实时同步' : state === 'connecting' ? '正在连接' : '实时连接中断 · 重连中'}
+    <span class="live-indicator-wrap">
+      <span class={`top-status live-indicator live-${state}`} role="status">
+        <span class={`dot is-${state === 'live' ? 'done' : state === 'connecting' ? 'idle' : 'blocked'}`} aria-hidden="true" />
+        {state === 'live' ? '实时同步' : state === 'connecting' ? '正在连接' : '实时连接中断 · 重连中'}
+      </span>
+      {diagnostic ? <span class="live-diagnostic" role="status">{diagnosticText(diagnostic)}</span> : null}
     </span>
   );
 }
