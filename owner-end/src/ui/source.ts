@@ -23,12 +23,54 @@ export interface LiveHandlers {
   state(state: LiveState): void;
   unauthorized(): void;
   /** 明确拒绝老板身份时停止重连、提示切换账号；其余首次建立失败按退避重新打开。 */
-  failed(accessDenied?: string): void;
+  failed(diagnostic?: SourceDiagnostic): void;
 }
 
+/** 页面可见的脱敏连接诊断；不得包含 URL、令牌、完整响应正文或凭证。 */
+export type SourcePhase = 'config' | 'auth' | 'db_connect' | 'rpc' | 'live_subscribe' | 'timeout' | 'network';
+export interface SourceDiagnostic {
+  phase: SourcePhase;
+  code?: string;
+  closeCode?: number;
+  closeReason?: string;
+  detail?: string;
+}
+const SAFE_CODE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+function safeCode(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599) return String(value);
+  if (typeof value === 'string' && SAFE_CODE.test(value)) return value;
+  return undefined;
+}
+function safeReason(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  const clean = value
+    .replace(/wss?:\/\/[^\s]+/gi, '[ws]')
+    .replace(/https?:\/\/[^\s]+/gi, '[url]')
+    .replace(/[A-Za-z0-9+/=_-]{32,}/g, '[redacted]')
+    .replace(/[^\p{L}\p{N}\s_.:，。；、（）()【】［］\[\]-]/gu, '')
+    .trim()
+    .slice(0, 160);
+  return clean || undefined;
+}
+export function diagnosticFromError(error: unknown, phase: SourcePhase): SourceDiagnostic {
+  const row = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const details = row.details && typeof row.details === 'object' ? row.details as Record<string, unknown> : {};
+  const nested = details.details && typeof details.details === 'object' ? details.details as Record<string, unknown> : {};
+  const code = safeCode(row.code) ?? safeCode(row.name) ?? safeCode(details.kind) ?? safeCode(nested.kind);
+  const closeCode = typeof row.closeCode === 'number' && Number.isInteger(row.closeCode) ? row.closeCode
+    : typeof row.code === 'number' && row.code >= 1000 && row.code <= 4999 ? row.code : undefined;
+  const closeReason = safeReason(row.closeReason ?? row.reason ?? details.reason);
+  const detail = safeReason(row instanceof Error ? row.message : row.message);
+  return { phase, ...(code ? { code } : {}), ...(closeCode !== undefined ? { closeCode } : {}),
+    ...(closeReason ? { closeReason } : {}), ...(detail ? { detail } : {}) };
+}
 /** 数据读取失败的分类：unauthorized 走重新登录，network 显示连接问题，其余显示原因。 */
 export class SourceError extends Error {
-  constructor(readonly code: 'unauthorized' | 'forbidden' | 'network' | 'unavailable', message = '') {
+  constructor(
+    readonly code: 'unauthorized' | 'forbidden' | 'network' | 'unavailable',
+    message = '',
+    readonly diagnostic?: SourceDiagnostic,
+  ) {
     super(message);
   }
 }
@@ -83,7 +125,7 @@ async function withTimeout<T>(work: Promise<T>, ms: number, message: string): Pr
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new SourceError('network', message)), ms);
+        timer = setTimeout(() => reject(new SourceError('network', message, { phase: 'timeout' })), ms);
       }),
     ]);
   } finally {
@@ -117,10 +159,10 @@ export function isAuthFailure(error: unknown): boolean {
 export function ownerAdmissionError(error: unknown): SourceError | undefined {
   if (!(error instanceof ThrownError)) return undefined;
   if (error.message === 'An error occurred: 老板身份不在部署名单内') {
-    return new SourceError('forbidden', '当前账号未获老板端授权，请核对登录账号和部署名单。');
+    return new SourceError('forbidden', '当前账号未获老板端授权，请核对登录账号和部署名单。', { phase: 'auth', code: 'owner_not_allowed' });
   }
   if (error.message === 'An error occurred: 令牌签发方不属于公司库') {
-    return new SourceError('forbidden', '登录签发方与公司库配置不一致，请核对登录配置。');
+    return new SourceError('forbidden', '登录签发方与公司库配置不一致，请核对登录配置。', { phase: 'auth', code: 'issuer_mismatch' });
   }
   return undefined;
 }
@@ -129,13 +171,13 @@ async function open(channel: DbChannel): Promise<Surreal> {
   const cfg = await loadConfig();
   if (!cfg.db?.url || !cfg.db.namespace || !cfg.db.database) {
     clearConfigCache();
-    throw new SourceError('unavailable', '登录配置缺少公司库地址或库名');
+    throw new SourceError('unavailable', '登录配置缺少公司库地址或库名', { phase: 'config' });
   }
   const db = new Surreal({ streaming: false, pingInterval: PING_INTERVAL_MS, pongTimeout: PONG_TIMEOUT_MS });
   rejected = false;
   const session = new SessionKeeper(async () => {
     const value = await token();
-    if (!value) throw new SourceError('unauthorized');
+    if (!value) throw new SourceError('unauthorized', '登录已过期，请重新登录', { phase: 'auth', code: 'missing_token' });
     await db.authenticate(value);
   });
   db.subscribe('connected', () => session.authenticated());
@@ -153,10 +195,14 @@ async function open(channel: DbChannel): Promise<Surreal> {
     await db.close().catch(() => undefined);
     const denied = ownerAdmissionError(error);
     if (denied) throw denied;
-    if (isAuthFailure(error)) throw error;
+    if (isAuthFailure(error)) {
+      if (error instanceof SourceError) throw error;
+      throw new SourceError('unauthorized', '登录校验失败，请重新登录', diagnosticFromError(error, 'auth'));
+    }
     // 启动失败后下次从同源重新取公开配置，避免继续复用本标签页里失效的旧地址。
     clearConfigCache();
-    throw error instanceof SourceError ? error : new SourceError('network', '公司库连接或身份校验失败，请稍后重试');
+    throw error instanceof SourceError ? error
+      : new SourceError('network', '公司库连接或身份校验失败，请稍后重试', diagnosticFromError(error, 'db_connect'));
   }
   session.authenticated();
   channel.keeper = session;
@@ -211,10 +257,10 @@ function database(channel: DbChannel = readChannel): Promise<Surreal> {
   return channel.connection;
 }
 
-function classify(error: unknown): SourceError {
+function classify(error: unknown, phase: SourcePhase = 'rpc'): SourceError {
   if (error instanceof SourceError) return error;
-  if (isAuthFailure(error)) return new SourceError('unauthorized');
-  return new SourceError('network');
+  if (isAuthFailure(error)) return new SourceError('unauthorized', '登录校验失败，请重新登录', diagnosticFromError(error, 'auth'));
+  return new SourceError('network', '公司库连接或身份校验失败，请稍后重试', diagnosticFromError(error, phase));
 }
 
 /** 轻量归一化：把 RecordId / Date / DateTime 等 SDK 对象转为字符串，避免全量 JSON 序列化卡顿；安全透传 undefined。 */
@@ -460,7 +506,7 @@ export function openLive(handlers: LiveHandlers): () => void {
     if (closed) return;
     handlers.state('offline');
     if (isAuthFailure(error)) handlers.unauthorized();
-    else handlers.failed(error instanceof SourceError && error.code === 'forbidden' ? error.message : undefined);
+    else handlers.failed(diagnosticFromError(error, error instanceof SourceError && error.code === 'forbidden' ? 'auth' : 'live_subscribe'));
   };
 
   void (async () => {
