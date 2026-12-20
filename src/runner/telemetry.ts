@@ -55,14 +55,22 @@ export async function writeRuntimeObservation(
     { agent, state, at, model },
   );
 }
+export interface DispatchTelemetry {
+  at: number;
+  /** The last scheduler gate observed by this node; null means the pass was not gated. */
+  skipped: string | null;
+  version?: string;
+}
 export async function writeHostTelemetry(
   db: Surreal,
   runner: string,
   node: string,
   metrics: HostMetrics,
+  dispatch?: DispatchTelemetry,
 ) {
+  const snapshot = dispatch === undefined ? metrics : { ...metrics, dispatch };
   await db.query(
     'UPSERT type::record("company_meta", $key) CONTENT {kind: "runner_telemetry", runner: $runner, node: $node, at: time::now(), metrics: $metrics};',
-    { key: `telemetry:${runner}`, runner, node, metrics },
+    { key: `telemetry:${runner}`, runner, node, metrics: snapshot },
   );
 }

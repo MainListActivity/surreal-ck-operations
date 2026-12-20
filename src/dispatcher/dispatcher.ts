@@ -1353,9 +1353,11 @@ export class Dispatcher {
       if (extended) report.extended.push(task.id);
     };
     const keepUncertain = async (task: SupervisedTask, inst?: EmployeeInst) => {
-      await keepLease(task, inst);
+      // Unknown runtime is not proof of liveness.  Do not renew this lease: a missing
+      // Paseo binding or an unreachable status probe must be allowed to expire so it
+      // cannot wedge retirement or the native self-update gate forever.
       await this.notice(`runtime-uncertain:${task.currentEmployee}:${task.id}`,
-        `任务 ${task.id} 的执行状态或停止结果尚未确认，保留原分配并等待运行端恢复，禁止重复派工。`, report);
+        `任务 ${task.id} 的执行状态或停止结果尚未确认，暂停续租并等待租约自然到期；确认恢复前禁止重复派工。`, report);
     };
     const supervised = await tickStep('queue_supervise', () => wf.tasks());
     for (const task of supervised) {
@@ -1374,6 +1376,10 @@ export class Dispatcher {
         continue;
       }
       if (state === 'unknown' || state === undefined) {
+        // An expired unknown holder is intentionally retained with an operational
+        // notice until the runtime stop is confirmed. It is no longer an active
+        // lease (and is never renewed), so it cannot block self-update; releasing
+        // the task without a stop proof could race a late result.
         await keepUncertain(task, inst);
         continue;
       }

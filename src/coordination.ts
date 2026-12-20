@@ -83,6 +83,21 @@ export interface CoordinationRow extends Omit<CoordinationTask, 'progressAt' | '
   /** 独立验收：当前版本，且验收人是任务记录的验收人、不是提交人。 */
   acceptance: CoordinationEvent | null;
 }
+export interface CoordinationNode {
+  /** 运行端节点标识；不含主机路径、凭证或员工正文。 */
+  node: string;
+  runner?: string;
+  host?: string;
+  platform?: string;
+  version?: string;
+  sha?: string;
+  seenAt: string | null;
+  checkedAt: string | null;
+  dispatchAt: string | null;
+  skipped: string | null;
+  /** true only when another reported node is on a newer version. */
+  versionLag: boolean;
+}
 export interface CoordinationSnapshot {
   at: number;
   scope: CoordinationScope;
@@ -90,6 +105,8 @@ export interface CoordinationSnapshot {
   total: number;
   counts: Record<CoordinationStage, number>;
   tasks: CoordinationRow[];
+  /** 节点健康与调度门禁；不存在旧节点表/遥测时省略，不伪造在线状态。 */
+  nodes?: CoordinationNode[];
 }
 
 /** 员工侧流转与协调动作：参与“最近进展”。独立验收与其它决定另列。 */
@@ -822,7 +839,62 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
       if (body !== undefined) fact.text = body;
     }
   }
-  return buildCoordinationSnapshot(tasks, facts, now, scope);
+  const projected = buildCoordinationSnapshot(tasks, facts, now, scope);
+  // Node telemetry is intentionally best-effort: coordination progress must remain
+  // readable on older installs that predate node_release/runner telemetry.
+  const nodes = new Map<string, CoordinationNode>();
+  try {
+    const [telemetryRows, releaseRows] = await db.query<
+      [Array<Record<string, unknown>>, Array<Record<string, unknown>>
+    ]>(`
+      SELECT node, runner, at, metrics FROM company_meta WHERE kind = 'runner_telemetry';
+      SELECT id, host, platform, version, sha, seen_at, checked_at FROM node_release;
+    `);
+    for (const row of telemetryRows ?? []) {
+      const node = typeof row.node === 'string' ? row.node : '';
+      if (!node) continue;
+      const metrics = row.metrics && typeof row.metrics === 'object' ? row.metrics as Record<string, unknown> : {};
+      const dispatch = metrics.dispatch && typeof metrics.dispatch === 'object'
+        ? metrics.dispatch as Record<string, unknown> : {};
+      nodes.set(node, {
+        node, runner: typeof row.runner === 'string' ? row.runner : undefined,
+        seenAt: null, checkedAt: null, dispatchAt: isoOf(dispatch.at),
+        skipped: typeof dispatch.skipped === 'string' ? dispatch.skipped : null,
+        ...(isoOf(row.at) ? { seenAt: isoOf(row.at) } : {}),
+        version: typeof dispatch.version === 'string' ? dispatch.version : undefined,
+        versionLag: false,
+      });
+    }
+    for (const row of releaseRows ?? []) {
+      const node = keyOf(row.id) ?? '';
+      if (!node) continue;
+      const prior = nodes.get(node) ?? { node, seenAt: null, checkedAt: null, skipped: null, dispatchAt: null, versionLag: false };
+      nodes.set(node, {
+        ...prior,
+        host: typeof row.host === 'string' ? row.host : prior.host,
+        platform: typeof row.platform === 'string' ? row.platform : prior.platform,
+        version: typeof row.version === 'string' ? row.version : prior.version,
+        sha: typeof row.sha === 'string' ? row.sha : prior.sha,
+        seenAt: isoOf(row.seen_at) || prior.seenAt,
+        checkedAt: isoOf(row.checked_at) || prior.checkedAt,
+      });
+    }
+  } catch {
+    // Optional telemetry must never make the coordinator blind to task progress.
+  }
+  if (nodes.size === 0) return projected;
+  const rank = (version: string | undefined): number[] => (version ?? '').replace(/^v/, '').split('.').map(Number);
+  const newer = (a: string | undefined, b: string | undefined): boolean => {
+    const aa = rank(a), bb = rank(b);
+    for (let i = 0; i < Math.max(aa.length, bb.length); i++) {
+      const d = (aa[i] ?? 0) - (bb[i] ?? 0);
+      if (d !== 0) return d > 0;
+    }
+    return false;
+  };
+  const all = [...nodes.values()];
+  const newest = all.reduce<string | undefined>((best, node) => newer(node.version, best) ? node.version : best, undefined);
+  return { ...projected, nodes: all.map(node => ({ ...node, versionLag: !!newest && !!node.version && node.version !== newest })) };
 }
 
 export async function readCoordinationResolutions(db: Surreal, task: RecordId): Promise<CoordinationResolution[]> {

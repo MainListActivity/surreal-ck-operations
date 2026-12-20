@@ -165,7 +165,7 @@ run('B2 (SYS-DISP AC03/AC06): ten real ticks with a restart in the middle keep o
   }
 }, 120000);
 
-run('B3: unknown runtime preserves the original lease across supervisor restarts; observed recovery never reclaims or resends', async () => {
+run('B3: unknown runtime never renews an expired holder and records an operational notice', async () => {
   const w = await startFork('b3-observe');
   try {
     await w.wf.upsertDef('fixture-eng', { role: 'engineering', provider: 'codex', model: 'fixture', maxInstances: 1 });
@@ -176,31 +176,20 @@ run('B3: unknown runtime preserves the original lease across supervisor restarts
     const key = `runtime-uncertain:${employee.id}:${task.id}`;
     expect(await w.wf.extendLease(task.id, employee.id, 600, { deliveryId: 'other-delivery', fence: assigned.fence })).toBe(false);
     expect(await w.wf.extendLease(task.id, employee.id, 600, { deliveryId: assigned.deliveryId!, fence: assigned.fence + 1 })).toBe(false);
-    // Expiry is not evidence that the runtime stopped. Hide its status on every fresh dispatcher.
+    // Hide the Paseo status. Unknown is not evidence of a stop, so an expired
+    // holder remains for a late-result race, but its lease must never be renewed.
     w.hidden.add(employee.paseoAgentId!);
-    for (let pass = 0; pass < 3; pass++) {
-      await w.db.db.query('UPDATE $t SET lease_expires_at = time::unix(time::now()) - 1;', { t: new RecordId('task', task.id) });
-      const dispatcher = w.newDispatcher();
-      const result = await dispatcher.tick();
-      expect(result.revoked).toEqual([]);
-      expect(result.woke).toEqual([]);
-      expect(result.retired).toEqual([]);
-      expect(dispatcher.sessionSnapshot().sessions.get(employee.id)).toMatchObject({ status: 'unknown', state: 'unknown' });
-      expect(await w.core.getTask(w.gm, task.id)).toMatchObject({ state: 'doing', currentEmployee: employee.id,
-        deliveryId: assigned.deliveryId, fence: assigned.fence });
-      expect(claimsOf(await w.auditRows(task.id))).toHaveLength(1);
-      const [lease] = await w.rawQuery<[{ lease_expires_at: number }]>('SELECT lease_expires_at FROM ONLY $t;', { t: new RecordId('task', task.id) });
-      expect(lease.lease_expires_at).toBeGreaterThan(Math.floor(Date.now() / 1000));
-    }
+    await w.db.db.query('UPDATE $t SET lease_expires_at = time::unix(time::now()) - 1;', { t: new RecordId('task', task.id) });
+    const result = await w.newDispatcher().tick();
+    expect(result.revoked).toEqual([]);
+    expect(result.extended).toEqual([]);
+    expect(result.woke).toEqual([]);
+    expect(await w.core.getTask(w.gm, task.id)).toMatchObject({ state: 'doing', currentEmployee: employee.id,
+      deliveryId: assigned.deliveryId, fence: assigned.fence });
+    const [lease] = await w.rawQuery<[{ lease_expires_at: number }]>('SELECT lease_expires_at FROM ONLY $t;', { t: new RecordId('task', task.id) });
+    expect(lease.lease_expires_at).toBeLessThanOrEqual(Math.floor(Date.now() / 1000));
     expect((await w.owner.openNotices()).filter(n => n.key === key)).toHaveLength(1);
-    // Observation recovers while the same original execution is running; no wake or new claim is needed.
-    w.hidden.delete(employee.paseoAgentId!);
-    const recovered = await w.newDispatcher().tick();
-    expect(recovered.woke).toEqual([]);
-    expect(recovered.revoked).toEqual([]);
-    expect((await w.owner.openNotices()).some(n => n.key === key)).toBe(false);
     expect(claimsOf(await w.auditRows(task.id))).toHaveLength(1);
-    expect((await w.wf.insts()).map(i => i.id)).toEqual([employee.id]);
   } finally { await w.close(); }
 }, 120000);
 

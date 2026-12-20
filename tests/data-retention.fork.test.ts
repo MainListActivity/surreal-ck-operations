@@ -18,7 +18,7 @@ beforeAll(async () => {
   db = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: password, namespace: 'retention_fixture', database: 'control_plane' });
   await db.connect(); await db.bootstrap();
 }, 20000);
-afterAll(async () => { if (!dir) return; await db.close().catch(() => {}); server.kill(); rmSync(dir, { recursive: true, force: true }); });
+afterAll(async () => { if (!dir) return; await db.close().catch(() => {}); server.kill(); await server.exited; rmSync(dir, { recursive: true, force: true }); });
 
 run('retention drops operational exhaust and keeps what open work still reads', async () => {
   const q = (sql: string) => db.db.query(sql);

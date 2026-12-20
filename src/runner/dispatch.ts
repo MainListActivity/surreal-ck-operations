@@ -1,7 +1,7 @@
 import { scopedTick } from './tick-scope.ts';
 import { DispatchHealth } from './dispatch-health.ts';
 import { dispatchCause, dispatchCategory, publishRunnerAlert, type DispatchPhase, type DispatchFault } from './health-alert.ts';
-import { createHostSampler, writeHostTelemetry, writeRuntimeObservation } from './telemetry.ts';
+import { createHostSampler, writeHostTelemetry, writeRuntimeObservation, type DispatchTelemetry } from './telemetry.ts';
 import { writeAgentActivity, expireAgentActivity } from './activity-store.ts';
 import { paseoActivities } from './paseo-activity.ts';
 import { reconcileIterations, createIterationTask } from '../iteration/execution.ts';
@@ -379,6 +379,8 @@ export async function persistBoardView(ctx: Company): Promise<void> {
 const sampleHost = createHostSampler();
 let beatBusy = false;
 let lastBeatAt: number | undefined;
+/** Last scheduler gate state is included in the next node telemetry beat for owner/coordinator visibility. */
+let lastDispatchTelemetry: DispatchTelemetry = { at: 0, skipped: null };
 /** 最近一次写入成功的执行端心跳时刻（毫秒），供 runner.status 使用；本进程还没写过则为 undefined。 */
 export function lastRunnerBeatAt(): number | undefined { return lastBeatAt; }
 
@@ -394,7 +396,7 @@ function beatRunner(): void {
       await ctx.runtime.heartbeat?.();
       const version = await ctx.runnerVersion().catch(() => "unknown");
       await writeRunnerHeartbeat(ctx.db.db, { runner: ctx.runnerId ?? `plugin:${process.pid}`, host: hostname(), version });
-      await writeHostTelemetry(ctx.db.db, ctx.runnerId ?? `plugin:${process.pid}`, ctx.nodeId, sampleHost())
+      await writeHostTelemetry(ctx.db.db, ctx.runnerId ?? `plugin:${process.pid}`, ctx.nodeId, sampleHost(), lastDispatchTelemetry.at > 0 ? lastDispatchTelemetry : undefined)
         .catch(() => console.warn('host telemetry unavailable'));
       const observedAt = Date.now();
       try {
@@ -574,6 +576,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           phase = 'tick';
           const previousAt = ctx.dispatcher.dispatchSnapshot().at;
           const report = await timing.measure("tick", () => ctx.dispatcher.tick());
+          lastDispatchTelemetry = { at: Date.now(), skipped: report.skipped ?? null };
           // Pauses and explicit resource gates are not proof that dispatch recovered.
           if (report.skipped === 'scheduling-unavailable') fault = { phase: 'tick', category: 'unknown' };
           else if (report.skipped) fault = null;
