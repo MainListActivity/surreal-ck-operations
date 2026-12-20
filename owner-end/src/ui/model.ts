@@ -320,6 +320,26 @@ export function withoutDraft(drafts: Drafts, messageId: string): Drafts {
 
 // ---- 错误文案 ----
 
+export interface ErrorDiagnostic {
+  phase?: string;
+  code?: string;
+  closeCode?: number;
+  closeReason?: string;
+  detail?: string;
+}
+const PHASE_TEXT: Record<string, string> = {
+  config: '配置', auth: '鉴权', db_connect: '连库', rpc: 'RPC', live_subscribe: '实时订阅', timeout: '超时', network: '网络',
+};
+export function diagnosticText(diagnostic?: ErrorDiagnostic): string {
+  if (!diagnostic) return '';
+  const parts: string[] = [];
+  if (diagnostic.phase) parts.push(PHASE_TEXT[diagnostic.phase] ?? diagnostic.phase);
+  if (diagnostic.code) parts.push(`code=${diagnostic.code}`);
+  if (diagnostic.closeCode !== undefined) parts.push(`WS close=${diagnostic.closeCode}`);
+  if (diagnostic.closeReason) parts.push(`reason=${diagnostic.closeReason}`);
+  if (diagnostic.detail && !diagnostic.closeReason) parts.push(diagnostic.detail);
+  return parts.length ? `（诊断：${parts.join(' · ')}）` : '';
+}
 export const ERROR_TEXT: Record<string, string> = {
   invalid: '输入有误',
   unauthorized: '登录已过期，请重新登录',
@@ -331,13 +351,10 @@ export const ERROR_TEXT: Record<string, string> = {
   pending: '已排队，执行端处理中',
   network: '网络不可用，请检查连接后重试',
 };
-
-/** 服务端给了 message 就原样显示；否则按错误码给中文说明。 */
-export function errorText(error: { code?: string; message?: string }): string {
+export function errorText(error: { code?: string; message?: string; diagnostic?: ErrorDiagnostic }): string {
   const message = error.message?.trim();
-  if (message) return message;
-  if (error.code && ERROR_TEXT[error.code]) return ERROR_TEXT[error.code];
-  return `操作失败${error.code ? `（${error.code}）` : ''}`;
+  const base = message || (error.code && ERROR_TEXT[error.code]) || `操作失败${error.code ? `（${error.code}）` : ''}`;
+  return base + diagnosticText(error.diagnostic);
 }
 
 // ---- 表单解析 ----
