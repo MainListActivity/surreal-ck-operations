@@ -1353,9 +1353,11 @@ export class Dispatcher {
       if (extended) report.extended.push(task.id);
     };
     const keepUncertain = async (task: SupervisedTask, inst?: EmployeeInst) => {
-      await keepLease(task, inst);
+      // Unknown runtime is not proof of liveness.  Do not renew this lease: a missing
+      // Paseo binding or an unreachable status probe must be allowed to expire so it
+      // cannot wedge retirement or the native self-update gate forever.
       await this.notice(`runtime-uncertain:${task.currentEmployee}:${task.id}`,
-        `任务 ${task.id} 的执行状态或停止结果尚未确认，保留原分配并等待运行端恢复，禁止重复派工。`, report);
+        `任务 ${task.id} 的执行状态或停止结果尚未确认，暂停续租并等待租约自然到期；确认恢复前禁止重复派工。`, report);
     };
     const supervised = await tickStep('queue_supervise', () => wf.tasks());
     for (const task of supervised) {
@@ -1375,6 +1377,17 @@ export class Dispatcher {
       }
       if (state === 'unknown' || state === undefined) {
         await keepUncertain(task, inst);
+        // A task with no bound Paseo agent is a known orphan, not an active
+        // execution. Revoke it immediately. For a bound-but-unobservable agent,
+        // revoke once its existing lease expires; never extend it from uncertainty.
+        if (!inst?.paseoAgentId || expired) {
+          await owner.resolveNotice(`runtime-uncertain:${task.currentEmployee}:${task.id}`);
+          await this.revoke(task,
+            !inst?.paseoAgentId
+              ? `员工 ${task.currentEmployee} 未绑定 Paseo 运行端，停止续租并释放悬空租约`
+              : `员工 ${task.currentEmployee} 运行状态未知且租约已过期，停止续租并释放租约`,
+            inst, report, expired ? 'expire' : 'revoke');
+        }
         continue;
       }
       if (state === 'busy') {
