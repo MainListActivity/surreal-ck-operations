@@ -874,7 +874,7 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
       // records a resource skip, surface only the bounded reason, never raw error text.
       const statusText = typeof row.last_status === 'string' ? row.last_status : '';
       const errorText = typeof row.last_error === 'string' ? row.last_error : '';
-      const releaseSkip = /\\bskipped?\\s*[:=]\\s*([a-z][a-z0-9_-]*)/i.exec(statusText + ' ' + errorText)?.[1] ?? null;
+      const releaseSkip = /\bskipped?\s*[:=]\s*([a-z][a-z0-9_-]*)/i.exec(statusText + ' ' + errorText)?.[1] ?? null;
       nodes.set(node, {
         ...prior,
         host: typeof row.host === 'string' ? row.host : prior.host,
