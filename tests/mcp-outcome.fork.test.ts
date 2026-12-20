@@ -75,6 +75,8 @@ run('mcpOutcome：开闸清结论、读取绑租约，别员工/旧 fence/forbid
   } finally {
     try { await db.close(); } catch {}
     child.kill();
+    // Reap the child before deleting its RocksDB directory; otherwise repeated fork runs leave zombie surreal processes.
+    await child.exited;
     rmSync(dir, { recursive: true, force: true });
   }
 }, 120_000);
