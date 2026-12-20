@@ -34,8 +34,7 @@ export function migrationStatements(source: string): string[] {
   };
   for (let i = 0; i < source.length; i++) {
     const c = source[i], n = source[i + 1];
-    if (line) { if (c === '
-' || c === '\r') { line = false; buf += ' '; } continue; }
+    if (line) { if (c === '\n' || c === '\r') { line = false; buf += ' '; } continue; }
     if (block) {
       if (c === '/' && n === '*') { block++; i++; }
       else if (c === '*' && n === '/') { block--; i++; }
@@ -257,9 +256,7 @@ function transactionalDelta(query: MigrationQuery, delta: string, options: Migra
   return async (statement, vars, signal) => {
     for (let attempt=0;;attempt++) {
       signal?.throwIfAborted();
-      try { return await query('BEGIN TRANSACTION;
-'+statement+'
-COMMIT TRANSACTION;', vars, signal); }
+      try { return await query('BEGIN TRANSACTION;\n'+statement+'\nCOMMIT TRANSACTION;', vars, signal); }
       catch (err) {
         if (attempt >= 2 || !isRetryableConflict(err) || signal?.aborted) throw err;
         options.log?.('migration delta='+delta+' retry=definitive_transaction_conflict attempt='+(attempt+2));
