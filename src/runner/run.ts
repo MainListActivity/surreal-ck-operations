@@ -1,5 +1,5 @@
-import { join, isAbsolute, dirname } from 'node:path';
-import { readFileSync, accessSync, constants, realpathSync } from 'node:fs';
+import { join, isAbsolute } from 'node:path';
+import { readFileSync, accessSync, constants } from 'node:fs';
 import { installNodeHost } from '../host-node.ts';
 import { configureCompanyRuntime, company, noteHost } from './company.ts';
 import { startDispatch } from './dispatch.ts';
@@ -14,7 +14,7 @@ import { installZdot, userZshDir, externalPatterns } from './launch-env.ts';
 import { nativeEmployeeEnv } from './native-env.ts';
 import { employeeModelEnv } from './model-env.ts';
 import { writeAgentActivity } from './activity-store.ts';
-import { awaitingConfirmation, confirmSwitch, settlePending, type SettleDeps } from '../node-updater.ts';
+import { awaitingConfirmation, bootIsCurrent, confirmSwitch, readBootRelease, settlePending, type SettleDeps } from '../node-updater.ts';
 import { nodeCloud } from '../node-update-sources.ts';
 import { startSelfUpdate } from './self-update.ts';
 import { startPreviewHost, type PreviewHost } from './preview-host.ts';
@@ -77,17 +77,19 @@ installZdot(zdotdir, userZshDir(zdotdir), externalPatterns());
 let bus: RuntimeEventsBus;
 // Installed services follow the already verified current release; development runs remain pinned to their checkout.
 const installed = process.env.SCK_NATIVE_FOLLOW_CURRENT === '1';
+const home = serviceHome();
+// 使用真实加载的发行入口，不能从可能已切换的 current 反推本进程的版本。
+const release = installed ? readBootRelease(home, import.meta.path) : undefined;
+if (installed && !release) console.warn('[自更新] 无法核实本进程的启动发行，不确认升级、不领取新任务');
 // 自更新切换后的首次启动：限定时间内没完成确认就退出，交给启动脚本计数，连续失败后由它指回旧版本。
 const CONFIRM_WATCHDOG_MS = 15 * 60_000;
-let awaitingConfirm = installed && awaitingConfirmation(serviceHome());
+let awaitingConfirm = installed && awaitingConfirmation(home, release);
 const confirmWatchdog = awaitingConfirm ? setTimeout(() => {
   console.error('新版本未在 15 分钟内完成启动确认，退出交给启动脚本处理');
   process.exit(1);
 }, CONFIRM_WATCHDOG_MS) : undefined;
 let settleDeps: SettleDeps | undefined;
-const installedPath = installed ? realpathSync(join(serviceHome(), 'current')) : undefined;
-const release = installedPath ? JSON.parse(readFileSync(join(dirname(installedPath), 'release.json'), 'utf8')) : undefined;
-let draining = false;
+let draining = installed && !bootIsCurrent(home, release);
 let endService!: () => void;
 const serviceEnded = new Promise<void>(resolve => { endService = resolve; });
 const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId), host: hostId,
@@ -97,11 +99,11 @@ const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId),
     // 首个心跳说明已连上云端且派工在跑：确认这次切换（schema 不满足时 confirmSwitch 自己指回旧版本，下面随即排空）。
     if (awaitingConfirm && settleDeps) {
       awaitingConfirm = false;
-      const confirmed = await confirmSwitch(settleDeps).catch(error => { console.error(`切换确认失败：${(error as Error).message}`); return 'none' as const; });
+      const confirmed = await confirmSwitch(settleDeps, release).catch(error => { console.error(`切换确认失败：${(error as Error).message}`); return 'none' as const; });
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
       console.log(`[自更新] 启动确认：${confirmed}`);
     }
-    if (!installedPath || realpathSync(join(serviceHome(), 'current')) === installedPath) return;
+    if (!installed || bootIsCurrent(home, release)) return;
     draining = true;
     const agents = await runtime.list();
     if ([...agents.values()].some(a => ['running', 'starting', 'unknown'].includes(a.status))) return;
@@ -171,9 +173,9 @@ try {
   const principal = await ctx.core.authenticate(process.env.SCK_OWNER_TOKEN!);
   if (principal.role !== 'owner') throw new Error('原生执行端老板凭证身份不匹配，拒绝启动');
   if (installed) {
-    const home = serviceHome();
     settleDeps = { home, cloud: nodeCloud(ctx.db, ctx.nodeId), now: () => new Date(), log: line => console.log(`[自更新] ${line}`) };
-    const settled = await settlePending(settleDeps);
+    const settled = await settlePending(settleDeps, release);
+    if (!bootIsCurrent(home, release)) draining = true;
     if (settled.kind !== 'confirming') {
       awaitingConfirm = false;
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
@@ -182,7 +184,7 @@ try {
   stop = startDispatch(bus);
   if (installed && process.env.SCK_SELF_UPDATE !== '0') {
     const db = ctx.db, nodeId = ctx.nodeId;
-    stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, idle: runtimeIdle,
+    stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, bootRelease: release, idle: runtimeIdle,
       onSwitched: () => { draining = true; }, log: line => console.log(line) });
   }
   // 交付预览、老板接口与协调身份接口（18777/18778）：sck owner、sck coord、交付链接与公网隧道都指向这里。

@@ -10,7 +10,7 @@ type Alert = { nodeId: string; phase: 'update'; category: 'deferred'; openedAt: 
 
 /** 每个节点的自更新循环串行调用。状态文件只含时间与投递标志；错误文本、版本、会话均不入库。 */
 export async function observeUpdateDelay(
-  home: string, nodeId: string, kind: UpdateOutcome['kind'], now: number, publish: (event: Alert) => Promise<void>,
+  home: string, nodeId: string, kind: UpdateOutcome['kind'] | 'unverified', now: number, publish: (event: Alert) => Promise<void>,
 ): Promise<void> {
   // switched 只说明切了软链，新进程确认成功前不能报恢复，也不能拖住退出。
   if (kind === 'switched') return;
@@ -38,7 +38,7 @@ export async function observeUpdateDelay(
   }
 
   if (kind !== 'deferred' && state.openedAt === undefined) {
-    // 未发警前，失败/拒绝/无发行打断可连续证明的暂缓观察期。
+    // 未发警前，失败/拒绝/无发行/运行版本未核实打断可连续证明的暂缓观察期。
     unlinkSync(file);
     return;
   }
