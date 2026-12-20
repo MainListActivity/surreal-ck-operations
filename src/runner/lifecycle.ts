@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { readJsonFile } from '../comm.ts';
 import type { Evidence, LeaseProof } from '../contracts.ts';
 import type { TurnEnded } from './contracts.ts';
+import type { FormalSubmitDiagnostic } from '../submission-receipt.ts';
 
 export type ResultAction = 'submit' | 'accept' | 'return' | 'block';
 export interface WorkResult {
@@ -38,6 +39,8 @@ export interface ExecutionAttempt {
   ciWaitSince?: number;
   /** The last refusal text the core gave for this result; it is carried into the block reason when the result is blocked. */
   lastRefusal?: string;
+  /** Coded facts from a definite server refusal; local, never a submission receipt. */
+  formalSubmitDiagnostic?: FormalSubmitDiagnostic;
   /** Why a result that can no longer be delivered was retired: the authoritative task/employee fact that disproved its lease. */
   supersededCause?: SupersededCause;
   supersededAt?: number;

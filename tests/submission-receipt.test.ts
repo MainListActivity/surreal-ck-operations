@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
+import { CompanyError } from '../src/core-errors.ts';
 import {
-  buildSubmission, stagedDigest, stagedExcerpt, SUBMISSION_LABELS,
+  buildSubmission, currentFormalSubmitRefusal, diagnosticFromFormalSubmitError, stagedDigest, stagedExcerpt, SUBMISSION_LABELS,
   type SubmissionAuditRow,
 } from '../src/submission-receipt.ts';
 
@@ -105,4 +106,45 @@ test('三态标签是约定的三句', () => {
   expect(SUBMISSION_LABELS.staged).toBe('仅暂存，结束本轮后送审');
   expect(SUBMISSION_LABELS.submitted).toBe('已入审');
   expect(SUBMISSION_LABELS.interrupted).toBe('中断待核实/未入审');
+});
+
+test('正式送审拒绝：只保存可操作的结构化缺项，不带服务器正文或重复条目', () => {
+  const unsafe = 'https://example.invalid/private /Users/fixture/repo token=synthetic-marker';
+  const error = new CompanyError('invalid', unsafe, false, {
+    formalSubmit: {
+      reason: 'github_repository_missing',
+      acIds: ['AC-BASE-IMPL-1', 'AC-CLIENT-TEST', 'AC-BASE-IMPL-1', 'AC-/Users/fixture', 'AC-token=x', 'AC-'],
+      text: unsafe,
+    },
+  });
+  const stored = diagnosticFromFormalSubmitError(error);
+  expect(stored).toEqual({ reason: 'github_repository_missing', acIds: ['AC-BASE-IMPL-1', 'AC-CLIENT-TEST'] });
+  const view = currentFormalSubmitRefusal({ ...stored, rawError: unsafe, nextStep: unsafe, status: 'submitted' });
+  expect(view).toEqual({
+    reason: 'github_repository_missing', acIds: ['AC-BASE-IMPL-1', 'AC-CLIENT-TEST'],
+    phase: 'formal-submit', status: 'not-in-review', nextStep: expect.stringContaining('正式 CI'),
+  });
+  expect(JSON.stringify(view)).not.toContain('synthetic-marker');
+});
+
+test('正式送审拒绝：不从错误正文猜原因，无法确认已拒绝的错误不作诊断', () => {
+  const detail = { formalSubmit: { reason: 'github_repository_missing' } };
+  expect(diagnosticFromFormalSubmitError(new CompanyError('invalid', 'the repository has no GitHub remote')))
+    .toEqual({ reason: 'refusal_detail_unavailable' });
+  expect(diagnosticFromFormalSubmitError(new Error('connection interrupted'))).toBeUndefined();
+  expect(diagnosticFromFormalSubmitError(new CompanyError('forbidden', 'blocked', false, detail))).toBeUndefined();
+  expect(diagnosticFromFormalSubmitError(new CompanyError('conflict', 'stale lease'))).toBeUndefined();
+  expect(currentFormalSubmitRefusal({ reason: 'constructor' })).toBeUndefined();
+});
+
+test('正式送审拒绝：检查等待和失败分开，既有结构化验收缺项仍能转译', () => {
+  expect(diagnosticFromFormalSubmitError(new CompanyError('ci_pending', 'do not display this'))).toEqual({ reason: 'ci_pending' });
+  expect(diagnosticFromFormalSubmitError(new CompanyError('ci_failed', 'do not display this'))).toEqual({ reason: 'ci_failed' });
+  expect(diagnosticFromFormalSubmitError(new CompanyError('invalid', 'details only', false, {
+    phase: 'submit',
+    unmet: [{ acId: 'AC-RUNTIME', explanation: 'private detail' }, {}, { acId: 'invalid' }],
+  }))).toEqual({ reason: 'verified_evidence_missing', acIds: ['AC-RUNTIME'] });
+  expect(currentFormalSubmitRefusal({
+    reason: 'verified_evidence_missing', acIds: Array.from({ length: 12 }, (_, i) => 'AC-CHECK-' + i),
+  })?.acIds).toHaveLength(8);
 });
