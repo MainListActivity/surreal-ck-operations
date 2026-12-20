@@ -23,7 +23,7 @@ export interface LiveHandlers {
   state(state: LiveState): void;
   unauthorized(): void;
   /** 明确拒绝老板身份时停止重连、提示切换账号；其余首次建立失败按退避重新打开。 */
-  failed(diagnostic?: SourceDiagnostic): void;
+  failed(diagnostic?: SourceDiagnostic | string): void;
 }
 
 /** 页面可见的脱敏连接诊断；不得包含 URL、令牌、完整响应正文或凭证。 */
