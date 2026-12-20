@@ -169,10 +169,11 @@ export function ownerAdmissionError(error: unknown): SourceError | undefined {
 
 async function open(channel: DbChannel): Promise<Surreal> {
   const cfg = await loadConfig();
-  if (!cfg.db?.url || !cfg.db.namespace || !cfg.db.database) {
+  if (!cfg.db?.url || !dbConfig.namespace || !dbConfig.database) {
     clearConfigCache();
     throw new SourceError('unavailable', '登录配置缺少公司库地址或库名', { phase: 'config' });
   }
+  const dbConfig = cfg.db;
   const db = new Surreal({ streaming: false, pingInterval: PING_INTERVAL_MS, pongTimeout: PONG_TIMEOUT_MS });
   rejected = false;
   const authenticateAndUse = async () => {
@@ -181,7 +182,7 @@ async function open(channel: DbChannel): Promise<Surreal> {
     // SurrealDB token sessions are established in three explicit RPC steps.
     // Passing namespace/database/authentication into connect caused production WSS to return Method not allowed.
     await db.authenticate(value);
-    await db.use({ namespace: cfg.db.namespace, database: cfg.db.database });
+    await db.use({ namespace: dbConfig.namespace, database: dbConfig.database });
   };
   const session = new SessionKeeper(authenticateAndUse);
   db.subscribe('connected', () => session.authenticated());
