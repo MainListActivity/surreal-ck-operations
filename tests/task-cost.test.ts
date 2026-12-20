@@ -64,7 +64,7 @@ beforeAll(async () => {
   db = new CompanyDatabase({ url: `ws://127.0.0.1:${port}/rpc`, rootUser: 'root', rootPassword: password, namespace: 'task_cost_fixture', database: 'control_plane' });
   await db.connect(); await db.bootstrap();
 }, 20000);
-afterAll(async () => { if (!dir) return; await db.close().catch(() => {}); server.kill(); rmSync(dir, { recursive: true, force: true }); });
+afterAll(async () => { if (!dir) return; await db.close().catch(() => {}); server.kill(); await server.exited; rmSync(dir, { recursive: true, force: true }); });
 
 run('a finished task settles its cost from its employees sessions, once, and the owner list reads it', async () => {
   await db.db.query(`CREATE task:t1 CONTENT { title: 'cost fixture', context: 'x', state: 'done', executor_role: 'engineering', reviewer_role: 'qa', created_at: time::now() - 30m, version: 5, fence: 2 };
