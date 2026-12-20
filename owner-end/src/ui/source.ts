@@ -175,22 +175,22 @@ async function open(channel: DbChannel): Promise<Surreal> {
   }
   const db = new Surreal({ streaming: false, pingInterval: PING_INTERVAL_MS, pongTimeout: PONG_TIMEOUT_MS });
   rejected = false;
-  const session = new SessionKeeper(async () => {
+  const authenticateAndUse = async () => {
     const value = await token();
     if (!value) throw new SourceError('unauthorized', '登录已过期，请重新登录', { phase: 'auth', code: 'missing_token' });
+    // SurrealDB token sessions are established in three explicit RPC steps.
+    // Passing namespace/database/authentication into connect caused production WSS to return Method not allowed.
     await db.authenticate(value);
-  });
+    await db.use({ namespace: cfg.db.namespace, database: cfg.db.database });
+  };
+  const session = new SessionKeeper(authenticateAndUse);
   db.subscribe('connected', () => session.authenticated());
   try {
     // SDK 在首次握手前也会无限重连；共享首读不能一直等在同一个未决 Promise。
     await withTimeout(db.connect(cfg.db.url, {
-      namespace: cfg.db.namespace,
-      database: cfg.db.database,
-      // 每次建会话、续期、断线重连都会重新取令牌；auth.ts 负责用 refresh_token 续期。
-      authentication: token,
-      expiryMargin: 30,
       reconnect: { enabled: true, attempts: -1, retryDelay: 1000, retryDelayMax: 30_000 },
     }), READ_TIMEOUT_MS, '连接公司库超时，请稍后重试');
+    await withTimeout(authenticateAndUse(), READ_TIMEOUT_MS, '公司库身份校验超时，请稍后重试');
   } catch (error) {
     await db.close().catch(() => undefined);
     const denied = ownerAdmissionError(error);
