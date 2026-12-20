@@ -64,9 +64,10 @@ function connect() {
       void outcomeOf(new Response('', { status: 401 }));
     },
     failed(diagnostic) {
+      const normalized = typeof diagnostic === 'string' ? { phase: 'auth' as const, detail: diagnostic } : diagnostic;
       stop();
-      liveDiagnostic = diagnostic;
-      for (const fn of diagnosticListeners) fn(diagnostic);
+      liveDiagnostic = normalized;
+      for (const fn of diagnosticListeners) fn(normalized);
       status('offline');
       if (!wanted()) return;
       if (diagnostic?.phase === 'auth' && diagnostic.detail) {
