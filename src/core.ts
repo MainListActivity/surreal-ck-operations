@@ -49,6 +49,7 @@ type FaultReportOutcome = FaultReportResult;
 import { CompanyError } from './core-errors.ts';
 import { adjudicationKey, adjudicationText, judgeSelfTest, requiredExecutorSelfTestIds, type ReportFacts } from './self-test.ts';
 import { ADJUDICATION_RETURN_BODY } from './adjudication-sql.ts';
+import { COMMIT_SUBMISSION_REPORT_RECEIPT, RECEIPT_SEGMENT, hasBoundedReceipt, type SubmissionReportReader, type VerifiedSubmissionReport } from './submission-report-registration.ts';
 import type { SelfTestAdjudication, SelfTestReason, SelfTestVerdict } from './contracts.ts';
 import { hostIO } from './host-io.ts';
 import { parseBrokerConfig } from './ops/config.ts';
@@ -465,12 +466,15 @@ export class SurrealCompanyCore implements CompanyCore {
   private readonly companyReleaseRepo?:string;
   /** #2356: reads one task's self-test report and the evidence it indexes; the runner injects the reader for its evidence root. */
   private readonly selfTestReader?: (taskId: string) => Promise<ReportFacts>;
+  /** Preview-only server dependency; no production default or new tool parameters. */
+  private readonly submissionReportReader?: SubmissionReportReader;
   /** 本执行端的节点 ID（见 node-identity.ts）；认领租约时写入 task.lease_node，供节点更新器判断本节点的租约。 */
   readonly nodeId?: string;
   constructor(readonly database: CompanyDatabase, options?: { companyReleaseRepo?:string; nodeId?: string; leaseSeconds?: number; checkpointLimit?: number; workforce?: Workforce; worktrees?: RegistryOptions; submitCheck?: SubmitCheck; systemCheck?: SystemCheck; ciBillingCheck?: CiBillingCheck; snapshots?: Partial<SnapshotLimits>; snapshotObserve?: (stats: SnapshotBuildStats) => void; contributionReadHook?: (taskId: string) => Promise<void>; acceptance?: { adapter?: AcceptanceSourceAdapter; runs?: AcceptanceRunLister };
-    faults?: { limits?: FaultBudgetLimits; clock?: () => number }; selfTestReader?: (taskId: string) => Promise<ReportFacts> }) {
+    faults?: { limits?: FaultBudgetLimits; clock?: () => number }; selfTestReader?: (taskId: string) => Promise<ReportFacts>; submissionReportReader?: SubmissionReportReader }) {
     this.companyReleaseRepo=options?.companyReleaseRepo;
     this.selfTestReader = options?.selfTestReader;
+    this.submissionReportReader = options?.submissionReportReader;
     this.nodeId=options?.nodeId;
     this.submitCheck = options?.submitCheck;
     this.systemCheck = options?.systemCheck;
@@ -2098,6 +2102,7 @@ export class SurrealCompanyCore implements CompanyCore {
     // SYS02 AC03: submit and independent accept call the same evaluator. submit binds the new head; accept signs the human
     // criteria in the transaction that moves the task to done. Missing/untrusted/old-head evidence is refused here.
     let acceptance: { head?: string; environment?: string; human: HumanSignoff[] } | undefined;
+    let reportReceipt: { project: RecordId; verified: VerifiedSubmissionReport } | undefined;
     if (action === 'submit' || action === 'accept') {
       const row = await this.db.select<TaskRow>(id('task', proof.taskId));
       if (!row) throw new CompanyError('not_found', 'Task not found');
@@ -2196,6 +2201,23 @@ export class SurrealCompanyCore implements CompanyCore {
         ...(persistedEnvironment !== undefined ? { environment: persistedEnvironment } : {}),
         human: action === 'accept' ? humanSignoffs(verdict, proof.taskId, actor.employeeId, row.acceptance_attempt ?? 0) : [],
       };
+      // This opt-in has no public caller. Read the private snapshot only for the currently authorised execution lease,
+      // after acceptance checked the actual code head. Retest the database binding inside the submit transaction.
+      const project = row.project;
+      if (action === 'submit' && this.submissionReportReader && prHead === head && prHead !== undefined && /^[a-f0-9]{40}$/.test(prHead)
+        && project instanceof RecordId && String(project).startsWith('project:')
+        && row.state === 'doing' && row.current_employee === actor.employeeId && row.executor_role === actor.role
+        && actor.capabilities.includes('execute') && row.version === proof.expectedVersion
+        && row.delivery_id === proof.deliveryId && row.fence === proof.fence
+        && (row.lease_expires_at ?? 0) > Date.now() / 1000) {
+        const projectId = String(project.id);
+        if ([projectId, proof.taskId, proof.deliveryId].every(value => typeof value === 'string' && RECEIPT_SEGMENT.test(value))) {
+          const verified = await this.submissionReportReader({
+            projectId, taskId: proof.taskId, deliveryId: proof.deliveryId, fence: proof.fence, codeSha: prHead,
+          }, actor.employeeId);
+          if (hasBoundedReceipt(verified)) reportReceipt = { project, verified };
+        }
+      }
     }
     const flags = {
       heartbeat: action === 'heartbeat', checkpoint: action === 'checkpoint',
@@ -2203,6 +2225,9 @@ export class SurrealCompanyCore implements CompanyCore {
       block: action === 'block',
     };
     const actionRole = action === 'accept' || action === 'return' ? 'review' : 'execute';
+    const reportBinding = this.submissionReportReader
+      ? ", report_binding: IF $submit THEN (IF $has_report_receipt THEN 'bound' ELSE 'unbound' END) ELSE NONE END"
+      : '';
     const query = `BEGIN;
       LET $now = time::unix(time::now());
       LET $who = SELECT * FROM ONLY $actor;
@@ -2243,7 +2268,7 @@ export class SurrealCompanyCore implements CompanyCore {
       IF $t.dispatch_attempt != NONE AND !$heartbeat AND !$checkpoint {
         LET $attempt = SELECT * FROM ONLY $t.dispatch_attempt;
         IF $attempt.state != 'pending' OR $attempt.employee != $employee OR $attempt.delivery != $delivery OR $attempt.fence != $fence OR $who.dispatch_attempt != $t.dispatch_attempt { THROW 'dispatch result conflict' };
-        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $t.version + 1, at: time::now(), delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $t.version + 1, at: time::now(), delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END${reportBinding} };
         UPDATE ONLY $t.dispatch_attempt SET result_confirmed = true,
           result_action = $action, result_version = $t.version, result_audit = $audit, result_at = time::now();
       };
@@ -2289,8 +2314,9 @@ export class SurrealCompanyCore implements CompanyCore {
         };
       };
       IF !$heartbeat AND ($t.dispatch_attempt = NONE OR $checkpoint) {
-        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $next.version, at: time::now(), recovery_reason: $recovery_reason, delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END };
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $next.version, at: time::now(), recovery_reason: $recovery_reason, delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END${reportBinding} };
       };
+      ${this.submissionReportReader ? COMMIT_SUBMISSION_REPORT_RECEIPT : ''}
       ${idem ? 'CREATE ONLY $idem CONTENT { at: time::now(), payload_digest: $digest, result: $next };' : ''}
       RETURN $next;
       COMMIT;`;
@@ -2305,6 +2331,11 @@ export class SurrealCompanyCore implements CompanyCore {
         has_head: acceptance?.head !== undefined, has_environment: acceptance?.environment !== undefined,
         human_evidence: acceptance?.human ?? [],
         audit: auditId, idem, digest,
+        ...(this.submissionReportReader ? {
+          has_report_receipt: !!reportReceipt, receipt: reportReceipt ? id('submission_report_receipt', randomUUID()) : null,
+          receipt_project: reportReceipt?.project ?? null, report_sha256: reportReceipt?.verified.reportSha256 ?? null,
+          receipt_verified_files: reportReceipt?.verified.verifiedFiles ?? null,
+        } : {}),
       });
       const done = view(row);
       if (action === 'submit' && evidence?.next?.length) {

@@ -29,6 +29,7 @@ import { STEWARD_RELAY_OPS_ALLOWLIST, STEWARD_RELAY_WRITE_OPS, stewardRelayOutbo
 import { clip, redactSecrets } from "../ops/redact.ts";
 import { runCompanyTool, type CompanyToolFace } from "./company-tools.ts";
 import { SUBMISSION_LABELS } from "../submission-receipt.ts";
+import type { ManagedReportSlot, ManagedSubmissionReportSnapshots } from "./managed-submission-reports.ts";
 
 /** The release the runner's self-update made live (the `current` symlink to plugin-releases/<sha>/<runtime dir>); undefined when it cannot be read. */
 const qaRuntimeRelease = (): string | undefined => {
@@ -173,6 +174,8 @@ const NEEDS_CLOUD = "需要云端执行端：公司命令只在云端模式可�
 export interface SidecarDeps {
   briefStaged?: (employee: string, claim: ClaimResult) => Promise<void>;
   managedLifecycle?: boolean;
+  /** Narrow server-only writer; absent unless private report storage is explicitly configured. */
+  managedSubmissionReports?: ManagedSubmissionReportSnapshots;
   readTurnResult?: (agent: string, turn: string, startedAt: number) => Promise<string>;
   /**
    * 总管判读接缝：答复没有手写首行口令时，由可注入的判读器给出结构化结论（submit/accept/return/block）。
@@ -229,6 +232,7 @@ interface LiveClaim {
   /** The server phase this lease was claimed for; review leases never submit a report.md. */
   phase: "doing" | "review";
   proof: LeaseProof;
+  selfTestReportSlot?: ManagedReportSlot;
   /** Hash of artifact content already consumed, so a stale file never submits twice. */
   reportHash?: string;
   blockerHash?: string;
@@ -255,12 +259,16 @@ const resultReadDelay = (tries: number) => Math.min(60_000, 10_000 * 2 ** (tries
  * task.md and findings/round-NN.md for the lease just taken: what the dispatch message points the employee at. The comm
  * dir outlives tasks, so an earlier task's findings are removed first.
  */
-function stageBrief(dir: string, claim: ClaimResult): boolean {
+function stageBrief(dir: string, claim: ClaimResult & { selfTestReportSlot?: ManagedReportSlot }): boolean {
   try { writeBrief(dir, claim); return true; } catch (error) { console.warn(`task brief for ${claim.task?.id} not staged: ${(error as Error).message}`); return false; }
 }
-function writeBrief(dir: string, claim: ClaimResult): void {
+function writeBrief(dir: string, claim: ClaimResult & { selfTestReportSlot?: ManagedReportSlot }): void {
   rmSync(join(dir, "findings"), { recursive: true, force: true });
-  writeFileAtomic(join(dir, "task.md"), taskBrief(claim));
+  const reportHelp = claim.selfTestReportSlot
+    ? "\n本轮结构化自测报告写入 SCK_COMM_DIR 下的相对位置 `" + claim.selfTestReportSlot.relativeFile +
+      "`，索引的制品与报告同目录。不要引用旧投递或公用任务目录；这是待收录的槽，不是送审或验收。\n"
+    : '';
+  writeFileAtomic(join(dir, "task.md"), taskBrief(claim) + reportHelp);
   writeFileAtomic(join(dir, "notes.md"), claim.laneNotes ?? "（这条线的笔记暂时读不到，直接按 task.md 干活）\n");
   // 老板对上次受阻的答复：太长时消息指向这个文件，云端与网页通道把它内联进提示词。
   const answer = latestAnswer(claim.history);
@@ -801,6 +809,12 @@ export class SidecarPool {
   }
 
   /** Claims the task as the instance and stages claim.json in its comm dir. */
+  private async issueManagedReportSlot(task: TaskView, deliveryId: string, fence: number, holder: string): Promise<ManagedReportSlot | undefined> {
+    if (!this.deps.managedSubmissionReports || task.state !== 'doing' || !task.projectOverlay) return undefined;
+    return this.deps.managedSubmissionReports.issue({ projectId: task.projectOverlay, taskId: task.id, deliveryId, fence }, holder)
+      .catch(() => { this.log('managed submission report slot unavailable'); return undefined; });
+  }
+
   async claim(inst: EmployeeInst, task: SupervisedTask): Promise<ClaimResult | undefined> {
     if (this.quarantined.has(inst.id) || !this.launched.has(inst.id) || !this.keys.has(inst.id) ||
         (inst.paseoAgentId && !this.canReuse(inst))) {
@@ -846,9 +860,11 @@ export class SidecarPool {
     // directory — deliberately outside any git repo so audits never bloat it.
     const evidenceDir = join(dirname(this.deps.runDir), "evidence", task.id);
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
-    const { laneNotes: _notes, ...claimView } = result; // notes.md carries the text; claim.json stays small.
+    const selfTestReportSlot = await this.issueManagedReportSlot(result.task, result.deliveryId, result.fence, inst.id);
+    const localClaim = { ...result, selfTestReportSlot };
+    const { laneNotes: _notes, ...claimView } = localClaim; // notes.md carries the text; claim.json stays small.
     writeFileAtomic(join(dir, "claim.json"), JSON.stringify({ ...claimView, evidenceDir, orphanedArtifacts: orphanedArtifacts(evidenceDir) }));
-    if (stageBrief(dir, result)) await this.deps.briefStaged?.(inst.id, result)
+    if (stageBrief(dir, localClaim)) await this.deps.briefStaged?.(inst.id, result)
       .catch(() => this.log(`work context snapshot unavailable: ${result.task.id}`));
     // A new lease must not inherit a previous turn's artifacts: archive them so an
     // identical-looking new report still submits instead of matching a stale hash.
@@ -857,6 +873,7 @@ export class SidecarPool {
     this.claims.set(inst.id, {
       instId: inst.id, taskId: task.id, phase: result.task.state === "review" ? "review" : "doing",
       leaseExpiresAt: Date.parse(result.leaseExpiresAt),
+      selfTestReportSlot,
       proof: { taskId: task.id, deliveryId: result.deliveryId, fence: result.fence, expectedVersion: result.task.version },
     });
     if (this.journal) {
@@ -1199,8 +1216,10 @@ export class SidecarPool {
       const text = readTextFile(path);
       if (text !== undefined) this.orphan(inst.id, prior?.task?.id, text, path, "stale");
     }
+    const selfTestReportSlot = await this.issueManagedReportSlot(task, lease.deliveryId, task.fence, inst.id);
     const snapshot = {
       ...(trustedArtifacts && prior ? prior : {}),
+      selfTestReportSlot,
       task,
       deliveryId: lease.deliveryId,
       fence: task.fence,
@@ -1209,10 +1228,11 @@ export class SidecarPool {
       worktree: task.worktree,
       evidenceDir,
       orphanedArtifacts: orphanedArtifacts(evidenceDir),
-    } as ClaimResult & { evidenceDir: string };
+    } as ClaimResult & { evidenceDir: string; selfTestReportSlot?: ManagedReportSlot };
     this.claims.set(inst.id, {
       instId: inst.id, taskId: task.id, phase: lease.state,
       leaseExpiresAt: Date.parse(task.leaseExpiresAt),
+      selfTestReportSlot,
       proof: { taskId: task.id, deliveryId: lease.deliveryId, fence: task.fence, expectedVersion: task.version },
     });
     this.startBeat(inst.id);
@@ -1522,7 +1542,13 @@ export class SidecarPool {
       // when includeCompany is true (AC-A, the same default as core). A core without contextView answers the same keys, and ignores
       // scope and paging (SYS01 AC-A note): scope "company" is answered only by a core with contextView.
       case "get_context": return withinReplyCeiling(async () => {
-        if (core.contextView) return core.contextView(cred, args);
+        if (core.contextView) {
+          const result = await core.contextView(cred, args);
+          const live = this.claims.get(instId);
+          return live?.selfTestReportSlot && live === requestLease && live.taskId === args.taskId
+            && (live.leaseExpiresAt ?? 0) > Date.now()
+            ? { ...result, selfTestReportSlot: live.selfTestReportSlot } : result;
+        }
         const withCompany = args.includeCompany === true;
         return {
           principal: await core.authenticate(cred),
