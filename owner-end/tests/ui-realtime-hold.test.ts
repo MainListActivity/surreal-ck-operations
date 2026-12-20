@@ -68,7 +68,7 @@ test('明确授权拒绝不自动重连；主动重试后新会话不继承拒�
   const release = holdLive((message) => denials.push(message));
   const before = opened;
   try {
-    handlers!.failed('当前账号未获老板端授权');
+    handlers!.failed({ phase: 'auth', detail: '当前账号未获老板端授权' });
     expect(denials).toEqual(['当前账号未获老板端授权']);
     await Bun.sleep(1100);
     expect(opened).toBe(before);
@@ -80,7 +80,7 @@ test('明确授权拒绝不自动重连；主动重试后新会话不继承拒�
   try {
     expect(opened).toBe(before + 1);
     expect(seen).toEqual([]);
-    handlers!.failed('另一次拒绝');
+    handlers!.failed({ phase: 'auth', detail: '另一次拒绝' });
     expect(denials).toHaveLength(1);
   } finally {
     off();
