@@ -5,6 +5,7 @@ import { CompanyError } from './core-errors.ts';
 import { isoDateTimeOf } from './iso-time.ts';
 import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
 import { redactText } from './ops/redact.ts';
+import { version as targetReleaseVersion } from '../package.json';
 
 /** #2357 的身份适配层只传已验签 subject；作用域和撤销始终从公司库重读，不信请求参数。 */
 export interface CoordinationGrant {
@@ -848,7 +849,7 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
       [Array<Record<string, unknown>>, Array<Record<string, unknown>>
     ]>(`
       SELECT node, runner, at, metrics FROM company_meta WHERE kind = 'runner_telemetry';
-      SELECT id, host, platform, version, sha, seen_at, checked_at FROM node_release;
+      SELECT id, host, platform, version, sha, seen_at, checked_at, last_status, last_error FROM node_release;
     `);
     for (const row of telemetryRows ?? []) {
       const node = typeof row.node === 'string' ? row.node : '';
@@ -869,12 +870,17 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
       const node = keyOf(row.id) ?? '';
       if (!node) continue;
       const prior = nodes.get(node) ?? { node, seenAt: null, checkedAt: null, skipped: null, dispatchAt: null, versionLag: false };
+      // Older runtimes do not write dispatch telemetry. If their durable updater status
+      // records a resource skip, surface only the bounded reason, never raw error text.
+      const statusText = typeof row.last_status === 'string' ? row.last_status : '';
+      const errorText = typeof row.last_error === 'string' ? row.last_error : '';
+      const releaseSkip = /\\bskipped?\\s*[:=]\\s*([a-z][a-z0-9_-]*)/i.exec(statusText + ' ' + errorText)?.[1] ?? null;
       nodes.set(node, {
         ...prior,
         host: typeof row.host === 'string' ? row.host : prior.host,
         platform: typeof row.platform === 'string' ? row.platform : prior.platform,
         version: typeof row.version === 'string' ? row.version : prior.version,
-        sha: typeof row.sha === 'string' ? row.sha : prior.sha,
+        skipped: prior.skipped ?? releaseSkip,
         seenAt: isoOf(row.seen_at) || prior.seenAt,
         checkedAt: isoOf(row.checked_at) || prior.checkedAt,
       });
@@ -894,7 +900,13 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
   };
   const all = [...nodes.values()];
   const newest = all.reduce<string | undefined>((best, node) => newer(node.version, best) ? node.version : best, undefined);
-  return { ...projected, nodes: all.map(node => ({ ...node, versionLag: !!newest && !!node.version && node.version !== newest })) };
+  // Compare against the running coordinator release, not only the oldest/only node.
+  // A single stale node must still be reported as lagging after a rollout.
+  const target = typeof targetReleaseVersion === 'string' ? targetReleaseVersion : newest;
+  return { ...projected, nodes: all.map(node => ({
+    ...node,
+    versionLag: !!target && !!node.version && newer(target, node.version),
+  })) };
 }
 
 export async function readCoordinationResolutions(db: Surreal, task: RecordId): Promise<CoordinationResolution[]> {
