@@ -17,6 +17,28 @@ test('只采集公开文本、工具状态和每个动作的一行摘要；不�
   expect(c.snapshot(4).actions).toEqual([{ at: 2, tool: 'Read', text: '读文件：src/app.ts', state: 'ok', endedAt: 3 }]);
 });
 
+test('只有成功完成的工具更新 lastToolCompletedAt；失败的工具与心跳、助手文字都不算进展', () => {
+  const c = new ActivityCollector('a', 't', 1);
+  c.ingest('claude', { type: 'assistant', message: { content: [{ type: 'text', text: '我先试一下' }] } }, 2);
+  expect(c.snapshot(2).lastToolCompletedAt).toBeUndefined();
+  // 真实事件流里的失败 tool_result：调用已结束，但这一轮没有成功完成的工具。
+  c.ingest('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'f1', name: 'Bash', input: { command: 'false' } }] } }, 3);
+  c.ingest('claude', { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'f1', is_error: true }] } }, 4);
+  expect(c.snapshot(4).toolsCompleted).toBe(1);
+  expect(c.snapshot(4).lastToolCompletedAt).toBeUndefined();
+  // 随后成功完成的工具才算进展，记录它的完成时刻。
+  c.ingest('claude', { type: 'assistant', message: { content: [{ type: 'tool_use', id: 's1', name: 'Read', input: { path: 'src/a.ts' } }] } }, 5);
+  c.ingest('claude', { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 's1', is_error: false }] } }, 6);
+  expect(c.snapshot(6).lastToolCompletedAt).toBe(6);
+  // 之后再失败的工具不能覆盖最后一次成功完成时刻。
+  c.ingest('factory-droid', { type: 'tool_call', id: 'c1', toolId: 'f2', toolName: 'Bash', parameters: { command: 'false' } }, 7);
+  c.ingest('factory-droid', { type: 'tool_result', id: 'c2', toolId: 'f2', isError: true }, 8);
+  expect(c.snapshot(8).lastToolCompletedAt).toBe(6);
+  // 只有助手文字与状态，不产生工具完成时刻。
+  c.ingest('factory-droid', { type: 'message', role: 'assistant', text: '还在想' }, 9);
+  expect(c.snapshot(9).lastToolCompletedAt).toBe(6);
+});
+
 test('动作摘要：命令、读写改文件、搜索、网址、子任务各一行；凭证脱敏；认不出的只留工具名', async () => {
   const { actionSummary, paseoActionSummary, ACTION_LIMIT } = await import('../src/agent-activity.ts');
   expect(actionSummary('Bash', { command: 'git status\n  && bun test' })).toBe('执行命令：git status && bun test');

@@ -1,4 +1,4 @@
-import type { RetirementKind } from '../contracts.ts';
+import type { LeaseProof, RetirementKind } from '../contracts.ts';
 /**
  * `model` is the model the session is actually serving (`ls -g` prints `provider/model`), which a
  * provider may have switched under us when a subscription hit its allowance. Undefined when Paseo
@@ -11,6 +11,29 @@ export const MAINTENANCE_WORKSPACE = '日常维护';
 export const workspaceTitleOf = (title?: string): string => (title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60) || '未命名任务';
 
 export interface RuntimeWorkspace { workspaceId: string; name: string; cwd: string; project?: string }
+/**
+ * 一轮的工具完成遥测。`lastToolCompletedAt` 只在工具成功结束时更新（毫秒时钟）：
+ * 它是「这一轮真的在动手」的唯一凭据，失败的工具与心跳都不算。
+ */
+export interface TurnActivity {
+  turn: string;
+  toolsCompleted: number;
+  lastToolCompletedAt?: number;
+  lastActivityAt: number;
+}
+/**
+ * 一次租约内某一轮的工具完成遥测。`proof` 是判读时所用的租约凭据，调用方必须再与任务行核对
+ * （投递与围栏）；`agent` 是持有这次租约的会话，`turn` 是本次投递当前那一轮。
+ */
+export interface LeaseTurnActivity {
+  agent: string;
+  turn: string;
+  proof: LeaseProof;
+  toolsCompleted: number;
+  /** 最近一次成功工具完成的时刻（毫秒）；只有它能证明这一轮在动手。 */
+  lastToolCompletedAt?: number;
+  lastActivityAt: number;
+}
 export interface RuntimeProject { projectId: string; name: string; path: string; kind?: string }
 /** One row of `paseo plugin ls --json`: the host's own record of where a plugin is registered from. */
 export interface RuntimePlugin {
@@ -55,6 +78,16 @@ export interface AgentRuntime {
   /** Bounded public progress; separate from business completion. */
   activity?(): import('../agent-activity.ts').AgentActivity[];
   acknowledgeActivity?(agent: string, turn: string): void;
+  /**
+   * 某一轮的工具完成遥测（只认成功完成的工具）。缺省或返回 undefined = 该执行端不提供这一轮的遥测，
+   * 调用方必须把「没有遥测」当成未知，而不是当成「这一轮什么都没干」。
+   */
+  turnActivity?(agent: string, turn: string): TurnActivity | undefined;
+  /**
+   * 这个会话现在能不能收一条外部消息。忙的那一轮不收：催办不能打断正在跑的活。
+   * 缺省按「能收」处理（老执行端没有这个能力）。
+   */
+  canSend?(agent: string): boolean;
   list(): Promise<Map<string, AgentInfo>>;
   /**
    * `undefined` only when the CLI confirms the agent does not exist (AGENT_NOT_FOUND). When the CLI could not answer

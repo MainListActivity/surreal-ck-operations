@@ -8,7 +8,7 @@ import { LIFECYCLE_COMMANDS } from '../lifecycle-policy.ts';
 // keeps the lease alive while a turn runs, relays `sck call` requests through
 // req/res files, and ingests report.md/blocker.md when a turn ends.
 import { advancedWorktreeHead, ExecutionJournal, stewardWorkResult, workResult, finalAnswer, type ExecutionAttempt, type ResultDeliveryRef, type ResultFacts, type StewardVerdictResolver, type SupersededCause } from './lifecycle.ts';
-import type { TurnEnded } from './contracts.ts';
+import type { LeaseTurnActivity, TurnActivity, TurnEnded } from './contracts.ts';
 import { RuntimeResultError } from './turn-result.ts';
 import { OpsCircuit } from "./ops-circuit.ts";
 import { createHash, randomBytes } from "node:crypto";
@@ -195,6 +195,11 @@ export interface SidecarDeps {
    */
   resultFacts?: (taskId: string, employee: string, delivery?: ResultDeliveryRef) => Promise<ResultFacts | undefined>;
   nativeExecution?: boolean;
+  /**
+   * 某一轮的工具完成遥测（只认成功完成的工具）。缺省 = 执行端不提供这类遥测，
+   * 租约判读只能按「未知」处理，不能按「这一轮什么都没干」处理。
+   */
+  turnActivity?: (agent: string, turn: string) => TurnActivity | undefined;
   core: CompanyCore;
   workforce: Workforce;
   /** Absent in tests that do not exercise ops; `ops_*` tools are then unknown. */
@@ -978,6 +983,24 @@ export class SidecarPool {
     const delivery = deliveryId ?? this.claims.get(instId)?.proof.deliveryId;
     const row = delivery ? this.journal?.read(instId, delivery) : undefined;
     return !!row && row.task === taskId && (['collecting', 'pending'].includes(row.state) || row.state === 'interrupted' && !!row.providerFailure);
+  }
+
+  /**
+   * 本次租约（task + delivery + fence）里、当前那一轮的工具完成遥测。
+   * 只有持有者身份、任务、投递、围栏、轮次全部对得上的观测才算数：旧会话、别的任务、
+   * 别的投递、别的围栏、别的轮次，以及没有轮次的记录，都不是本租约的证据。
+   * 没有遥测（执行端不提供、轮次未知、记录已被回收）= 未知，调用方不能当成「什么都没干」。
+   */
+  turnActivity(instId: string, taskId: string): LeaseTurnActivity | undefined {
+    const live = this.claims.get(instId);
+    if (!live || live.taskId !== taskId) return undefined;
+    const row = this.journal?.read(instId, live.proof.deliveryId);
+    const turn = row?.turn;
+    if (!row || !turn || !row.agent) return undefined;
+    const activity = this.deps.turnActivity?.(row.agent, turn);
+    if (!activity || activity.turn !== turn) return undefined;
+    return { agent: row.agent, turn, proof: live.proof, toolsCompleted: activity.toolsCompleted,
+      lastToolCompletedAt: activity.lastToolCompletedAt, lastActivityAt: activity.lastActivityAt };
   }
 
   /**

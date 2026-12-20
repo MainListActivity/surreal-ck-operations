@@ -5,7 +5,7 @@ import { spawn as spawnProcess, type ChildProcessWithoutNullStreams } from 'node
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AgentRuntime, SpawnInput, RuntimeWorkspace, TurnEnded } from './contracts.ts';
+import type { AgentRuntime, SpawnInput, RuntimeWorkspace, TurnActivity, TurnEnded } from './contracts.ts';
 
 import { nativeArgs, type NativeProvider } from './native-args.ts';
 import { QUOTA_ERROR } from '../dispatcher/quota-failure.ts';
@@ -31,6 +31,11 @@ export interface NativeOptions {
   onEnded?(event: TurnEnded): Promise<void>;
   maxOutputBytes?: number;
   stopGraceMs?: number;
+  /**
+   * 活动时刻的时钟（毫秒；默认系统时钟）。只影响这一轮活动观测的时刻，
+   * 用来在测试里把时间压缩：工具完成的时刻必须跟着走，租约判读才是真的。
+   */
+  activityClock?: () => number;
   /** Maximum head start for the local turn-start mirror, not a provider deadline. */
   startMirrorWaitMs?: number;
   /** 本机公司工具 MCP 的 sck 绝对路径（`sck mcp` stdio 子进程）；不配置则 claude/codex 不注入。 */
@@ -157,8 +162,25 @@ export class NativeRuntime implements AgentRuntime {
     const activity = this.activities.get(turn);
     if (activity?.value.agent === agent && activity.value.state !== 'running') this.activities.delete(turn);
   }
+  /**
+   * 某一轮的工具完成遥测。轮次必须对得上这个会话：别的会话、别的轮次都不算。
+   * 遥测不存在（这一轮没有记录，或已被回收）= 未知，调用方不能拿它当「什么都没干」。
+   */
+  turnActivity(agent: string, turn: string): TurnActivity | undefined {
+    const collector = this.activities.get(turn);
+    if (!collector || collector.value.agent !== agent) return undefined;
+    const value = collector.value;
+    return { turn, toolsCompleted: value.toolsCompleted, lastToolCompletedAt: value.lastToolCompletedAt, lastActivityAt: value.lastActivityAt };
+  }
+  /** 忙的那一轮不收外部消息：催办不能打断正在跑的活，收尾窗口里也不投递（status() 同样报 running）。 */
+  canSend(id: string): boolean {
+    const session = this.sessions.get(id);
+    return !!session && session.status === 'idle' && !this.settling.has(id) && !!session.nativeSessionId;
+  }
   private closed = false;
   private readonly releaseWriter: () => void;
+  /** 活动观测的时钟；生产是系统时钟，测试用它压缩时间。 */
+  private clock(): number { return this.options.activityClock?.() ?? Date.now(); }
   constructor(private readonly options: NativeOptions) {
     if (!/^[a-zA-Z0-9_-]+$/.test(options.host)) throw new Error('执行节点 host ID 必须是字母、数字、_、-');
     mkdirSync(options.root, { recursive: true, mode: 0o700 });
@@ -219,6 +241,7 @@ export class NativeRuntime implements AgentRuntime {
   }
   async send(id: string, prompt: string): Promise<void> {
     const s = this.get(id);
+    if (this.settling.has(id)) throw new Error('原生会话正在收尾，暂不可发送');
     if (s.status !== 'idle') throw new Error(`原生会话当前不可发送：${s.status}`);
     if (!s.nativeSessionId) throw new Error('缺少原生会话 ID，不能以新会话冒充续跑');
     await this.start(s, prompt);
@@ -247,7 +270,7 @@ export class NativeRuntime implements AgentRuntime {
     });
     s.pid = child.pid; s.notStarted = undefined; this.save();
     const turnId = s.turnId;
-    const activity = new ActivityCollector(s.id, turnId!, Date.now());
+    const activity = new ActivityCollector(s.id, turnId!, this.clock());
     this.activities.set(turnId!, activity);
     // Unacknowledged observations are diagnostic only; never retain them without a bound.
     for (const [id, old] of this.activities) if (old.value.state !== 'running' &&
@@ -264,7 +287,7 @@ export class NativeRuntime implements AgentRuntime {
       if (Buffer.byteLength(line) > limit) { processError = '原生 CLI 输出超过限制'; terminate('SIGKILL'); return; }
       try {
         const e = JSON.parse(line);
-        activity.ingest(s.provider, e, Date.now());
+        activity.ingest(s.provider, e, this.clock());
         if (s.provider === 'codex') {
           if (e.type === 'thread.started') facts.set('session', {type:e.type, thread_id:e.thread_id});
           if (e.type === 'item.completed' && e.item?.type === 'agent_message') facts.set('text', e);
@@ -324,7 +347,7 @@ export class NativeRuntime implements AgentRuntime {
         if (result.sessionId) s.nativeSessionId = result.sessionId;
         s.inputTokens = result.inputTokens;
         const success = !canceled && !processError && code === 0 && result.completed && !!s.nativeSessionId;
-        activity.finish(canceled ? 'canceled' : success ? 'completed' : 'failed', result.text, Date.now());
+        activity.finish(canceled ? 'canceled' : success ? 'completed' : 'failed', result.text, this.clock());
         s.status = success || canceled && !!s.nativeSessionId ? 'idle' : 'error';
         s.pid = undefined;
         const stderrMessage = stderrOutage === 'quota'
