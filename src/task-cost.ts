@@ -25,7 +25,8 @@ export interface TaskCost extends CostTotals {
   /** Wall time from creation to acceptance, in seconds; undefined when either end is unknown. */
   elapsedSeconds?: number;
   byEmployee: Record<string, CostTotals>;
-  byModel: Record<string, { requests: number; usd: number }>;
+  /** Per-model usage with the same token/time accounting as the task total. */
+  byModel: Record<string, CostTotals>;
   sessions: number;
   /** Sessions Magpie's window no longer covered (older than its retention): the totals are a lower bound then. */
   complete: boolean;
@@ -57,13 +58,11 @@ export function rollUp(taskId: string, sessions: Map<string, string>, rows: Iter
     addRow(total, row);
     addRow(byEmployee[employee] ??= emptyTotals(), row);
     const model = row.model || 'unknown';
-    const m = byModel[model] ??= { requests: 0, usd: 0 };
-    m.requests++;
-    if (row.priced !== false) m.usd += n(row.cost);
+    addRow(byModel[model] ??= emptyTotals(), row);
   }
   const round = (t: CostTotals) => { t.usd = Math.round(t.usd * 1e6) / 1e6; };
   round(total); for (const t of Object.values(byEmployee)) round(t);
-  for (const m of Object.values(byModel)) m.usd = Math.round(m.usd * 1e6) / 1e6;
+  for (const m of Object.values(byModel)) round(m);
   return { taskId, ...total, ...(elapsedSeconds !== undefined ? { elapsedSeconds } : {}), byEmployee, byModel,
     sessions: sessions.size, complete, source: 'magpie-requests' };
 }
