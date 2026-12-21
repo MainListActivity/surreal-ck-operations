@@ -325,13 +325,17 @@ async function snapshotTaskCosts(paseo: PaseoApi, ctx: Company, agent: { id: str
   ]>(`SELECT id FROM task WHERE state = 'review' AND submitted_by = $e AND created_at > time::now() - 30d ORDER BY created_at DESC LIMIT 20;
       SELECT id FROM task WHERE state = 'done' AND accepted_by = $e AND created_at > time::now() - 30d ORDER BY created_at DESC LIMIT 20;`,
     { e: employeeId });
+  const taskIdOf = (value: unknown): string => {
+    const raw = value && typeof value === 'object' && 'id' in value ? (value as { id?: unknown }).id : value;
+    return String(raw).replace(/^task:/, '').replace(/^⟨|⟩$/g, '');
+  };
   const ids = new Map<string, InstanceType<typeof RecordId>>();
-  for (const row of [...(reviewRows ?? []), ...(doneRows ?? [])]) ids.set(String(row.id), row.id);
+  for (const row of [...(reviewRows ?? []), ...(doneRows ?? [])]) ids.set(taskIdOf(row.id), row.id);
   if (!ids.size) return;
   const fetchRows = magpieSessionRows(magpieAuthorization(serviceHome()));
-  for (const row of ids.values()) {
-    const cost = await recordTaskCost(ctx.db.db, String(row.id.id), fetchRows);
-    if (cost) console.log(`turn cost for ${String(row.id.id)}: requests=${cost.requests} tokens=${cost.inputTokens + cost.outputTokens} usd=${cost.usd} settled=${cost.settled === true}`);
+  for (const [taskId] of ids) {
+    const cost = await recordTaskCost(ctx.db.db, taskId, fetchRows);
+    if (cost) console.log(`turn cost for ${taskId}: requests=${cost.requests} tokens=${cost.inputTokens + cost.outputTokens} usd=${cost.usd} settled=${cost.settled === true}`);
   }
 }
 
