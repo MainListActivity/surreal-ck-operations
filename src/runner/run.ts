@@ -14,7 +14,7 @@ import { installZdot, userZshDir, externalPatterns } from './launch-env.ts';
 import { nativeEmployeeEnv } from './native-env.ts';
 import { employeeModelEnv } from './model-env.ts';
 import { writeAgentActivity } from './activity-store.ts';
-import { awaitingConfirmation, bootIsCurrent, confirmSwitch, pendingUpdateRequiresDrain, readBootRelease, settlePending, type SettleDeps } from '../node-updater.ts';
+import { awaitingConfirmation, bootIsCurrent, confirmSwitch, pendingUpdateRequiresDrain, preparedUpdateRequiresDrain, readBootRelease, settlePending, updateClaimGate, type SettleDeps } from '../node-updater.ts';
 import { nodeCloud } from '../node-update-sources.ts';
 import { startSelfUpdate } from './self-update.ts';
 import { startPreviewHost, type PreviewHost } from './preview-host.ts';
@@ -89,9 +89,13 @@ const confirmWatchdog = awaitingConfirm ? setTimeout(() => {
   process.exit(1);
 }, CONFIRM_WATCHDOG_MS) : undefined;
 let settleDeps: SettleDeps | undefined;
-// A stale process must stop new claims as soon as a pending switch exists. The new boot
-// itself is not drained when the pending target matches its own release.
-let draining = installed && (!bootIsCurrent(home, release) || pendingUpdateRequiresDrain(home, release));
+// The scheduling guard is synchronous local state, never a remote telemetry acknowledgement.
+function localDrainReason() {
+  if (!installed) return 'none';
+  if (!bootIsCurrent(home, release) || pendingUpdateRequiresDrain(home, release)) return 'pending_update';
+  return process.env.SCK_SELF_UPDATE !== '0' && preparedUpdateRequiresDrain(home, release) ? 'prepared_update' : 'none';
+}
+const claims = updateClaimGate(() => localDrainReason() !== 'none');
 let endService!: () => void;
 const serviceEnded = new Promise<void>(resolve => { endService = resolve; });
 const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId), host: hostId,
@@ -105,9 +109,8 @@ const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId),
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
       console.log(`[自更新] 启动确认：${confirmed}`);
     }
-    await persistDrainState().catch(error => console.warn(`[drain] state write failed: ${(error as Error).message}`));
-    if (!installed || bootIsCurrent(home, release)) return;
-    draining = true;
+    reportDrain();
+    if (!installed || bootIsCurrent(home, release) || claims.inFlight() > 0) return;
     const agents = await runtime.list();
     if ([...agents.values()].some(a => ['running', 'starting', 'unknown'].includes(a.status))) return;
     const ctx = await company();
@@ -164,16 +167,32 @@ const host: RuntimeHost = {
   }) },
 };
 bus = new RuntimeEventsBus(host);
-configureCompanyRuntime({ gateway: runtime, native: true, release, requireProviderRoute: installed, dispatchAllowed: () => !draining, providers: Object.keys(config.commands), runner: { id: `native:${hostId}`, adoptLegacy: false } });
+configureCompanyRuntime({ gateway: runtime, native: true, release, requireProviderRoute: installed, dispatchAllowed: claims.allows, beginClaim: claims.begin, providers: Object.keys(config.commands), runner: { id: `native:${hostId}`, adoptLegacy: false } });
 noteHost(host);
 let stop: import('./dispatch.ts').RunnerControl | undefined;
 let ctx: Awaited<ReturnType<typeof company>> | undefined;
-let drainReason = draining ? 'pending_update' : 'none';
+let lastLocalDrain: string | undefined;
 let drainFingerprint = '';
+let drainProjection: Promise<void> | undefined;
 let persistDrainState: () => Promise<void> = async () => {};
+function reportDrain(): void {
+  const reason = localDrainReason();
+  if (reason !== lastLocalDrain) {
+    lastLocalDrain = reason;
+    console.log(`[drain] drain=${reason !== 'none'} reason=${reason}`);
+  }
+  // Best-effort projection only. Keep one write in flight; failure is retried at heartbeat.
+  drainProjection ??= persistDrainState()
+    .catch(() => console.warn('[drain] state write failed; retry at heartbeat'))
+    .finally(() => { drainProjection = undefined; });
+}
 let stopSelfUpdate: (() => void) | undefined;
 let preview: PreviewHost | undefined;
-const runtimeIdle = async () => ![...(await runtime.list()).values()].some(a => ['running', 'starting', 'unknown'].includes(a.status));
+const runtimeIdle = async () => {
+  if (claims.inFlight() > 0) return false;
+  const agents = await runtime.list();
+  return claims.inFlight() === 0 && ![...agents.values()].some(a => ['running', 'starting', 'unknown'].includes(a.status));
+};
 try {
   ctx = await company();
   persistDrainState = async () => {
@@ -188,24 +207,24 @@ try {
       'SELECT id, current_employee FROM task WHERE current_employee IN $ids AND lease_expires_at > time::unix(time::now());',
       { ids });
     const blockedTasks = (held ?? []).map(row => String(row.id ?? '')).filter(Boolean).sort();
+    const drainReason = localDrainReason();
+    const draining = drainReason !== 'none';
     const fingerprint = JSON.stringify({ drain: draining, reason: drainReason, blockedSessions, blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
     if (fingerprint === drainFingerprint) return;
-    drainFingerprint = fingerprint;
     await ctx!.db.db.query(
       'UPSERT type::record("company_meta", $id) CONTENT { kind: "runner_drain", node: $node, runner: $runner, drain: $drain, reason: $reason, blocked_sessions: $sessions, blocked_tasks: $tasks, version: $version, sha: $sha, at: time::now() };',
       { id: `drain:${ctx!.nodeId}`, node: ctx!.nodeId, runner: `native:${hostId}`, drain: draining, reason: drainReason,
         sessions: blockedSessions, tasks: blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
+    drainFingerprint = fingerprint;
     console.log(`[drain] drain=${draining} reason=${drainReason} blocked_sessions=${blockedSessions.join(',') || '-'} blocked_tasks=${blockedTasks.join(',') || '-'}`);
   };
-  await persistDrainState();
+  reportDrain();
   const principal = await ctx.core.authenticate(process.env.SCK_OWNER_TOKEN!);
   if (principal.role !== 'owner') throw new Error('原生执行端老板凭证身份不匹配，拒绝启动');
   if (installed) {
     settleDeps = { home, cloud: nodeCloud(ctx.db, ctx.nodeId), now: () => new Date(), log: line => console.log(`[自更新] ${line}`) };
     const settled = await settlePending(settleDeps, release);
-    draining = installed && (!bootIsCurrent(home, release) || pendingUpdateRequiresDrain(home, release));
-    drainReason = draining ? 'pending_update' : 'none';
-    await persistDrainState();
+    reportDrain();
     if (settled.kind !== 'confirming') {
       awaitingConfirm = false;
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
@@ -215,9 +234,7 @@ try {
   if (installed && process.env.SCK_SELF_UPDATE !== '0') {
     const db = ctx.db, nodeId = ctx.nodeId;
     stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, bootRelease: release, idle: runtimeIdle,
-      onReadyToSwitch: () => { draining = true; drainReason = 'ready_to_switch'; void persistDrainState(); },
-      onSwitchFailed: () => { draining = false; drainReason = 'switch_failed'; void persistDrainState(); },
-      onSwitched: () => { draining = true; drainReason = 'switched'; void persistDrainState(); }, log: line => console.log(line) });
+      onReadyToSwitch: reportDrain, onSwitchFailed: reportDrain, onSwitched: reportDrain, log: line => console.log(line) });
   }
   // 交付预览、老板接口与协调身份接口（18777/18778）：sck owner、sck coord、交付链接与公网隧道都指向这里。
   if (installed && process.env.SCK_PREVIEW_HOST !== '0') {
