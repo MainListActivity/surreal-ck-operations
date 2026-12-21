@@ -928,6 +928,8 @@ export class CoordinationDesk {
         currentEmployee: keyOf(row.current_employee) ?? null,
         leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null,
         submittedBy: keyOf(row.submitted_by) ?? null, acceptedBy: keyOf(row.accepted_by) ?? null,
+        experimentTag: typeof row.experiment_tag === 'string' ? row.experiment_tag : null,
+        context_pack_baseline_task_id: keyOf(row.context_pack_baseline_task) ?? null,
         task_cost: costRows?.[0]?.cost && typeof costRows[0].cost === 'object' ? costRows[0].cost : null,
         elapsed_seconds: costRows?.[0]?.cost && typeof costRows[0].cost === 'object'
           && typeof (costRows[0].cost as Record<string, unknown>).elapsedSeconds === 'number'
