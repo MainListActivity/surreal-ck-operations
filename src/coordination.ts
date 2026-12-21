@@ -33,6 +33,8 @@ export interface CoordinationTask {
   context?: string;
   contextPackHash?: string;
   contextPackBaselineHash?: string;
+  contextPackBaselineTaskId?: string;
+  experimentTag?: string;
 }
 /** 运行时活动的机器观测：只含状态与计数，不含推理内容、工具输出或待办文字。 */
 export interface CoordinationObservation {
@@ -114,6 +116,32 @@ export interface CoordinationNode {
   /** true only when another reported node is on a newer version. */
   versionLag: boolean;
 }
+export interface CoordinationCostGroup {
+  context_pack_hash: string | null;
+  model: string;
+  blocker_reason: string;
+  /** Attribution weights are fractional when a task has multiple models or blocker reasons. */
+  task_count: number;
+  costed_task_count: number;
+  elapsed_seconds: number | null;
+  requests: number | null;
+  failed: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  model_ms: number | null;
+  usd: number | null;
+  unpriced: number | null;
+  rework_count: number;
+  blocked_count: number;
+  complete: boolean | null;
+}
+export interface CoordinationCostSummary {
+  /** Cross-dimension rollup, not a performance score; no cost row means metrics remain null. */
+  groups: CoordinationCostGroup[];
+  missing_cost_tasks: number;
+}
 export interface CoordinationSnapshot {
   at: number;
   scope: CoordinationScope;
@@ -121,6 +149,8 @@ export interface CoordinationSnapshot {
   total: number;
   counts: Record<CoordinationStage, number>;
   tasks: CoordinationRow[];
+  /** Task cost rollup by context hash, model and blocker attribution. */
+  cost_summary: CoordinationCostSummary;
   /** 节点健康与调度门禁；不存在旧节点表/遥测时省略，不伪造在线状态。 */
   nodes?: CoordinationNode[];
 }
@@ -134,7 +164,7 @@ const ACCEPT_ACTIONS = ['accept', 'owner_approve'];
 const LIVE_ACTION = 'agent_activity';
 const EVENT_ACTIONS = [...PROGRESS_ACTIONS, ...ACCEPT_ACTIONS];
 /** SQL 读取的字段清单：SQL 快照与测试的完整重放共用，保证两条路径取到同样的事实。 */
-export const COORDINATION_TASK_FIELDS = 'id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by, context, context_pack_hash, context_pack_baseline_hash';
+export const COORDINATION_TASK_FIELDS = 'id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by, context, context_pack_hash, context_pack_baseline_hash, context_pack_baseline_task, experiment_tag';
 export const COORDINATION_LIVE_FIELDS = 'id, employee, activity.lastActivityAt AS last_at, activity.state AS state, '
   + 'activity.toolsCompleted AS tools, activity.tool AS tool, activity.checklist AS checklist';
 
@@ -238,7 +268,79 @@ export function buildCoordinationSnapshot(tasks: CoordinationTask[], facts: Coor
     };
   });
   rows.sort((a, b) => COORDINATION_STAGES.indexOf(a.stage) - COORDINATION_STAGES.indexOf(b.stage) || cmp(a.id, b.id));
-  return { at: now, scope, total: rows.length, counts, tasks: rows };
+  return { at: now, scope, total: rows.length, counts, tasks: rows,
+    cost_summary: { groups: [], missing_cost_tasks: 0 } };
+}
+
+/**
+ * Aggregate existing task_cost rows without inventing missing usage. A task with multiple
+ * models or blocker reasons is fractionally attributed so totals remain additive; no result
+ * is treated as efficiency or quality.
+ */
+export function summarizeCoordinationCosts(rows: readonly CoordinationRow[]): CoordinationCostSummary {
+  const groups = new Map<string, CoordinationCostGroup>();
+  let missing_cost_tasks = 0;
+  const add = (key: string, context: string | null, model: string, reason: string, weight: number,
+    cost: Record<string, unknown> | null, modelCost: Record<string, unknown> | null,
+    row: CoordinationRow) => {
+    const group = groups.get(key) ?? {
+      context_pack_hash: context, model, blocker_reason: reason, task_count: 0, costed_task_count: 0,
+      elapsed_seconds: null, requests: null, failed: null, input_tokens: null, output_tokens: null,
+      cache_read_tokens: null, cache_write_tokens: null, model_ms: null, usd: null, unpriced: null,
+      rework_count: 0, blocked_count: 0, complete: null,
+    };
+    const sum = (current: number | null, value: unknown, factor: number): number | null =>
+      typeof value === 'number' && Number.isFinite(value) ? (current ?? 0) + value * factor : current;
+    group.task_count += weight;
+    group.rework_count += row.rework_count * weight;
+    group.blocked_count += (row.blocked_count > 0 ? row.blocked_count * weight : 0);
+    if (cost !== null) {
+      group.costed_task_count += weight;
+      const source = modelCost ?? cost;
+      group.requests = sum(group.requests, source.requests, weight);
+      group.failed = sum(group.failed, source.failed, weight);
+      group.input_tokens = sum(group.input_tokens, source.inputTokens, weight);
+      group.output_tokens = sum(group.output_tokens, source.outputTokens, weight);
+      group.cache_read_tokens = sum(group.cache_read_tokens, source.cacheReadTokens, weight);
+      group.cache_write_tokens = sum(group.cache_write_tokens, source.cacheWriteTokens, weight);
+      group.model_ms = sum(group.model_ms, source.modelMs, weight);
+      group.usd = sum(group.usd, source.usd, weight);
+      group.unpriced = sum(group.unpriced, source.unpriced, weight);
+      // Wall time is total-task time; split only when per-model request counts exist.
+      const totalRequests = typeof cost.requests === 'number' && cost.requests > 0 ? cost.requests : 0;
+      const modelRequests = typeof source.requests === 'number' && source.requests > 0 ? source.requests : 0;
+      const elapsedWeight = totalRequests > 0 && modelCost !== null ? modelRequests / totalRequests : 1;
+      group.elapsed_seconds = sum(group.elapsed_seconds, cost.elapsedSeconds, weight * elapsedWeight);
+      const complete = cost.complete === true;
+      group.complete = group.complete === null ? complete : group.complete && complete;
+    }
+    groups.set(key, group);
+  };
+  for (const row of rows) {
+    const cost = row.task_cost && typeof row.task_cost === 'object' ? row.task_cost : null;
+    if (cost === null) missing_cost_tasks++;
+    const models = cost && cost.byModel && typeof cost.byModel === 'object'
+      ? Object.entries(cost.byModel as Record<string, unknown>).filter(([, value]) => value && typeof value === 'object')
+      : [];
+    const modelEntries = models.length ? models as Array<[string, Record<string, unknown>]> : [['unknown', null]] as Array<[string, Record<string, unknown> | null]>;
+    const modelTotal = models.reduce((sum, [, value]) => sum + (typeof (value as Record<string, unknown>).requests === 'number'
+      ? (value as Record<string, unknown>).requests as number : 0), 0);
+    const modelWeights = modelEntries.map(([model, value]) => [model, value, models.length && modelTotal > 0
+      ? ((value?.requests as number | undefined) ?? 0) / modelTotal : 1] as const);
+    const reasons = Object.entries(row.block_reasons).filter(([, count]) => Number.isFinite(count) && count > 0);
+    const reasonEntries: Array<[string, number]> = reasons.length
+      ? reasons : row.blocked_count > 0 ? [['unknown', row.blocked_count]] : [['none', 1]];
+    const reasonTotal = reasonEntries.reduce((sum, [, count]) => sum + count, 0);
+    for (const [model, modelCost, modelWeight] of modelWeights) for (const [reason, count] of reasonEntries) {
+      const weight = modelWeight * (count / reasonTotal);
+      const context = row.context_pack_hash;
+      const key = JSON.stringify([context, model, reason]);
+      add(key, context, model, reason, weight, cost, modelCost, row);
+    }
+  }
+  return { groups: [...groups.values()].sort((a, b) =>
+    (a.context_pack_hash ?? '').localeCompare(b.context_pack_hash ?? '') || a.model.localeCompare(b.model) || a.blocker_reason.localeCompare(b.blocker_reason)),
+    missing_cost_tasks };
 }
 
 export const coordinationRecord = (kind: string, key: string) =>
@@ -320,6 +422,8 @@ export function coordinationTaskOf(row: Record<string, unknown>): CoordinationTa
     context: typeof row.context === 'string' ? row.context : undefined,
     contextPackHash: typeof row.context_pack_hash === 'string' ? row.context_pack_hash : undefined,
     contextPackBaselineHash: typeof row.context_pack_baseline_hash === 'string' ? row.context_pack_baseline_hash : undefined,
+    contextPackBaselineTaskId: keyOf(row.context_pack_baseline_task),
+    experimentTag: typeof row.experiment_tag === 'string' ? row.experiment_tag : undefined,
   };
 }
 /** 审计行 → 事实。 */
@@ -636,8 +740,21 @@ export class CoordinationDesk {
     const requirement = input.requirement === undefined ? undefined : safe(input.requirement, 'requirement', 20000);
     const acceptanceText = input.acceptanceText === undefined ? undefined : safe(input.acceptanceText, 'acceptanceText', 20000);
     const tag = input.tag === undefined ? undefined : key(input.tag, 'tag');
+    const experimentTag = input.experimentTag === undefined ? undefined : key(input.experimentTag, 'experimentTag');
+    const baselineTaskId = input.baselineTaskId === undefined ? undefined
+      : key(String(input.baselineTaskId).replace(/^task:/, ''), 'baselineTaskId');
+    const contextPackHash = createHash('sha256').update(context).digest('hex');
+    let contextPackBaselineHash = contextPackHash;
+    if (baselineTaskId !== undefined) {
+      const baseline = await this.db.select<Record<string, unknown>>(new RecordId('task', baselineTaskId));
+      if (!baseline || keyOf(baseline.project) !== project) throw new CompanyError('forbidden', 'baselineTaskId 不在同一授权项目');
+      contextPackBaselineHash = typeof baseline.context_pack_hash === 'string' ? baseline.context_pack_hash
+        : typeof baseline.context === 'string' ? createHash('sha256').update(baseline.context).digest('hex') : '';
+      if (!contextPackBaselineHash) throw new CompanyError('invalid', 'baselineTaskId 没有可用上下文基线');
+    }
     const requestKey = key(input.requestKey, 'requestKey');
-    const digest = hash({ project, title, context, executorRole, reviewerRole, requirement, acceptanceText, tag });
+    const digest = hash({ project, title, context, executorRole, reviewerRole, requirement, acceptanceText, tag,
+      experimentTag, baselineTaskId, contextPackBaselineHash });
     const receipt = coordinationRecord('create', hash([this.subject, requestKey]));
     const task = new RecordId('task', randomUUID());
     const result = await this.run(`BEGIN;
@@ -651,9 +768,11 @@ export class CoordinationDesk {
         IF $p = NONE { THROW 'coordination forbidden' };
         CREATE ONLY $task CONTENT {
           title: $title, context: $context, executor_role: $executor_role, reviewer_role: $reviewer_role,
-          project: $project_record, tag: $tag, requirement: $requirement, acceptance_text: $acceptance_text,
+          project: $project_record, tag: $tag, experiment_tag: $experiment_tag,
+          requirement: $requirement, acceptance_text: $acceptance_text,
           state: 'ready', version: 1, fence: 0, kind: 'task', created_at: time::now(),
-          context_pack_hash: $context_pack_hash, context_pack_baseline_hash: $context_pack_hash,
+          context_pack_hash: $context_pack_hash, context_pack_baseline_hash: $context_pack_baseline_hash,
+          context_pack_baseline_task: $baseline_task_record,
           submitted_by: NONE, current_employee: NONE, previous_employee: NONE, handover: NONE,
           delivery_id: NONE, lease_expires_at: NONE, resume_role: NONE, resume_state: 'ready', blocked_to: NONE,
           acceptance_legacy: true, acceptance_head: NONE, acceptance_attempt: 0
@@ -663,13 +782,18 @@ export class CoordinationDesk {
         LET $created = CREATE ONLY $receipt CONTENT { kind: 'coordination_create', task: $task, subject: $subject,
           digest: $digest, at: time::now(),
           result: { taskId: record::id($task), project: $project_id, executorRole: $executor_role,
-            reviewerRole: $reviewer_role, state: 'ready', version: 1, context_pack_hash: $context_pack_hash } } RETURN AFTER;
+            reviewerRole: $reviewer_role, state: 'ready', version: 1, context_pack_hash: $context_pack_hash,
+            context_pack_baseline_hash: $context_pack_baseline_hash,
+            context_pack_match: $context_pack_hash = $context_pack_baseline_hash,
+            experimentTag: $experiment_tag,
+          } } RETURN AFTER;
         RETURN $created;
       };
       COMMIT;`, {
       task, project_record: new RecordId('project', project), project_id: project,
       executor_role: executorRole, reviewer_role: reviewerRole, title, context, requirement, acceptance_text: acceptanceText,
-      tag, digest, receipt, context_pack_hash: createHash('sha256').update(context).digest('hex'),
+      tag, experiment_tag: experimentTag, baseline_task_record: baselineTaskId ? new RecordId('task', baselineTaskId) : null,
+      digest, receipt, context_pack_hash: contextPackHash, context_pack_baseline_hash: contextPackBaselineHash,
       evidence: `协调席 ${this.subject} 新建工单：${title}`,
     });
     return (result.result ?? {}) as Record<string, unknown>;
@@ -805,6 +929,8 @@ export class CoordinationDesk {
         currentEmployee: keyOf(row.current_employee) ?? null,
         leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null,
         submittedBy: keyOf(row.submitted_by) ?? null, acceptedBy: keyOf(row.accepted_by) ?? null,
+        experimentTag: typeof row.experiment_tag === 'string' ? row.experiment_tag : null,
+        context_pack_baseline_task_id: keyOf(row.context_pack_baseline_task) ?? null,
         task_cost: costRows?.[0]?.cost && typeof costRows[0].cost === 'object' ? costRows[0].cost : null,
         elapsed_seconds: costRows?.[0]?.cost && typeof costRows[0].cost === 'object'
           && typeof (costRows[0].cost as Record<string, unknown>).elapsedSeconds === 'number'
@@ -923,6 +1049,7 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
       const target = id ? rowsById.get(id) : undefined;
       if (target) target.block_reasons[reason] = (target.block_reasons[reason] ?? 0) + 1;
     }
+    projected.cost_summary = summarizeCoordinationCosts(projected.tasks);
   }
   // Node telemetry is intentionally best-effort: coordination progress must remain
   // readable on older installs that predate node_release/runner telemetry.
