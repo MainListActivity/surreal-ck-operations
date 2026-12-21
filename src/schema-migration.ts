@@ -1,6 +1,7 @@
 import { isRetryableConflict } from 'surrealdb';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { schemaReleaseCertification } from './schema-release-certifications.ts';
 
 /** Only repository-owned schema text is accepted. Never print SQL, INFO values, or driver errors. */
 export type MigrationQuery = (sql: string, vars?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
@@ -186,64 +187,9 @@ export interface MigrationStep {
   accessRendering?: { jwksUrl: string; issuer: string; ownerSubjects?: readonly string[] };
 }
 
-// Independently derived from the EXISTING, ordered nonfresh plan at 2450311a:
-// 73 checked-in .surql files (including the unrendered 055 template), 51 inline statements.
-// A release or plan change requires a newly reviewed upgrade policy, not an automatic re-pin.
-// 0.13.97 裁决：新增 077-feedback-triage-alert.surql（仅放宽 ops_alert.source 枚举）与其 schema_version 77
-// inline 登记，计划 126 个有序条目；哈希按与 0.13.96 相同的算法对完整有序计划独立复算后登记。
-export const CERTIFIED_01397_PLAN_SHA256 = '9e03db0993af5537e128ee00ab89830eb09621f8c8d692c0f63ef718de8e97e9';
-// 0.13.103 安全裁决（P0）：055 owner ACCESS 收紧为「签发方 + sub ∈ 老板名单」单行定义，
-// 新增 {{OWNER_SUBJECTS}} 动态占位（与 IdP 两项同例：替换值不入哈希）。模板本身变化，
-// 摘要按新版本单独登记、不动旧发布共用的 0.13.97 摘要；哈希按同一算法对完整有序计划独立复算。
-export const CERTIFIED_013103_PLAN_SHA256 = '92d78b8a45f39542573cad6cc68711145a00e8281f10dc27617ee6b106bea361';
-/** 每个 release 独立登记其认证计划哈希；schema 不变的 release 沿用同一哈希（计划逐位相同），
- * schema 变化必须重新独立复算。0.13.98 裁决：schema 无变更，计划与 0.13.97 逐位一致，沿用同一哈希。 */
-export const CERTIFIED_PLAN_SHA256_BY_RELEASE: Readonly<Record<string, string>> = {
-  '0.13.97': CERTIFIED_01397_PLAN_SHA256,
-  '0.13.98': CERTIFIED_01397_PLAN_SHA256,
-  '0.13.99': CERTIFIED_01397_PLAN_SHA256,
-  '0.13.100': CERTIFIED_01397_PLAN_SHA256,
-  '0.13.101': CERTIFIED_01397_PLAN_SHA256,
-  '0.13.102': CERTIFIED_01397_PLAN_SHA256,
-  '0.13.103': CERTIFIED_013103_PLAN_SHA256,
-  '0.13.104': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.105': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.106': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.107': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.108': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.109': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.110': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.111': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.112': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.113': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.114': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.115': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.116': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.117': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.118': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.119': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  // 0.13.120：schema 仍为 078，计划逐位一致，沿用同一哈希（对齐 5f7c700f 补登先例：升版本即须登记）。
-  '0.13.120': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  // 0.13.121：schema 仍为 078，计划逐位一致，沿用同一哈希。
-  '0.13.121': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.122': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.123': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.124': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.125': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.126': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.127': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.128': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.129': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.130': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.131': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.132': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.133': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-  '0.13.134': '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7',
-};
 export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: string, installed: number, target: number): void {
-  const certified = CERTIFIED_PLAN_SHA256_BY_RELEASE[release];
-  const current = release === '0.13.104' || release === '0.13.105' || release === '0.13.106' || release === '0.13.107' || release === '0.13.108' || release === '0.13.109' || release === '0.13.110' || release === '0.13.111' || release === '0.13.112' || release === '0.13.113' || release === '0.13.114' || release === '0.13.115' || release === '0.13.116' || release === '0.13.117' || release === '0.13.118' || release === '0.13.119' || release === '0.13.120' || release === '0.13.121' || release === '0.13.122' || release === '0.13.123' || release === '0.13.124' || release === '0.13.125' || release === '0.13.126' || release === '0.13.127' || release === '0.13.128' || release === '0.13.129' || release === '0.13.130' || release === '0.13.131' || release === '0.13.132' || release === '0.13.133' || release === '0.13.134' ? 78 : 77;
-  if (!certified || installed !== current || target !== current) fail('current_schema_release_not_certified');
+  const certified = schemaReleaseCertification(release);
+  if (!certified || installed !== certified.schema || target !== certified.schema) return fail('current_schema_release_not_certified');
   const body = steps.map(s => {
     if (s.file !== '055-access.surql') return [s.file, s.sql, s.vars ?? null];
     if (!s.accessTemplate) return fail('current_schema_plan_not_certified');
@@ -257,7 +203,7 @@ export function assertCertifiedCurrentPlan(steps: MigrationStep[], release: stri
     return [s.file, s.accessTemplate, s.vars ?? null];
   });
   const hash = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-  if (hash !== certified) fail('current_schema_plan_not_certified');
+  if (hash !== certified.planSha256) fail('current_schema_plan_not_certified');
 }
 
 // Exact .4 fork INFO rendering, including permissions; do not normalize away unknown clauses.
