@@ -26,7 +26,12 @@ test('roll-up sums tokens and priced USD per employee and model, and counts unpr
   expect(cost).toMatchObject({ requests: 3, failed: 1, inputTokens: 600, outputTokens: 60, cacheReadTokens: 50, usd: 0.01, unpriced: 1, modelMs: 3500, elapsedSeconds: 600, sessions: 2, complete: true });
   expect(cost.byEmployee['eng-a']).toMatchObject({ requests: 2, usd: 0.01 });
   expect(cost.byEmployee['qa-b']).toMatchObject({ requests: 1, usd: 0, unpriced: 1 });
-  expect(cost.byModel).toEqual({ 'm/one': { requests: 2, usd: 0.01 }, 'm/two': { requests: 1, usd: 0 } });
+  expect(cost.byModel).toEqual({
+    'm/one': { requests: 2, failed: 1, inputTokens: 300, outputTokens: 30, cacheReadTokens: 50, cacheWriteTokens: 0,
+      usd: 0.01, unpriced: 0, modelMs: 3000 },
+    'm/two': { requests: 1, failed: 0, inputTokens: 300, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0,
+      usd: 0, unpriced: 1, modelMs: 500 },
+  });
 });
 
 test('the Magpie reader sends the employee key, pages one session and keeps only exact session rows', async () => {
