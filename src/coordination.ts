@@ -740,9 +740,14 @@ export class CoordinationDesk {
     const requirement = input.requirement === undefined ? undefined : safe(input.requirement, 'requirement', 20000);
     const acceptanceText = input.acceptanceText === undefined ? undefined : safe(input.acceptanceText, 'acceptanceText', 20000);
     const tag = input.tag === undefined ? undefined : key(input.tag, 'tag');
-    const experimentTag = input.experimentTag === undefined ? undefined : key(input.experimentTag, 'experimentTag');
-    const baselineTaskId = input.baselineTaskId === undefined ? undefined
+    const explicitExperimentTag = input.experimentTag === undefined ? undefined : key(input.experimentTag, 'experimentTag');
+    // Older coordinator connector schemas only expose tag. Preserve it as an experiment tag,
+    // while an unambiguous task:<id> tag is accepted as a baseline task alias.
+    const tagBaselineTaskId = tag?.startsWith('task:') ? key(tag.slice(5), 'baselineTaskId') : undefined;
+    const explicitBaselineTaskId = input.baselineTaskId === undefined ? undefined
       : key(String(input.baselineTaskId).replace(/^task:/, ''), 'baselineTaskId');
+    const baselineTaskId = explicitBaselineTaskId ?? tagBaselineTaskId;
+    const experimentTag = explicitExperimentTag ?? (tagBaselineTaskId === undefined ? tag : undefined);
     const contextPackHash = createHash('sha256').update(context).digest('hex');
     let contextPackBaselineHash = contextPackHash;
     if (baselineTaskId !== undefined) {
