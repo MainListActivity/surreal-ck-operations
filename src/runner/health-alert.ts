@@ -10,7 +10,13 @@ export type RunnerAlert = { nodeId: string; openedAt: number; recoveredAt?: numb
   DispatchFault | { phase: 'update'; category: 'deferred' } | { phase: 'tick'; category: 'synthetic' }
 );
 
+/** Exact runner RPC session errors; an arbitrary authorization or SQL error is not a reconnect signal. */
+export function runnerScopeRejected(error: unknown): boolean {
+  return error instanceof Error && /^(?:Method not allowed\.?|The session has expired(?:[.:].*)?)$/i.test(error.message.trim());
+}
+
 export function dispatchCause(error: unknown) {
+  if (runnerScopeRejected(error)) return 'runner_scope_rejected';
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   if (/must be connected to a SurrealDB instance/i.test(message)) return 'not_connected';
   if (/connection was closed/i.test(message)) return 'connection_closed';
@@ -26,6 +32,7 @@ export function dispatchCategory(error: unknown): FailureCategory {
   if (/timeout|timed out|deadline/i.test(message)) return 'timeout';
   const cause = dispatchCause(error);
   if (cause === 'TimeoutError') return 'timeout';
+  if (cause === 'runner_scope_rejected') return 'authorization';
   if (cause !== 'other') return 'transport';
   if (/disconnect|socket|network|connection|ECONN/i.test(message)) return 'transport';
   if (/unauthori[sz]ed|permission|forbidden|authentication/i.test(message)) return 'authorization';
