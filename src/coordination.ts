@@ -39,6 +39,8 @@ export interface CoordinationTask {
 /** 运行时活动的机器观测：只含状态与计数，不含推理内容、工具输出或待办文字。 */
 export interface CoordinationObservation {
   state: string;
+  /** Last server-observed activity timestamp for the running turn (ISO). */
+  lastActivityAt?: string;
   /** 本轮已完成的工具调用次数（计数，不是百分比）。 */
   toolsCompleted?: number;
   tool?: string;
@@ -438,8 +440,10 @@ export function coordinationFactOf(task: string, row: Record<string, unknown>): 
 }
 const observedOf = (row: Record<string, unknown>): CoordinationObservation => {
   const checklist = row.checklist !== null && typeof row.checklist === 'object' ? row.checklist as Record<string, unknown> : undefined;
+  const lastAt = typeof row.last_at === 'number' && Number.isFinite(row.last_at) ? new Date(row.last_at) : undefined;
   return {
     state: typeof row.state === 'string' ? row.state : 'unknown',
+    ...(lastAt && Number.isFinite(lastAt.getTime()) ? { lastActivityAt: lastAt.toISOString() } : {}),
     ...(Number.isSafeInteger(row.tools) ? { toolsCompleted: row.tools as number } : {}),
     ...(typeof row.tool === 'string' && row.tool !== '' ? { tool: row.tool } : {}),
     ...(checklist && Number.isSafeInteger(checklist.done) && Number.isSafeInteger(checklist.total)
@@ -914,9 +918,9 @@ export class CoordinationDesk {
       (!g.tasks.includes(String(task.id)) && !g.projects.includes(keyOf(row.project) ?? ''))) {
       throw new CompanyError('forbidden', '任务不在协调范围');
     }
-    const [reports, evidence, costRows, resolutionRows, historyRows] = await this.db.query<[
+    const [reports, evidence, costRows, resolutionRows, historyRows, liveRows] = await this.db.query<[
       Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>,
-      Array<Record<string, unknown>>, Array<Record<string, unknown>>
+      Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>
     ]>(`
       SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
         FROM audit WHERE task = $task AND action IN ['submit', 'checkpoint', 'block'] ORDER BY at DESC LIMIT 20;
@@ -926,6 +930,9 @@ export class CoordinationDesk {
       SELECT cost FROM task_cost WHERE task = $task LIMIT 1;
       SELECT reason FROM company_meta WHERE kind = 'coordination_resolution' AND task = $task ORDER BY at;
       SELECT action FROM audit WHERE task = $task AND action IN ['return', 'block'];
+      SELECT id, employee, activity.lastActivityAt AS last_at, activity.state AS state,
+        activity.toolsCompleted AS tools, activity.tool AS tool, activity.checklist AS checklist
+        FROM agent_activity WHERE task = $task AND expires_at > time::now() ORDER BY activity.lastActivityAt DESC LIMIT 1;
     `, { task });
     return {
       task: {
@@ -944,6 +951,10 @@ export class CoordinationDesk {
         blocked_count: historyRows?.filter(item => item.action === 'block').length ?? 0,
         block_reasons: Object.fromEntries((resolutionRows ?? []).map(item => [String(item.reason ?? 'unknown'),
           (resolutionRows ?? []).filter(other => String(other.reason ?? 'unknown') === String(item.reason ?? 'unknown')).length])),
+        activity: (liveRows ?? []).flatMap(item => {
+          const fact = coordinationLiveOf(String(task.id), item);
+          return fact ? [meta(fact)] : [];
+        })[0] ?? null,
         context_pack_hash: typeof row.context_pack_hash === 'string'
           ? row.context_pack_hash
           : typeof row.context === 'string' ? createHash('sha256').update(row.context).digest('hex') : null,

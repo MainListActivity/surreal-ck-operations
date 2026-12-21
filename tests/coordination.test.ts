@@ -151,7 +151,7 @@ test('数据库行转事实：运行时活动保留观测与计数；数据库�
   const observed = coordinationLiveOf('t', { id: 'agent_activity:a1', employee: 'employee:worker', last_at: now - 5_000,
     state: 'running', tools: 3, tool: 'Bash', checklist: { done: 1, total: 4 } });
   expect(observed).toEqual({ id: 'agent_activity:a1', task: 't', action: 'agent_activity', actor: 'worker',
-    at: new Date(now - 5_000).toISOString(), observed: { state: 'running', toolsCompleted: 3, tool: 'Bash', checklist: { done: 1, total: 4 } } });
+    at: new Date(now - 5_000).toISOString(), observed: { state: 'running', lastActivityAt: new Date(now - 5_000).toISOString(), toolsCompleted: 3, tool: 'Bash', checklist: { done: 1, total: 4 } } });
   expect(coordinationLiveOf('t', { id: 'agent_activity:a2', employee: 'worker', last_at: undefined, state: 'running' })).toBeNull();
   // SDK 的 datetime 对象：String() 即带纳秒的 ISO 文本；截到毫秒，不丢时间。
   const fromDatabase = { toString: () => '2026-12-01T00:00:00.123456789Z' };

@@ -29,6 +29,10 @@ export interface SelfUpdateOptions {
   idle(): Promise<boolean>;
   /** current 已切到新版本：调用方停止派工并在排空后退出。 */
   onSwitched(): void;
+  /** A verified target is prepared and is about to become current. */
+  onReadyToSwitch?(target: Readonly<ReleaseRef>): void;
+  /** The atomic switch failed after the drain signal. */
+  onSwitchFailed?(): void;
   log(line: string): void;
   env?: NodeJS.ProcessEnv;
   firstDelayMs?: number;
@@ -47,6 +51,8 @@ export function startSelfUpdate(options: SelfUpdateOptions): () => void {
     tools: packageTools(env.SCK_PNPM_BIN || 'pnpm'),
     cloud: nodeCloud(options.db, options.nodeId),
     idle: options.idle,
+    onReadyToSwitch: options.onReadyToSwitch,
+    onSwitchFailed: options.onSwitchFailed,
     now: () => new Date(),
     log: line => options.log(`[自更新] ${line}`),
   }));
