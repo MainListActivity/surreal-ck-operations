@@ -78,6 +78,8 @@ const STALL_ACTIVITY_CAP = 3;
 const PERSISTENT_QUOTA_FAILURES = 2;
 /** Pass-wide capacity gates and unknown state are not evidence that an owner todo is resolved. */
 const GLOBAL_KEEP = new Set<BlockCode>(['paused', 'budget', 'resources', 'memory_pressure', 'disk_space', 'max_running', 'unknown']);
+/** Grace after a confirmed spawn-without-bind before reclaiming a lease with no runtime turn. */
+export const UNBOUND_LEASE_GRACE_SECONDS = 5 * 60;
 /** SYS03 AC04: holder notices delivered per pass, so a long backlog cannot turn one tick into hundreds of sends. */
 const HOLDER_NOTICE_BATCH = 20;
 
@@ -814,6 +816,8 @@ export class Dispatcher {
   private readonly reloadAt = new Map<string, number>();
   /** agentId → when a closed session holding work was first seen; bounds how long it reads as unknown. */
   private readonly closedSince = new Map<string, number>();
+  /** employee id → first observation of a claimed task whose spawn never bound a runtime agent. */
+  private readonly unboundSince = new Map<string, number>();
   /** agentId → last timeline tail of a stalled busy holder, when it last changed, and the task it was holding. */
   private readonly activity = new Map<string, { tail: string; at: number; task: string }>();
   /** agentId → 租约内轮次遥测的观察：最后一次看见这一轮在动手的时刻、轮次与任务。 */
@@ -1222,9 +1226,14 @@ export class Dispatcher {
     for (const inst of insts) {
       if (isolatedEmployees.has(inst.id)) { states.set(inst.id, 'unknown'); continue; }
       if (!inst.paseoAgentId) {
-        if (await this.retireGated(inst, 'spawn did not bind a Paseo agent', 'failure', report)) report.retired.push(inst.id);
+        this.unboundSince.set(inst.id, this.unboundSince.get(inst.id) ?? now);
+        if (await this.retireGated(inst, 'spawn did not bind a Paseo agent', 'failure', report)) {
+          report.retired.push(inst.id);
+          this.unboundSince.delete(inst.id);
+        }
         continue;
       }
+      this.unboundSince.delete(inst.id);
       if (this.deps.sidecar && !this.deps.sidecar.canReuse(inst)) {
         // Infrastructure failure, not a model/provider or employee performance failure.
         // An archived session also loses its launch binding; the Paseo-reported archived
@@ -1376,11 +1385,21 @@ export class Dispatcher {
         continue;
       }
       if (state === 'unknown' || state === undefined) {
-        // An expired unknown holder is intentionally retained with an operational
-        // notice until the runtime stop is confirmed. It is no longer an active
-        // lease (and is never renewed), so it cannot block self-update; releasing
-        // the task without a stop proof could race a late result.
-        await keepUncertain(task, inst);
+        // A confirmed spawn-without-bind has no runtime turn to race. After a bounded grace,
+        // release its lease automatically; bound/unknown runtime statuses still retain the
+        // old conservative stop-proof behavior below.
+        const unboundAt = inst && !inst.paseoAgentId ? this.unboundSince.get(inst.id) : undefined;
+        if (state === undefined && unboundAt !== undefined && now - unboundAt >= UNBOUND_LEASE_GRACE_SECONDS) {
+          await owner.resolveNotice(`runtime-uncertain:${task.currentEmployee}:${task.id}`);
+          await this.revoke(task,
+            `员工 ${task.currentEmployee} spawn 未绑定运行端，已超过 ${UNBOUND_LEASE_GRACE_SECONDS} 秒且无可观测 turn，自动回收悬空租约`,
+            inst, report);
+          this.unboundSince.delete(task.currentEmployee);
+        } else {
+          // Unknown runtime is not proof of liveness. Keep bound/unknown holders until a
+          // confirmed stop, but never renew them, so late results cannot be misattributed.
+          await keepUncertain(task, inst);
+        }
         continue;
       }
       if (state === 'busy') {
