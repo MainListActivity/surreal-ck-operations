@@ -189,7 +189,7 @@ export function company(): Promise<Company> {
       // Existing lease settlement/heartbeat do not call claim and keep running during drain.
       core.claim = async (credential, taskId) => {
         const finish = beginClaim();
-        if (!finish) throw new CompanyError('no_available_task', '原生执行端等待升级排空，暂不认领新任务');
+        if (!finish) throw new CompanyError('temporarily_unavailable', '原生执行端等待升级排空，暂不认领新任务', true);
         try { return await claim(credential, taskId); }
         finally { finish(); }
       };
