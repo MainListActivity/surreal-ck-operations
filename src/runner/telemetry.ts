@@ -60,6 +60,14 @@ export interface DispatchTelemetry {
   /** The last scheduler gate observed by this node; null means the pass was not gated. */
   skipped: string | null;
   version?: string;
+  /** Numeric host measurements captured with the dispatch gate, including the configured floors. */
+  resources?: {
+    freeMemMb: number;
+    freeDiskMb: number;
+    memoryPressure?: 1 | 2 | 4;
+    minFreeMemMb: number;
+    minFreeDiskMb: number;
+  };
 }
 export async function writeHostTelemetry(
   db: Surreal,

@@ -22,8 +22,10 @@ export interface CostTotals {
 
 export interface TaskCost extends CostTotals {
   taskId: string;
-  /** Wall time from creation to acceptance, in seconds; undefined when either end is unknown. */
+  /** Wall time from creation to the latest submitted/accepted transition, in seconds; undefined when either end is unknown. */
   elapsedSeconds?: number;
+  /** False while the task is still awaiting independent acceptance; true only after the task reaches done. */
+  settled?: boolean;
   byEmployee: Record<string, CostTotals>;
   /** Per-model usage with the same token/time accounting as the task total. */
   byModel: Record<string, CostTotals>;
@@ -103,12 +105,14 @@ export async function recordTaskCost(db: Surreal, taskId: string, fetchRows: Usa
   const task = new RecordId('task', taskId);
   const [claims, , , time] = await db.query<[
     Array<{ actor: RecordId | string }>, unknown, unknown,
-    { created?: number | null; done?: number | null } | undefined,
+    { state?: string; created?: number | null; submitted?: number | null; accepted?: number | null } | undefined,
   ]>(`SELECT actor FROM audit WHERE task = $task AND action = 'claim' GROUP BY actor;
       LET $accepted = (SELECT VALUE at FROM audit WHERE task = $task AND action = 'accept' ORDER BY at DESC LIMIT 1)[0];
-      LET $row = SELECT created_at FROM ONLY $task;
-      RETURN { created: IF type::is_datetime($row.created_at) THEN time::unix($row.created_at) END,
-        done: IF type::is_datetime($accepted) THEN time::unix($accepted) END };`,
+      LET $submitted = (SELECT VALUE at FROM audit WHERE task = $task AND action IN ['submit', 'owner_submit'] ORDER BY at DESC LIMIT 1)[0];
+      LET $row = SELECT * FROM ONLY $task;
+      RETURN { state: $row.state, created: IF type::is_datetime($row.created_at) THEN time::unix($row.created_at) END,
+        submitted: IF type::is_datetime($submitted) THEN time::unix($submitted) END,
+        accepted: IF type::is_datetime($accepted) THEN time::unix($accepted) END };`,
     { task });
   const employees = [...new Set((claims ?? []).map(row => String(row.actor instanceof RecordId ? row.actor.id : row.actor).replace(/^employee:/, '')))];
   if (!employees.length) return undefined;
@@ -122,8 +126,12 @@ export async function recordTaskCost(db: Surreal, taskId: string, fetchRows: Usa
     if (!got.length) complete = false;
     rows.push(...got);
   }
-  const elapsed = time?.created && time?.done && time.done >= time.created ? time.done - time.created : undefined;
-  const cost = rollUp(taskId, sessions, rows, elapsed, complete);
+  // An empty usage response is not proof of a zero-cost turn (Magpie can lag or be outside retention).
+  // Leave the row absent so the next lifecycle/turn hook retries instead of freezing a false zero.
+  if (!rows.length) return undefined;
+  const end = time?.accepted ?? time?.submitted;
+  const elapsed = time?.created && end && end >= time.created ? end - time.created : undefined;
+  const cost = { ...rollUp(taskId, sessions, rows, elapsed, complete), settled: time?.state === 'done' };
   await db.query('UPSERT $id CONTENT { task: $task, cost: $cost, at: time::now() } RETURN NONE;',
     { id: new RecordId('task_cost', taskId), task, cost });
   return cost;

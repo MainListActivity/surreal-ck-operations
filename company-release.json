@@ -1,11 +1,11 @@
 {
-  "version": "0.13.130",
-  "title": "自更新排空与运行中活动可观测性",
+  "version": "0.13.131",
+  "title": "原生回合成本结算与悬空租约自愈",
   "changes": [
-    "自更新目标准备完成并即将切换时先暂停新认领，切换失败则恢复认领；在途租约继续排空。",
-    "旧进程检测到指向另一发行的 pending 标记时进入真实 drain，避免旧版本持续领取新任务。",
-    "coordination_progress 与 coordination_task 暴露运行中 turn 的 lastActivityAt、工具动作计数与现有状态观测。",
-    "沿用现有数据结构、MCP 工具与 schema 078，不改变租约、验收或老板边界。"
+    "原生员工回合进入 review/done 后及时结算 task_cost，区分未结算与 Magpie 未覆盖，不把空响应伪装为零成本。",
+    "确认 spawn 未绑定运行端且宽限期内无 turn 时自动回收悬空租约；有活动/未知运行状态仍保留 stop-proof 保护。",
+    "现有 coordination_progress 节点投影暴露资源闸门的实测内存/磁盘水位及配置下限。",
+    "沿用既有 task_cost、lease、MCP 工具与 schema 078，不放宽协调主体 QA 权限。"
   ],
   "impact": [
     "沿用 schema 078，不新增表或工具；只扩展既有自更新与协调投影。",
@@ -13,6 +13,6 @@
     "活动时间和计数来自既有 agent_activity，不读取员工正文或调试会话。",
     "不改变租约、派工、验收、权限或老板边界。"
   ],
-  "migration": "沿用 schema 078；发布后用正式 MCP 读取运行中活动与节点版本，确认 drain/投影字段。",
+  "migration": "沿用 schema 078；发布后用正式 MCP 实测 task_cost、悬空租约回收与资源闸门投影。",
   "rollback": "如需回退，使用兼容 schema 078 且已核验的上一实际发行包 v0.13.129；现有任务事实保持不变。"
 }
