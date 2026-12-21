@@ -1,20 +1,20 @@
 {
-  "version": "0.13.127",
-  "title": "任务成本与上下文基线可观测性",
+  "version": "0.13.128",
+  "title": "协调席上下文基线与任务成本归因汇总",
   "changes": [
-    "协调进度为每个任务暴露 task_cost、elapsed_seconds、rework_count、blocked_count 与 block_reasons；缺少记录保持 null 或空对象，不把未知伪装成零。",
-    "沿用现有 task_cost 数据读取 token、请求、失败、模型耗时、USD 与完整性状态，不新增表或 MCP 工具。",
-    "新建任务写入 context_pack_hash 与 context_pack_baseline_hash；协调进度与任务详情返回 context_pack_match。",
-    "缺少历史上下文基线的旧任务显式返回 null，避免把后补计算伪装成已对照。",
-    "阻塞归因从既有 audit 与 coordination_resolution 事实派生，可按任务复盘返工、阻塞次数及原因。"
+    "coordination_create 可选 baselineTaskId 与 experimentTag；同项目基线写入 context_pack_baseline_hash，并返回 context_pack_match。",
+    "coordination_progress 沿用现有 task_cost、audit 与 coordination_resolution，按 context_pack_hash、模型和阻塞归因汇总耗时、token、USD、返工与阻塞。",
+    "task_cost 的 byModel 保留输入/输出/缓存 token、模型耗时、失败与未定价等事实，未有事实的指标保持 null，不推断效率或质量。",
+    "多模型或多阻塞原因采用可加总的归因权重，缺少 task_cost 的任务计入 missing_cost_tasks；不新增表、MCP 工具或老板边界。",
+    "旧任务与未提供基线的任务仍显示 null；experimentTag 仅作为任务标签，不改变派工、租约或验收。"
   ],
   "impact": [
-    "不改公司库结构、表清单与写路径；沿用 schema 078，无新增表与字段。",
-    "协调进度与任务详情仅扩展只读投影；沿用既有 task_cost、audit、company_meta 事实。",
-    "上下文文本不出现在进度投影，仅输出不可逆 SHA-256 及是否匹配。",
-    "旧任务无成本或基线时显示未知（null），不推断耗时、token 或一致性。",
-    "不改变老板边界、员工租约、派工、验收与权限。"
+    "不改公司库结构、表清单与写路径；沿用 schema 078，无新增表与工具。",
+    "协调进度仅扩展任务字段和只读 cost_summary，不暴露上下文正文。",
+    "baselineTaskId 只能引用同一授权项目已有任务；跨项目或不存在基线拒绝。",
+    "成本字段来源仍为现有 Magpie task_cost；缺失或未定价保持显式未知。",
+    "不把成本归因汇总解释为效率、质量或独立验收结论。"
   ],
-  "migration": "沿用 schema 078，无新增表与字段；现有任务按字段缺失返回未知，发布后由正式 MCP 只读核验。",
-  "rollback": "如需回退，使用兼容 schema 078 且已核验的上一实际发行包 v0.13.126；既有 task_cost、audit、company_meta 事实保持不变。"
+  "migration": "沿用 schema 078；发布后由正式 MCP coordination_progress/coordination_task 读取新增字段与 cost_summary。",
+  "rollback": "如需回退，使用兼容 schema 078 且已核验的上一实际发行包 v0.13.127；既有 task_cost、audit、company_meta 事实保持不变。"
 }
