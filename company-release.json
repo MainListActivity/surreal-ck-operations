@@ -1,20 +1,18 @@
 {
-  "version": "0.13.128",
-  "title": "协调席上下文基线与任务成本归因汇总",
+  "version": "0.13.129",
+  "title": "协调创建兼容旧连接器的上下文基线映射",
   "changes": [
-    "coordination_create 可选 baselineTaskId 与 experimentTag；同项目基线写入 context_pack_baseline_hash，并返回 context_pack_match。",
-    "coordination_progress 沿用现有 task_cost、audit 与 coordination_resolution，按 context_pack_hash、模型和阻塞归因汇总耗时、token、USD、返工与阻塞。",
-    "task_cost 的 byModel 保留输入/输出/缓存 token、模型耗时、失败与未定价等事实，未有事实的指标保持 null，不推断效率或质量。",
-    "多模型或多阻塞原因采用可加总的归因权重，缺少 task_cost 的任务计入 missing_cost_tasks；不新增表、MCP 工具或老板边界。",
-    "旧任务与未提供基线的任务仍显示 null；experimentTag 仅作为任务标签，不改变派工、租约或验收。"
+    "现有 coordination_create 将旧连接器可传的 tag 投影为 experimentTag；明确 task:<id> tag 作为安全的 baselineTaskId 别名。",
+    "保留新连接器显式 experimentTag 与 baselineTaskId 字段，显式值优先于旧 tag 别名。",
+    "baselineTaskId 仍只允许同一授权项目已有任务；上下文哈希与匹配状态沿用 0.13.128 规则。",
+    "不新增 MCP 工具、表或派工路径；旧 tag 的原始值仍保留，避免已有客户端语义丢失。"
   ],
   "impact": [
-    "不改公司库结构、表清单与写路径；沿用 schema 078，无新增表与工具。",
-    "协调进度仅扩展任务字段和只读 cost_summary，不暴露上下文正文。",
-    "baselineTaskId 只能引用同一授权项目已有任务；跨项目或不存在基线拒绝。",
-    "成本字段来源仍为现有 Magpie task_cost；缺失或未定价保持显式未知。",
-    "不把成本归因汇总解释为效率、质量或独立验收结论。"
+    "沿用 schema 078，不新增表或工具；只修正现有 coordination_create 输入映射。",
+    "旧连接器不识别新字段时可用 tag 完成实验标记，task:<id> 才触发基线引用，避免歧义。",
+    "不改变租约、派工、验收、权限或老板边界。",
+    "生产验证应确认 coordination_task 与 coordination_progress 同时返回非空 experimentTag/baselineTaskId。"
   ],
-  "migration": "沿用 schema 078；发布后由正式 MCP coordination_progress/coordination_task 读取新增字段与 cost_summary。",
-  "rollback": "如需回退，使用兼容 schema 078 且已核验的上一实际发行包 v0.13.127；既有 task_cost、audit、company_meta 事实保持不变。"
+  "migration": "沿用 schema 078；发布后用正式 MCP 以旧 tag 兼容路径创建未派工 smoke task 并读回一致字段。",
+  "rollback": "如需回退，使用兼容 schema 078 且已核验的上一实际发行包 v0.13.128；现有任务事实保持不变。"
 }
