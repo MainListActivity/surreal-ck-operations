@@ -328,7 +328,8 @@ export function summarizeCoordinationCosts(rows: readonly CoordinationRow[]): Co
     const modelWeights = modelEntries.map(([model, value]) => [model, value, models.length && modelTotal > 0
       ? ((value?.requests as number | undefined) ?? 0) / modelTotal : 1] as const);
     const reasons = Object.entries(row.block_reasons).filter(([, count]) => Number.isFinite(count) && count > 0);
-    const reasonEntries = reasons.length ? reasons : row.blocked_count > 0 ? [['unknown', row.blocked_count]] : [['none', 1]];
+    const reasonEntries: Array<[string, number]> = reasons.length
+      ? reasons : row.blocked_count > 0 ? [['unknown', row.blocked_count]] : [['none', 1]];
     const reasonTotal = reasonEntries.reduce((sum, [, count]) => sum + count, 0);
     for (const [model, modelCost, modelWeight] of modelWeights) for (const [reason, count] of reasonEntries) {
       const weight = modelWeight * (count / reasonTotal);
