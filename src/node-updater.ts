@@ -66,6 +66,10 @@ export interface UpdaterDeps extends SettleDeps {
   tools: PackageTools;
   /** 本执行端没有运行中的会话时为 true；切换只在空闲时发生。 */
   idle(): Promise<boolean>;
+  /** A verified target is fully prepared and is about to become current; callers should stop new claims. */
+  onReadyToSwitch?: (target: ReleaseRef) => void;
+  /** The atomic switch failed after the drain signal; callers may reopen claims. */
+  onSwitchFailed?: () => void;
 }
 
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -211,10 +215,12 @@ async function runLocked(deps: UpdaterDeps, staging: string): Promise<UpdateOutc
   const from = cur.path !== undefined && cur.version !== undefined && cur.sha !== undefined
     ? { version: cur.version, sha: cur.sha } : undefined;
   writePending(home, { toPath: targetPayload, fromPath: from ? cur.path : undefined, to, from, at: deps.now().getTime() });
+  deps.onReadyToSwitch?.(to);
   try {
     pointCurrent(home, targetPayload);
   } catch (error) {
     clearPending(home, log);
+    deps.onSwitchFailed?.();
     throw new StepError('failed', `切换 current 失败：${errorText(error)}`);
   }
   log(`已切换到 ${manifest.version}，等待执行端重启后确认`);
@@ -247,6 +253,12 @@ interface Pending { toPath: string; fromPath?: string; to: ReleaseRef; from?: Re
 function pendingMatchesBoot(home: string, pending: Pending, boot: BootRelease | undefined): boolean {
   return bootIsCurrent(home, boot) && realOrUndefined(pending.toPath) === boot.path
     && pending.to.version === boot.version && pending.to.sha === boot.sha;
+}
+
+/** True when an old process must drain because a pending switch targets another boot. */
+export function pendingUpdateRequiresDrain(home: string, boot: BootRelease | undefined): boolean {
+  const pending = readPending(home);
+  return pending !== undefined && !pendingMatchesBoot(home, pending, boot);
 }
 
 /** 云端核验期间若换了尝试，不能用本轮的结果清掉后来写入的标记。 */

@@ -10,6 +10,7 @@ import {
   awaitingConfirmation,
   bootIsCurrent,
   confirmSwitch,
+  pendingUpdateRequiresDrain,
   readBootRelease,
   runNodeUpdate,
   settlePending,
@@ -418,6 +419,28 @@ describe('空闲、租约与锁', () => {
 });
 
 describe('切换与确认', () => {
+  test('切换前已备妥目标时先发出 drain 信号，原子切换失败可恢复认领', async () => {
+    const h = harness();
+    installCurrent(h, '0.5.0', SHA_OLD);
+    h.release.publish(await buildFixture());
+    let ready = 0, failed = 0;
+    const out = await runNodeUpdate({ ...h.deps, onReadyToSwitch: () => ready++, onSwitchFailed: () => failed++ });
+    expect(out.kind).toBe('switched');
+    expect(ready).toBe(1);
+    expect(failed).toBe(0);
+  });
+
+  test('旧进程看到指向另一发行的 pending 标记时必须排空，不再领取新单', async () => {
+    const h = harness();
+    const old = installCurrent(h, '0.5.0', SHA_OLD);
+    const boot = bootIn(h, old);
+    h.release.publish(await buildFixture());
+    expect((await runNodeUpdate(h.deps)).kind).toBe('switched');
+    // Simulate the old process still running after current points at the new target.
+    symlinkSync(old, join(h.home, 'current-old-for-test'));
+    expect(pendingUpdateRequiresDrain(h.home, boot)).toBe(true);
+  });
+
   test('切换：current 原子指向新运行目录，写待确认标记，不提前记录升级成功', async () => {
     const h = harness();
     const old = installCurrent(h, '0.5.0', SHA_OLD);

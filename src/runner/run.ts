@@ -14,7 +14,7 @@ import { installZdot, userZshDir, externalPatterns } from './launch-env.ts';
 import { nativeEmployeeEnv } from './native-env.ts';
 import { employeeModelEnv } from './model-env.ts';
 import { writeAgentActivity } from './activity-store.ts';
-import { awaitingConfirmation, bootIsCurrent, confirmSwitch, readBootRelease, settlePending, type SettleDeps } from '../node-updater.ts';
+import { awaitingConfirmation, bootIsCurrent, confirmSwitch, pendingUpdateRequiresDrain, readBootRelease, settlePending, type SettleDeps } from '../node-updater.ts';
 import { nodeCloud } from '../node-update-sources.ts';
 import { startSelfUpdate } from './self-update.ts';
 import { startPreviewHost, type PreviewHost } from './preview-host.ts';
@@ -89,7 +89,9 @@ const confirmWatchdog = awaitingConfirm ? setTimeout(() => {
   process.exit(1);
 }, CONFIRM_WATCHDOG_MS) : undefined;
 let settleDeps: SettleDeps | undefined;
-let draining = installed && !bootIsCurrent(home, release);
+// A stale process must stop new claims as soon as a pending switch exists. The new boot
+// itself is not drained when the pending target matches its own release.
+let draining = installed && (!bootIsCurrent(home, release) || pendingUpdateRequiresDrain(home, release));
 let endService!: () => void;
 const serviceEnded = new Promise<void>(resolve => { endService = resolve; });
 const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId), host: hostId,
@@ -175,7 +177,7 @@ try {
   if (installed) {
     settleDeps = { home, cloud: nodeCloud(ctx.db, ctx.nodeId), now: () => new Date(), log: line => console.log(`[自更新] ${line}`) };
     const settled = await settlePending(settleDeps, release);
-    if (!bootIsCurrent(home, release)) draining = true;
+    draining = installed && (!bootIsCurrent(home, release) || pendingUpdateRequiresDrain(home, release));
     if (settled.kind !== 'confirming') {
       awaitingConfirm = false;
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
@@ -185,6 +187,8 @@ try {
   if (installed && process.env.SCK_SELF_UPDATE !== '0') {
     const db = ctx.db, nodeId = ctx.nodeId;
     stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, bootRelease: release, idle: runtimeIdle,
+      onReadyToSwitch: () => { draining = true; },
+      onSwitchFailed: () => { draining = false; },
       onSwitched: () => { draining = true; }, log: line => console.log(line) });
   }
   // 交付预览、老板接口与协调身份接口（18777/18778）：sck owner、sck coord、交付链接与公网隧道都指向这里。
