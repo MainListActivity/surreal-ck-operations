@@ -427,6 +427,61 @@ run('协调席可控新建：授权项目与显式岗位内建就绪普通工单
   expect(still).toHaveLength(1);
 });
 
+run('正式 MCP 的 code=true 仅授权项目可写，固定仓库并保留验收基线；撤权即时生效', async () => {
+  const creator = 'synthetic-code-coordinator';
+  const project = 'coordination_code_test';
+  const repo = '/fixture/coordination-authorized-repo';
+  const principal = { sub: creator, providers: ['company-coordinator'], enabled: true, label: '测试代码授权' };
+  const grant = { subject: creator, enabled: true, projects: [project, 'coordination_test'], tasks: [], roles: ['engineering', 'qa'] };
+  const gate = new RecordId('company_meta', 'acceptance_gate');
+  const priorGate = await company.db.select<Record<string, unknown>>(gate);
+  await company.db.query("UPSERT ONLY $p CONTENT { name: 'coordination_code_test', repo_path: $repo };",
+    { p: new RecordId('project', project), repo });
+  const input = { project, title: '合成窄代码工单', context: '仅验证项目绑定与有权代码工单的审计',
+    executorRole: 'engineering', reviewerRole: 'qa', requirement: '仅在任务分支修改一条合成文案',
+    acceptanceText: '真实自测报告与同 commit CI，交独立 QA', code: true, requestKey: crypto.randomUUID() };
+  const desk = new CoordinationDesk(company.db, creator);
+  try {
+    await mcpPrincipalUpsert(company.db, principal, grant);
+    await expect(desk.create(input)).rejects.toMatchObject({ code: 'forbidden' });
+    await mcpPrincipalUpsert(company.db, principal, { ...grant, codeProjects: [project] });
+    await company.db.query('UPSERT ONLY $gate SET enabled = false;', { gate });
+    await expect(desk.create(input)).rejects.toMatchObject({ code: 'not_configured' });
+    await company.db.query('UPSERT ONLY $gate SET enabled = true, enabled_at = time::now();', { gate });
+    await expect(desk.create({ ...input, requirement: undefined })).rejects.toMatchObject({ code: 'invalid' });
+    await expect(desk.create({ ...input, project: 'coordination_test' })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(desk.create({ ...input, reviewerRole: 'owner' })).rejects.toMatchObject({ code: 'forbidden' });
+    const bad = await mcp('coordination_create', { ...input, codeRepoPath: '/fixture/other-repo', kind: 'deploy' }, creator);
+    expect(bad.body.result.isError).toBe(true);
+    const result = await mcp('coordination_create', input, creator);
+    expect(result.body.result.isError).toBeUndefined();
+    expect(result.body.result.structuredContent).toMatchObject({ code: true, project, state: 'ready' });
+    const taskId = String(result.body.result.structuredContent?.taskId).replace(/^task:/, '');
+    const row = await company.db.select(new RecordId('task', taskId));
+    expect(row).toMatchObject({ kind: 'task', work_intent: { kind: 'code' }, code_repo_path: repo,
+      acceptance_legacy: false, acceptance_version: 1, acceptance_criteria: [
+        { id: 'AC-BASE-IMPL-1', kind: 'machine', required: true },
+        { id: 'AC-BASE-IMPL-2', kind: 'human', required: true },
+      ] });
+    expect((await desk.detail(taskId)).task).toMatchObject({ code: true, reviewerRole: 'qa' });
+    expect(await desk.create(input)).toMatchObject({ taskId, code: true });
+    await expect(desk.create({ ...input, code: false })).rejects.toMatchObject({ code: 'conflict' });
+    await mcpPrincipalUpsert(company.db, principal, grant);
+    await expect(desk.create(input)).rejects.toMatchObject({ code: 'forbidden' });
+    const readback = await desk.create({ ...input, code: false, requestKey: crypto.randomUUID() });
+    const ordinary = await company.db.select(new RecordId('task', String(readback.taskId)));
+    expect(readback).toMatchObject({ code: false, state: 'ready' });
+    expect(ordinary).toMatchObject({ kind: 'task', acceptance_legacy: true });
+  } finally {
+    if (priorGate) {
+      const { id: _, ...value } = priorGate;
+      await company.db.query('UPSERT ONLY $gate CONTENT $value;', { gate, value });
+    } else {
+      await company.db.query('DELETE ONLY $gate;', { gate });
+    }
+  }
+});
+
 run('协调派工：只对授权内 ready 工单推进版本并留痕，重放读回首次结果；非 ready 与范围外拒绝', async () => {
   const creator = 'synthetic-create-check';
   const make = new CoordinationDesk(company.db, creator);

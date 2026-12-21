@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecordId, type Surreal } from 'surrealdb';
 import { ROLES, type Role } from './contracts.ts';
 import { CompanyError } from './core-errors.ts';
+import { ACCEPTANCE_CRITERIA_VERSION, baselineAcceptanceCriteria } from './acceptance.ts';
 import { isoDateTimeOf } from './iso-time.ts';
 import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
 import { redactText } from './ops/redact.ts';
@@ -14,6 +15,8 @@ export interface CoordinationGrant {
   projects: string[];
   tasks: string[];
   roles: string[];
+  /** Owner-assigned subset of projects; omitted on older grants and denied by default. */
+  codeProjects?: string[];
 }
 export interface CoordinationTask {
   id: string;
@@ -562,7 +565,12 @@ export function parseCoordinationGrant(input: Record<string, unknown>): Coordina
     projects: list('projects'), tasks: list('tasks'), roles: list('roles') };
   if (!grant.projects.length && !grant.tasks.length) throw new CompanyError('invalid', '必须显式指定项目或任务范围');
   if (!grant.roles.length) throw new CompanyError('invalid', '必须显式指定岗位范围');
-  return grant;
+  const codeProjects = input.codeProjects === undefined ? [] : list('codeProjects');
+  if (codeProjects.some(project => !grant.projects.includes(project)) ||
+      (codeProjects.length > 0 && (!grant.roles.includes('engineering') || !grant.roles.includes('qa')))) {
+    throw new CompanyError('invalid', 'codeProjects 必须为授权项目的子集，且显式授权 engineering 和 qa');
+  }
+  return codeProjects.length ? { ...grant, codeProjects } : grant;
 }
 
 /** 在事务内重读授权，同时写 fence 形成与撤销的读写冲突；不允许先验权、后无条件写。 */
@@ -616,6 +624,8 @@ export class CoordinationDesk {
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       if (/coordination model limit unverified/.test(message)) throw new CompanyError('forbidden', MODEL_LIMIT_REFUSED);
+      if (/coordination code forbidden/.test(message)) throw new CompanyError('forbidden', '该项目未授权协调席创建可写代码工单');
+      if (/coordination code unconfigured/.test(message)) throw new CompanyError('not_configured', '代码工单需要项目已绑定代码仓库并启用既有代码验收门禁');
       if (/coordination forbidden|reserved boundary/.test(message)) throw new CompanyError('forbidden', '超出协调授权或属于保留决策边界');
       if (/coordination .*conflict|transaction conflict|already exists/i.test(message)) throw new CompanyError('conflict', '席位、任务或幂等键已更新；请重读后重试');
       throw error;
@@ -744,8 +754,9 @@ export class CoordinationDesk {
   }
 
   /**
-   * 新建就绪工单（协调身份的最窄项目级提交）：只在授权项目与显式岗位内建一张普通工单
-   * （kind='task'，非代码写入工作意向 → 无代码交付验收基线）。老板复核、发布/部署/门禁类与老板专属字段一律不在本动作内。
+   * 新建就绪工单：只在授权项目与显式岗位内建 kind='task'。默认不授予代码写权。
+   * code=true 另需老板明确授予 codeProjects，只能使用项目绑定的仓库和现有任务分支/独立验收。
+   * 不授予老板复核、发布、部署、门禁变更或自定义仓库。
    * 与 requestKey 绑定：同键同内容重放返回首次结果，同键异内容冲突；任务 audit 写 coordination_create。
    */
   async create(input: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -758,11 +769,19 @@ export class CoordinationDesk {
     if (!g.roles.includes(executorRole) || !g.roles.includes(reviewerRole)) {
       throw new CompanyError('forbidden', '岗位不在协调授权范围');
     }
+    if (input.code !== undefined && typeof input.code !== 'boolean') throw new CompanyError('invalid', 'code 必须为布尔值');
+    const code = input.code === true;
+    if (code && (!(g.codeProjects ?? []).includes(project) || executorRole !== 'engineering' || reviewerRole !== 'qa')) {
+      throw new CompanyError('forbidden', '代码工单仅限显式授权项目的 engineering 执行、独立 qa 复核');
+    }
     const title = safe(input.title, 'title', 200);
     if (title.length < 3) throw new CompanyError('invalid', 'title 无效');
     const context = safe(input.context, 'context', 20000);
     const requirement = input.requirement === undefined ? undefined : safe(input.requirement, 'requirement', 20000);
     const acceptanceText = input.acceptanceText === undefined ? undefined : safe(input.acceptanceText, 'acceptanceText', 20000);
+    if (code && (!requirement?.trim() || !acceptanceText?.trim())) {
+      throw new CompanyError('invalid', '代码工单必须说明改动范围与可复核自测标准');
+    }
     const tag = input.tag === undefined ? undefined : key(input.tag, 'tag');
     const explicitExperimentTag = input.experimentTag === undefined ? undefined : key(input.experimentTag, 'experimentTag');
     // Older coordinator connector schemas only expose tag. Preserve it as an experiment tag,
@@ -783,11 +802,15 @@ export class CoordinationDesk {
     }
     const requestKey = key(input.requestKey, 'requestKey');
     const digest = hash({ project, title, context, executorRole, reviewerRole, requirement, acceptanceText, tag,
-      experimentTag, baselineTaskId, contextPackBaselineHash });
+      experimentTag, baselineTaskId, contextPackBaselineHash, ...(code ? { code } : {}) });
     const receipt = coordinationRecord('create', hash([this.subject, requestKey]));
     const task = new RecordId('task', randomUUID());
     const result = await this.run(`BEGIN;
       ${GRANT}
+      IF $project_id NOT IN $g.projects OR $executor_role NOT IN $g.roles OR $reviewer_role NOT IN $g.roles {
+        THROW 'coordination forbidden'
+      };
+      IF $code AND $project_id NOT IN ($g.codeProjects ?? []) { THROW 'coordination code forbidden' };
       LET $prior = SELECT * FROM ONLY $receipt;
       IF $prior != NONE {
         IF $prior.digest != $digest { THROW 'coordination idempotency conflict' };
@@ -795,23 +818,32 @@ export class CoordinationDesk {
       } ELSE {
         LET $p = SELECT * FROM ONLY $project_record;
         IF $p = NONE { THROW 'coordination forbidden' };
+        IF $code {
+          LET $protected = SELECT id FROM protected_command WHERE owner_only = true AND
+            command IN ['coordination_create', 'coordination.*', '*'] LIMIT 1;
+          IF array::len($protected) > 0 { THROW 'coordination reserved boundary' };
+          LET $gate = SELECT enabled FROM ONLY company_meta:acceptance_gate;
+          IF $gate.enabled != true OR !string::starts_with($p.repo_path ?? '', '/') { THROW 'coordination code unconfigured' };
+        };
         CREATE ONLY $task CONTENT {
           title: $title, context: $context, executor_role: $executor_role, reviewer_role: $reviewer_role,
           project: $project_record, tag: $tag, experiment_tag: $experiment_tag,
           requirement: $requirement, acceptance_text: $acceptance_text,
+          work_intent: $work_intent, code_repo_path: IF $code THEN $p.repo_path ELSE NONE END,
           state: 'ready', version: 1, fence: 0, kind: 'task', created_at: time::now(),
           context_pack_hash: $context_pack_hash, context_pack_baseline_hash: $context_pack_baseline_hash,
           context_pack_baseline_task: $baseline_task_record,
           submitted_by: NONE, current_employee: NONE, previous_employee: NONE, handover: NONE,
           delivery_id: NONE, lease_expires_at: NONE, resume_role: NONE, resume_state: 'ready', blocked_to: NONE,
-          acceptance_legacy: true, acceptance_head: NONE, acceptance_attempt: 0
+          acceptance_legacy: $code != true, acceptance_criteria: $criteria, acceptance_version: $criteria_version,
+          acceptance_head: NONE, acceptance_attempt: 0
         };
         CREATE audit CONTENT { task: $task, actor: $subject, action: 'coordination_create',
           evidence: $evidence, version: 1, at: time::now() };
         LET $created = CREATE ONLY $receipt CONTENT { kind: 'coordination_create', task: $task, subject: $subject,
           digest: $digest, at: time::now(),
           result: { taskId: record::id($task), project: $project_id, executorRole: $executor_role,
-            reviewerRole: $reviewer_role, state: 'ready', version: 1, context_pack_hash: $context_pack_hash,
+            reviewerRole: $reviewer_role, code: $code, state: 'ready', version: 1, context_pack_hash: $context_pack_hash,
             context_pack_baseline_hash: $context_pack_baseline_hash,
             context_pack_match: $context_pack_hash = $context_pack_baseline_hash,
             experimentTag: $experiment_tag,
@@ -821,9 +853,11 @@ export class CoordinationDesk {
       COMMIT;`, {
       task, project_record: new RecordId('project', project), project_id: project,
       executor_role: executorRole, reviewer_role: reviewerRole, title, context, requirement, acceptance_text: acceptanceText,
+      code, work_intent: code ? { kind: 'code' } : undefined, criteria: code ? baselineAcceptanceCriteria('implement') : undefined,
+      criteria_version: code ? ACCEPTANCE_CRITERIA_VERSION : undefined,
       tag, experiment_tag: experimentTag, baseline_task_record: baselineTaskId ? new RecordId('task', baselineTaskId) : null,
       digest, receipt, context_pack_hash: contextPackHash, context_pack_baseline_hash: contextPackBaselineHash,
-      evidence: `协调席 ${this.subject} 新建工单：${title}`,
+      evidence: `协调席 ${this.subject} 在 ${project} 新建${code ? '代码工单（工程执行 / 独立 QA）' : '工单'}：${title}`,
     });
     return (result.result ?? {}) as Record<string, unknown>;
   }
@@ -958,6 +992,7 @@ export class CoordinationDesk {
       task: {
         id: recordText(row.id), title: String(row.title ?? ''), state: String(row.state ?? ''), version: Number(row.version),
         project: keyOf(row.project), executorRole: String(row.executor_role ?? ''), reviewerRole: String(row.reviewer_role ?? ''),
+        code: (row.work_intent as { kind?: string } | undefined)?.kind === 'code',
         currentEmployee: keyOf(row.current_employee) ?? null,
         leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null,
         submittedBy: keyOf(row.submitted_by) ?? null, acceptedBy: keyOf(row.accepted_by) ?? null,
