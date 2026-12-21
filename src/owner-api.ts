@@ -120,9 +120,9 @@ async function editRenderedMessage(ctx: OwnerApiContext,
  * 收回租约，并给持有它的员工记一个“停掉会话”的请求：老板端碰不到执行端的进程，执行端按独立计时器（15 秒）读到请求后停掉正在跑的会话
  *（runner/dispatch.ts 的 stopRequested）。不记这个请求的话，租约收回了，会话还会跑到自己结束。
  */
-async function stopTask(ctx: OwnerApiContext, db: import('surrealdb').Surreal, taskId: string, note: string, actor: string): Promise<{ ok: boolean; employee?: string }> {
+async function stopTask(ctx: OwnerApiContext, db: import('surrealdb').Surreal, taskId: string, note: string, actor: string): Promise<{ ok: boolean; employee?: string; neverStarted?: true }> {
   const result = await ctx.workforce.revokeTaskLease(taskId, note, '【交接包】老板终止了上一棒的在途执行。', actor);
-  if (result.ok && result.employee) {
+  if (result.ok && result.employee && !result.neverStarted) {
     await db.query('UPDATE $employee SET stop_requested = { task: $task, at: time::now() };', { employee: new RecordId('employee', result.employee), task: taskId })
       .catch(error => console.warn(`stop request not recorded for ${result.employee}: ${(error as Error).message}`));
   }

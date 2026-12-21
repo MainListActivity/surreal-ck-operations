@@ -10,6 +10,8 @@ import { CompanyDatabase } from '../src/database.ts';
 import { Workforce } from '../src/workforce.ts';
 import { SurrealCompanyCore } from '../src/core.ts';
 import { LocalEnrollmentAdmin } from '../src/enrollment.ts';
+import { OwnerDesk } from '../src/owner.ts';
+import { ownerApi } from '../src/owner-api.ts';
 // Surreal QueryPromise is lazy. Call .then before Bun's .rejects so its native Promise inspection cannot leave the query undispatched.
 const run = process.env.RUN_SCK_CHANNEL_FORK_TESTS === '1' ? test : test.skip;
 
@@ -513,4 +515,113 @@ run('激活拒绝的 CAS 边界：result_confirmed 的 attempt 拒绝且屏障�
     await expect(w.wf.rejectActivationAttempt(attempt, 'native-confirmed', 'synthetic')).rejects.toThrow();
     expect((await w.wf.pendingDispatchAttempts())[0]!.activation_state).toBe('calling');
   } finally { await w.db.close(); }
+}, 20000);
+
+/** Same task generation as production; deliberately keep a renewed future lease so the immutable reservation age controls. */
+async function agedNativeReservation(w: Awaited<ReturnType<typeof fixture>>,
+  options: { native?: boolean; acknowledge?: boolean; recent?: boolean } = {}) {
+  const id = await w.wf.beginDispatchAttempt({ ...w.input, request: randomUUID(), activationRequired: options.native !== false });
+  const attempt = new RecordId('dispatch_attempt', id), agent = 'native:fixture:' + randomUUID();
+  if (options.acknowledge !== false) await w.wf.acknowledgeDispatchAttempt(id, agent);
+  if (!options.recent) await w.db.db.query('UPDATE ONLY $attempt SET created_at = time::now() - 3d;', { attempt });
+  await w.db.db.query('UPDATE ONLY $task SET runtime_execution = $execution, lease_expires_at = time::unix(time::now()) + 600;', {
+    task: w.record, execution: { state: 'reserved', attempts: 0, turns: [], at: Date.now() - 3 * 86_400_000, delivery: w.claim.deliveryId },
+  });
+  return { id, attempt, agent };
+}
+
+for (const command of ['task.revoke', 'task.void'] as const) {
+  run('stale native reservation via owner API: ' + command + ' atomically clears only the same never-started reservation', async () => {
+    const w = await fixture();
+    try {
+      const r = await agedNativeReservation(w, { acknowledge: command === 'task.void' });
+      if (command === 'task.void') {
+        // The old recovery loop may bind the dormant session without calling activation.
+        await w.db.db.query('UPDATE ONLY employee:synthetic SET paseo_agent_id = $agent;', { agent: r.agent });
+      }
+      const owner = new OwnerDesk(w.db);
+      const core = Object.assign(w.core, { contributorDryRun: async () => { throw new Error('unexpected call in stale-reservation fixture'); } });
+      const ctx = { db: w.db, core, owner, workforce: w.wf, messages: new OutboundMessageStore(w.db.db), opsRepo: '/fixture' };
+      const outcome = await ownerApi(ctx, { command, taskId: w.task.id, note: '确认原生预留在激活前超期', idempotencyKey: 'fixture-reservation' }, 'test');
+      if (command === 'task.revoke') expect(outcome).toMatchObject({ ok: true, employee: 'synthetic', neverStarted: true });
+      const t = await w.db.db.select<Record<string, unknown>>(w.record);
+      const e = await w.db.db.select<Record<string, unknown>>(new RecordId('employee', 'synthetic'));
+      const m = await w.db.db.select<Record<string, unknown>>(new RecordId('outbound_message', 'fixture'));
+      const a = await w.db.db.select<Record<string, unknown>>(r.attempt);
+      expect(t?.state).toBe(command === 'task.revoke' ? 'ready' : 'void');
+      for (const row of [t, e, m]) expect(row?.dispatch_attempt ?? null).toBeNull();
+      expect(t?.current_employee ?? null).toBeNull();
+      expect(e?.active_task ?? null).toBeNull();
+      expect(e?.stop_requested ?? null).toBeNull(); // No spurious kill request.
+      expect(m).toMatchObject({ state: 'draft', body: 'fixture' });
+      expect(m?.dispatch_body ?? null).toBeNull();
+      expect(a).toMatchObject({ state: 'rejected', rejected_phase: 'reserved_expired' });
+      const [audit] = await w.db.db.query<[Array<{ action: string }>]>(
+        "SELECT action FROM audit WHERE task = $task AND action = 'dispatch_reservation_rejected';", { task: w.record });
+      expect(audit).toHaveLength(1);
+      await expect(w.wf.prepareDispatchActivation(r.id, r.agent)).rejects.toThrow();
+    } finally { await w.db.close(); }
+  }, 20000);
+}
+
+run('stale native reservation via scheduler releases without leaving a renewed lease', async () => {
+  const w = await fixture();
+  try {
+    const r = await agedNativeReservation(w);
+    expect(await w.wf.revokeLease(w.task.id, 'synthetic', 'wrong generation', 'fixture', 'dispatcher', randomUUID())).toBe(false);
+    expect(await w.wf.recoverDispatchBindings()).toEqual([]);
+    expect(await w.wf.pendingDispatchAttempts()).toEqual([]);
+    const t = await w.db.db.select<Record<string, unknown>>(w.record);
+    expect(t?.state).toBe('ready');
+    expect(t?.lease_expires_at ?? null).toBeNull();
+    expect(await w.db.db.select(r.attempt)).toMatchObject({ state: 'rejected', rejected_phase: 'reserved_expired' });
+  } finally { await w.db.close(); }
+}, 20000);
+
+for (const blocked of ['fresh', 'unknown external method', 'activation calling', 'activated', 'runtime evidence', 'expired activity receipt'] as const) {
+  run('stale native reservation safety refuses ' + blocked, async () => {
+    const w = await fixture();
+    try {
+      const r = await agedNativeReservation(w, { native: blocked !== 'unknown external method',
+        acknowledge: blocked !== 'unknown external method', recent: blocked === 'fresh' });
+      if (blocked === 'activation calling' || blocked === 'activated') {
+        await w.wf.prepareDispatchActivation(r.id, r.agent);
+        if (blocked === 'activated') await w.wf.confirmDispatchActivation(r.id, r.agent);
+      }
+      if (blocked === 'runtime evidence') await w.db.db.query("UPDATE ONLY $task SET runtime_execution.turn = 'observed-turn';", { task: w.record });
+      if (blocked === 'expired activity receipt') {
+        await w.db.db.query("CREATE agent_activity CONTENT { task: $task, employee: 'synthetic', agent: $agent, turn: 'observed-turn', expires_at: time::now() - 1h };", { task: w.record, agent: r.agent });
+      }
+      expect((await w.wf.revokeTaskLease(w.task.id, 'synthetic check', 'fixture', 'owner:test')).ok).toBe(false);
+      await expect(new OwnerDesk(w.db).retire({ taskId: w.task.id, note: 'synthetic check', source: 'owner:test', key: randomUUID() })).rejects.toThrow('dispatch outcome uncertain');
+      if (blocked === 'activated') {
+        // Known delivery is handled by the normal finalizer, not by the no-start rule.
+        expect(await w.db.db.select(r.attempt)).toMatchObject({ state: 'pending', activation_state: 'activated' });
+      } else {
+        await w.wf.recoverDispatchBindings();
+        expect(await w.db.db.select(r.attempt)).toMatchObject({ state: 'pending' });
+      }
+      const task = await w.db.db.select<Record<string, unknown>>(w.record);
+      expect(task).toMatchObject({ state: 'doing', current_employee: 'synthetic', dispatch_attempt: r.attempt });
+    } finally { await w.db.close(); }
+  }, 20000);
+}
+
+run('stale native reservation races native activation on a second connection under one fence', async () => {
+  const w = await fixture();
+  const second = new CompanyDatabase(w.config);
+  try {
+    await second.connect(); await second.useDatabase();
+    const r = await agedNativeReservation(w);
+    const [revoke, activate] = await Promise.allSettled([
+      w.wf.revokeLease(w.task.id, 'synthetic', 'expired reserve', 'fixture', 'dispatcher', r.id),
+      new Workforce(second).prepareDispatchActivation(r.id, r.agent),
+    ]);
+    const released = revoke.status === 'fulfilled' && revoke.value;
+    const activationRecorded = activate.status === 'fulfilled';
+    expect(released).not.toBe(activationRecorded);
+    expect(await w.db.db.select(r.attempt)).toMatchObject(released
+      ? { state: 'rejected', rejected_phase: 'reserved_expired' }
+      : { state: 'pending', activation_state: 'calling' });
+  } finally { await second.close(); await w.db.close(); }
 }, 20000);
