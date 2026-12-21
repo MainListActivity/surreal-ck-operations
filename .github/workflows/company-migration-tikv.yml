@@ -6,6 +6,7 @@ on:
       - 'scripts/ci/company-migration-tikv*'
       - 'scripts/ci/migration-timing*'
       - 'src/schema-migration.ts'
+      - 'src/schema-release-certifications.ts'
       - 'src/database.ts'
       - 'scripts/company-migrate.ts'
       - 'schema/**'

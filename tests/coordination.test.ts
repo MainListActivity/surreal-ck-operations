@@ -167,6 +167,17 @@ test('授权默认拒绝通配、空范围和非显式岗位', () => {
   expect(parseCoordinationGrant({ subject: 'dots', enabled: true, projects: ['p'], tasks: [], roles: ['engineering'] }).enabled).toBe(true);
 });
 
+test('协调代码写权默认拒绝，只能授权项目子集并保留独立 QA', () => {
+  const grant = { subject: 'code-coordinator', enabled: true, projects: ['alpha', 'read-only'],
+    tasks: [], roles: ['engineering', 'qa'] };
+  expect(parseCoordinationGrant(grant).codeProjects).toBeUndefined();
+  expect(parseCoordinationGrant({ ...grant, codeProjects: ['alpha', 'alpha'] }).codeProjects).toEqual(['alpha']);
+  for (const codeProjects of [true, null, ['*'], ['another']]) {
+    expect(() => parseCoordinationGrant({ ...grant, codeProjects })).toThrow();
+  }
+  expect(() => parseCoordinationGrant({ ...grant, roles: ['engineering'], codeProjects: ['alpha'] })).toThrow();
+});
+
 test('老板视图项目筛选：省略或 null 即全部项目；拒绝通配、空列表与非法标识', () => {
   expect(parseOwnerProjects(undefined)).toBeUndefined();
   expect(parseOwnerProjects(null)).toBeUndefined();

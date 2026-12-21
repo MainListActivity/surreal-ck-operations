@@ -203,7 +203,11 @@ describe('公司 MCP 工具', () => {
     const { db } = boundDb();
     const response = await handleCompanyMcp(authed(rpc('tools/list'), token), deps(db));
     expect(response.status).toBe(200);
-    const body = await response.json() as { result?: { tools?: Array<{ name: string }> } };
+    const body = await response.json() as { result?: { tools?: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown>; required?: string[] } }> } };
+    const create = body.result?.tools?.find(tool => tool.name === 'coordination_create')?.inputSchema;
+    expect(create?.properties?.code).toMatchObject({ type: 'boolean' });
+    expect(create?.required ?? []).not.toContain('code');
+    expect(create?.properties?.codeRepoPath).toBeUndefined();
     expect(body.result?.tools?.map((tool) => tool.name).sort()).toEqual(
       ['company_job', 'company_landscape', 'company_ops', 'task_accept', 'task_block', 'task_context', 'task_current', 'task_review', 'task_submit',
         'coordination_progress', 'coordination_seat', 'coordination_takeover', 'coordination_unblock', 'coordination_resolutions',

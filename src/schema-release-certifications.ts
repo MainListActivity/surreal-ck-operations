@@ -1,0 +1,66 @@
+// Append-only release metadata. The migration executor independently recomputes and checks its ordered plan.
+// Register a patch by adding its exact version. Never accept a version range or regenerate old digests.
+interface SchemaReleaseCertification {
+  readonly schema: 77 | 78;
+  readonly planSha256: string;
+}
+
+// Independently derived from the EXISTING, ordered nonfresh plan at 2450311a:
+// 73 checked-in .surql files (including the unrendered 055 template), 51 inline statements.
+// A release or plan change requires a newly reviewed upgrade policy, not an automatic re-pin.
+// 0.13.97 裁决：新增 077-feedback-triage-alert.surql（仅放宽 ops_alert.source 枚举）与其 schema_version 77
+// inline 登记，计划 126 个有序条目；哈希按与 0.13.96 相同的算法对完整有序计划独立复算后登记。
+export const CERTIFIED_01397_PLAN_SHA256 = '9e03db0993af5537e128ee00ab89830eb09621f8c8d692c0f63ef718de8e97e9';
+// 0.13.103 安全裁决（P0）：055 owner ACCESS 收紧为「签发方 + sub ∈ 老板名单」单行定义，
+// 新增 {{OWNER_SUBJECTS}} 动态占位（与 IdP 两项同例：替换值不入哈希）。模板本身变化，
+// 摘要按新版本单独登记、不动旧发布共用的 0.13.97 摘要；哈希按同一算法对完整有序计划独立复算。
+export const CERTIFIED_013103_PLAN_SHA256 = '92d78b8a45f39542573cad6cc68711145a00e8281f10dc27617ee6b106bea361';
+const SCHEMA_077_LEGACY: SchemaReleaseCertification = { schema: 77, planSha256: CERTIFIED_01397_PLAN_SHA256 };
+const SCHEMA_077_OWNER_ACCESS: SchemaReleaseCertification = { schema: 77, planSha256: CERTIFIED_013103_PLAN_SHA256 };
+const SCHEMA_078: SchemaReleaseCertification = { schema: 78, planSha256: '66e7cee9d8f4503954e2e4257446bfbe6f5d4be05d27c11363e33f3e2c86fda7' };
+
+const CERTIFICATIONS: Readonly<Record<string, SchemaReleaseCertification>> = {
+  '0.13.97': SCHEMA_077_LEGACY,
+  '0.13.98': SCHEMA_077_LEGACY,
+  '0.13.99': SCHEMA_077_LEGACY,
+  '0.13.100': SCHEMA_077_LEGACY,
+  '0.13.101': SCHEMA_077_LEGACY,
+  '0.13.102': SCHEMA_077_LEGACY,
+  '0.13.103': SCHEMA_077_OWNER_ACCESS,
+  '0.13.104': SCHEMA_078,
+  '0.13.105': SCHEMA_078,
+  '0.13.106': SCHEMA_078,
+  '0.13.107': SCHEMA_078,
+  '0.13.108': SCHEMA_078,
+  '0.13.109': SCHEMA_078,
+  '0.13.110': SCHEMA_078,
+  '0.13.111': SCHEMA_078,
+  '0.13.112': SCHEMA_078,
+  '0.13.113': SCHEMA_078,
+  '0.13.114': SCHEMA_078,
+  '0.13.115': SCHEMA_078,
+  '0.13.116': SCHEMA_078,
+  '0.13.117': SCHEMA_078,
+  '0.13.118': SCHEMA_078,
+  '0.13.119': SCHEMA_078,
+  '0.13.120': SCHEMA_078,
+  '0.13.121': SCHEMA_078,
+  '0.13.122': SCHEMA_078,
+  '0.13.123': SCHEMA_078,
+  '0.13.124': SCHEMA_078,
+  '0.13.125': SCHEMA_078,
+  '0.13.126': SCHEMA_078,
+  '0.13.127': SCHEMA_078,
+  '0.13.128': SCHEMA_078,
+  '0.13.129': SCHEMA_078,
+  '0.13.130': SCHEMA_078,
+  '0.13.131': SCHEMA_078,
+  '0.13.132': SCHEMA_078,
+  '0.13.133': SCHEMA_078,
+  '0.13.134': SCHEMA_078,
+  '0.13.135': SCHEMA_078,
+};
+
+export function schemaReleaseCertification(release: string): SchemaReleaseCertification | undefined {
+  return Object.hasOwn(CERTIFICATIONS, release) ? CERTIFICATIONS[release] : undefined;
+}
