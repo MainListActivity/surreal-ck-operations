@@ -4,6 +4,7 @@ import { parseWorkHours, type WorkHours } from './work-hours.ts';
 import { PROVIDER_FAILURE_WINDOW_SECONDS, type ProviderFailure } from './dispatcher/provider-failover.ts';
 import type { SchedulingFact, SchedulingDecision } from './dispatcher/scheduling.ts';
 import { dispatchFinalizationSql } from './dispatch-finalization.ts';
+import { rejectExpiredNativeReservationSql, reservedNativeDispatchExpiredSql } from './dispatch-reservation.ts';
 import { outboundRevisionSql } from './outbound-revision.ts';
 import { FaultStore } from './fault-store.ts';
 import { laneOf } from './lane-notes.ts';
@@ -689,15 +690,17 @@ export class Workforce {
 
   /** Chains with a Paseo container and nothing left to do. */
   async finishedChains(): Promise<ChainRoot[]> {
-    const [roots] = await this.db.query<[Array<{ id: RecordId; title?: string; paseo_workspaces: ChainWorkspace[] }>]>(
-      'SELECT id, title, paseo_workspaces FROM task WHERE paseo_workspaces != NONE;');
+    const [roots] = await this.readWithRunnerScopeRecovery(() =>
+      this.db.query<[Array<{ id: RecordId; title?: string; paseo_workspaces: ChainWorkspace[] }>]>(
+        'SELECT id, title, paseo_workspaces FROM task WHERE paseo_workspaces != NONE;'));
     const finished: ChainRoot[] = [];
     for (const root of roots ?? []) {
       let frontier = [root.id], open = false;
       const seen = new Set<string>();
       while (frontier.length && !open) {
-        const [rows] = await this.db.query<[Array<{ id: RecordId; state: string }>]>(
-          'SELECT id, state FROM task WHERE id IN $ids OR parent IN $ids;', { ids: frontier });
+        const [rows] = await this.readWithRunnerScopeRecovery(() =>
+          this.db.query<[Array<{ id: RecordId; state: string }>]>(
+            'SELECT id, state FROM task WHERE id IN $ids OR parent IN $ids;', { ids: frontier }));
         open = (rows ?? []).some(row => !['done', 'void'].includes(row.state));
         for (const row of frontier) seen.add(asId(row));
         frontier = (rows ?? []).map(row => row.id).filter(row => !seen.has(asId(row)));
@@ -980,17 +983,21 @@ export class Workforce {
       COMMIT;`, { attempt: id('dispatch_attempt', attempt), agent, reason: reason.slice(0, 500) });
   }
 
-  async pendingDispatchAttempts(): Promise<Array<{ id: string; employee: string; task?: string; kind: string; agent?: string; revision?: number; result_confirmed?: boolean; activationRequired?: boolean; activation_state?: string }>> {
-    const [rows] = await this.db.query<[Array<{ id: RecordId; employee: string; task?: string; kind: string; agent?: string; revision?: number; result_confirmed?: boolean; activationRequired?: boolean; activation_state?: string }>]>(
-      "SELECT * FROM dispatch_attempt WHERE state = 'pending';");
+  async pendingDispatchAttempts(): Promise<Array<{ id: string; employee: string; task?: string; kind: string; agent?: string; revision?: number; result_confirmed?: boolean; activationRequired?: boolean; activation_state?: string; stale_reservation?: boolean }>> {
+    const [rows] = await this.db.query<[Array<{ id: RecordId; employee: string; task?: string; kind: string; agent?: string; revision?: number; result_confirmed?: boolean; activationRequired?: boolean; activation_state?: string; stale_reservation?: boolean }>]>(
+      `SELECT *, ${reservedNativeDispatchExpiredSql} AS stale_reservation FROM dispatch_attempt WHERE state = 'pending';`);
     return rows.map(row => ({ ...row, id: asId(row.id) }));
   }
 
-  /** Restore only a known receipt under the same lease proof. Never sends or clears uncertainty. */
+  /** Restore a known receipt or reap a proven never-activated native reservation. Never resends or clears uncertainty. */
   async recoverDispatchBindings(): Promise<string[]> {
     const errors: string[] = [];
     for (const attempt of await this.pendingDispatchAttempts()) {
       try {
+        if (attempt.stale_reservation === true && attempt.kind === 'spawn' && attempt.activationRequired === true
+          && attempt.activation_state == null && !attempt.result_confirmed && attempt.task
+          && await this.revokeLease(attempt.task, attempt.employee, '原生预留在激活前超期',
+            '派工未越过原生激活边界，未投递执行上下文。', 'dispatcher', attempt.id)) continue;
         if (attempt.agent && (attempt.revision === 1 || attempt.result_confirmed) && (!attempt.activationRequired || attempt.activation_state === 'activated' || attempt.result_confirmed)) {
           await this.finishDispatchAttempt(attempt.id, attempt.agent);
           continue;
@@ -1263,19 +1270,29 @@ export class Workforce {
    * Revokes the holder's lease. Execution returns to ready (review stays review) with a handover flag.
    * The cleared delivery ID invalidates every later write from the old session; the next claim bumps the fence.
    */
-  async revokeLease(taskId: TaskId, employeeId: string, reason: string, handover: string, actor = 'dispatcher'): Promise<boolean> {
+  async revokeLease(taskId: TaskId, employeeId: string, reason: string, handover: string, actor = 'dispatcher',
+    expectedDispatchAttempt?: string): Promise<boolean> {
     const evidence = `原因：${reason}\n\n${handover}`.slice(0, 30000);
     const responses = await this.db.query<unknown[]>(`BEGIN;
       LET $t = SELECT * FROM ONLY $task;
       IF $t = NONE OR $t.current_employee != $employee { THROW 'lease changed' };
-      IF $t.dispatch_attempt != NONE { THROW 'dispatch outcome uncertain' };
+      IF $expected_attempt != NONE AND $t.dispatch_attempt != $expected_attempt { THROW 'dispatch recovery moved' };
+      IF $expected_attempt != NONE AND $runner != NONE {
+        LET $holder = SELECT * FROM ONLY type::record('employee', $employee);
+        IF $holder = NONE OR ($holder.runner_id != $runner AND !($legacy AND $holder.runner_id = NONE)) {
+          THROW 'dispatch recovery belongs to another runner'
+        };
+      };
+      ${rejectExpiredNativeReservationSql}
       LET $next = UPDATE ONLY $task SET
         state = IF $t.state = 'doing' THEN 'ready' ELSE $t.state END,
         current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE,
         handover = true, previous_employee = $employee, version = $t.version + 1 RETURN AFTER;
       UPDATE employee SET active_task = NONE WHERE active_task = $task;
       CREATE audit CONTENT { task: $task, actor: $actor, action: 'revoked', evidence: $evidence, version: $next.version, at: time::now(), delivery: $t.delivery_id };
-      COMMIT;`, { task: id('task', taskId), employee: employeeId, evidence, actor }).responses();
+      COMMIT;`, { task: id('task', taskId), employee: employeeId, evidence, actor,
+      expected_attempt: expectedDispatchAttempt ? id('dispatch_attempt', expectedDispatchAttempt) : undefined,
+      runner: this.runner?.id, legacy: this.runner?.adoptLegacy === true }).responses();
     return responses.every(r => r.success);
   }
 
@@ -1283,11 +1300,12 @@ export class Workforce {
    * 终止在途执行：撤掉当前持有人的租约（doing→ready），任务本身保留等下一位员工。
    * 老板侧「临时终止某个任务」的语义就是撤租约而不是作废——作废用 OwnerDesk.retire。
    */
-  async revokeTaskLease(taskId: TaskId, reason: string, handover: string, actor: string): Promise<{ ok: boolean; employee?: string }> {
-    const task = await this.db.select<{ current_employee?: string }>(id('task', taskId));
+  async revokeTaskLease(taskId: TaskId, reason: string, handover: string, actor: string): Promise<{ ok: boolean; employee?: string; neverStarted?: true }> {
+    const task = await this.db.select<{ current_employee?: string; dispatch_attempt?: RecordId }>(id('task', taskId));
     if (!task?.current_employee) return { ok: false };
-    const ok = await this.revokeLease(taskId, task.current_employee, reason, handover, actor);
-    return { ok, employee: ok ? task.current_employee : undefined };
+    const attempt = task.dispatch_attempt ? asId(task.dispatch_attempt) : undefined;
+    const ok = await this.revokeLease(taskId, task.current_employee, reason, handover, actor, attempt);
+    return { ok, employee: ok ? task.current_employee : undefined, ...(ok && attempt ? { neverStarted: true as const } : {}) };
   }
 
   

@@ -10,6 +10,7 @@ import type { DispatchVerdict } from './dispatcher/dispatch-blocked.ts';
 import { dispatchBlockedList } from './dispatcher/dispatch-list.ts';
 import { acceptanceError, acceptanceSubject, evaluateAcceptance, humanSignoffs, loadAcceptanceEvidence, loadAcceptanceGate, type AcceptanceTaskRow, type HumanSignoff } from './acceptance.ts';
 import { noticeRecordId, raiseOwnerNotice, resolveOwnerNotice } from './owner-notice.ts';
+import { rejectExpiredNativeReservationSql } from './dispatch-reservation.ts';
 
 export type OwnerCommandKind = 'approve' | 'reject' | 'reply' | 'direction' | 'instruct' | 'pause' | 'resume';
 export interface OwnerCommandRow {
@@ -248,8 +249,8 @@ export class OwnerDesk {
     const rows = await this.run(`BEGIN;
       LET $t = SELECT * FROM ONLY $task;
       IF $t = NONE { THROW 'task not found' };
-      IF $t.dispatch_attempt != NONE { THROW 'dispatch outcome uncertain' };
       IF $t.state IN ['done', 'void'] { THROW 'task is not awaiting: already terminal' };
+      ${rejectExpiredNativeReservationSql}
       LET $next = UPDATE ONLY $task SET state = 'void', blocked_to = NONE, resume_role = NONE, resume_state = NONE,
         current_employee = NONE, delivery_id = NONE, lease_expires_at = NONE, version = $t.version + 1 RETURN AFTER;
       FOR $cid IN $descendants {
