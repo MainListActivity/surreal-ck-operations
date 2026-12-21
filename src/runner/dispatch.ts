@@ -1,6 +1,6 @@
 import { scopedTick } from './tick-scope.ts';
 import { DispatchHealth } from './dispatch-health.ts';
-import { dispatchCause, dispatchCategory, publishRunnerAlert, type DispatchPhase, type DispatchFault } from './health-alert.ts';
+import { dispatchCause, dispatchCategory, publishRunnerAlert, runnerScopeRejected, type DispatchPhase, type DispatchFault } from './health-alert.ts';
 import { createHostSampler, writeHostTelemetry, writeRuntimeObservation, type DispatchTelemetry } from './telemetry.ts';
 import { writeAgentActivity, expireAgentActivity } from './activity-store.ts';
 import { paseoActivities } from './paseo-activity.ts';
@@ -575,12 +575,23 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           // resolved, stale idle sessions are retired, and new work spawns on it in the
           // same dispatch pass instead of lagging one poll behind. Quota runs without a
           // Paseo handle too: magpie is the source for the providers Paseo never lists.
+          const refreshFailed = (kind: 'quota' | 'model', error: unknown) => {
+            if (ctx.db.config.cloud && runnerScopeRejected(error)) {
+              // End this pass and let its existing backoff/reconnect own the recovery.
+              // Refresh from source next pass; do not replay this pass's side effects.
+              if (kind === 'quota') quotaRefreshedAt = 0;
+              else modelsRefreshedAt = 0;
+              console.warn(`${kind} refresh deferred: runner_scope_rejected`);
+              throw error;
+            }
+            console.warn(`${kind} refresh failed: ${(error as Error).message}`);
+          };
           if (Date.now() - quotaRefreshedAt > 300_000) {
-            await timing.measure("quota", () => refreshQuota(currentHost(), ctx)).catch((error) => console.warn(`quota refresh failed: ${(error as Error).message}`));
+            await timing.measure("quota", () => refreshQuota(currentHost(), ctx)).catch(error => refreshFailed('quota', error));
           }
           const paseoHandle = currentHost();
           if (paseoHandle && Date.now() - modelsRefreshedAt > 300_000) {
-            await timing.measure("models", () => refreshModels(paseoHandle, ctx)).catch((error) => console.warn(`model refresh failed: ${(error as Error).message}`));
+            await timing.measure("models", () => refreshModels(paseoHandle, ctx)).catch(error => refreshFailed('model', error));
           }
           if (Date.now() - gcRefreshedAt > GC_MS) {
             gcRefreshedAt = Date.now();

@@ -438,8 +438,22 @@ export class Workforce {
     return value;
   }
 
+  /** Only fixed SELECTs use this helper; never replay a lease, approval or dispatch write. */
+  private async readWithRunnerScopeRecovery<T>(read: () => PromiseLike<T>): Promise<T> {
+    const recover = this.runner && this.database.runnerScopeRecovery?.();
+    try {
+      return await read();
+    } catch (error) {
+      const assertReady = await recover?.(error);
+      if (!assertReady) throw error;
+      assertReady();
+      return await read();
+    }
+  }
+
   async config(): Promise<CompanyConfig> {
-    const row = await this.db.select<Partial<Record<string, unknown>>>(new RecordId('company_meta', 'config'));
+    const row = await this.readWithRunnerScopeRecovery(() =>
+      this.db.select<Partial<Record<string, unknown>>>(new RecordId('company_meta', 'config')));
     const pick = <K extends keyof CompanyConfig>(key: K, snake: string) =>
       (row?.[snake] ?? row?.[key] ?? DEFAULT_CONFIG[key]) as CompanyConfig[K];
     return {
@@ -1084,6 +1098,7 @@ export class Workforce {
     // Queue metadata only. Claim reads the actual task separately; never send a
     // schemaless task's prose/evidence over the runner connection on every pass.
     const recover = this.runner && this.database.runnerQueueRecovery?.();
+    const recoverScope = this.runner && this.database.runnerScopeRecovery?.();
     const read = async () => this.db.query<[TaskRow[]]>(
       `SELECT id, title, state, version, executor_role, reviewer_role, discipline, kind, type,
               current_employee, submitted_by, previous_employee, dispatch_blocked_phase, dispatch_blocked_since,
@@ -1095,6 +1110,11 @@ export class Workforce {
     // Only the fixed SELECT above is replayable. Keep route, lease and provider
     // operations outside this catch. Worst case: 15s + (15s + 10s) + 15s.
     const [rows] = await read().catch(async error => {
+      const scopeReady = await recoverScope?.(error);
+      if (scopeReady) {
+        scopeReady();
+        return await read();
+      }
       const retry = recover?.(error);
       if (!retry) throw error;
       let outcome = 'failed';
@@ -1151,9 +1171,10 @@ export class Workforce {
    * `hands` = execute claimants that never submitted (demoted weight, still eligible).
    */
   async contributors(taskId: TaskId): Promise<{ excluded: string[]; hands: string[]; checkedAt?: string }> {
-    const [rows] = await this.db.query<[Array<{ actor?: RecordId | string; action: string }>]>(
-      `SELECT actor, action FROM audit WHERE task = $task AND action IN ['submit', 'claim', 'owner_submit'];`,
-      { task: id('task', taskId) });
+    const [rows] = await this.readWithRunnerScopeRecovery(() =>
+      this.db.query<[Array<{ actor?: RecordId | string; action: string }>]>(
+        `SELECT actor, action FROM audit WHERE task = $task AND action IN ['submit', 'claim', 'owner_submit'];`,
+        { task: id('task', taskId) }).retry(false));
     const excluded = new Set<string>();
     const hands = new Set<string>();
     for (const row of rows ?? []) {

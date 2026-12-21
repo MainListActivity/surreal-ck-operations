@@ -4,7 +4,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Surreal } from 'surrealdb';
 import { connectDb, openDb, queryDb, useDb, type DbTarget } from '../src/db-connection.ts';
-import { cloudSocketOptions, probeRunnerScope, runSchemaQuery } from '../src/database.ts';
+import { CompanyDatabase, cloudSessionRenewAt, cloudSocketOptions, probeRunnerScope, runSchemaQuery } from '../src/database.ts';
+import { dispatchCategory, runnerScopeRejected } from '../src/runner/health-alert.ts';
 
 setDefaultTimeout(60000);
 
@@ -127,6 +128,85 @@ test('cloud runner scope probe accepts only one true and never retries a failed 
     else await expect(probed).rejects.toThrow('db probe scope mismatch');
     expect(calls).toBe(1);
   }
+});
+
+test('runner rotation honors the database scope deadline as well as JWT expiry', () => {
+  const start = 1_000_000;
+  expect(cloudSessionRenewAt('runner', start, start + 60 * 60_000, 60_000)).toBe(start + 14 * 60_000);
+  expect(cloudSessionRenewAt('runner', start, start + 120_000, 60_000)).toBe(start + 60_000);
+  expect(cloudSessionRenewAt('runner', start, undefined, 60_000)).toBe(start + 14 * 60_000);
+  expect(cloudSessionRenewAt('migrator', start, start + 60 * 60_000, 60_000)).toBe(start + 59 * 60_000);
+  expect(cloudSessionRenewAt('migrator', start, undefined, 60_000)).toBeUndefined();
+});
+
+test('cloud replacement orders authenticate and use with the SDK auto-reconnect disabled', async () => {
+  const { client, calls } = fakeClient();
+  await openDb(client, target({ kind: 'token', getToken: async () => 'fixture-token' }), { reconnect: false });
+  expect(calls).toEqual([
+    { method: 'connect', args: ['ws://127.0.0.1:1/rpc', { reconnect: false }] },
+    { method: 'authenticate', args: ['fixture-token'] },
+    { method: 'use', args: [{ namespace: 'company_ns', database: 'control_plane' }] },
+  ]);
+});
+
+test('scope rejection only matches known session errors and is sanitized in dispatch diagnostics', () => {
+  expect(runnerScopeRejected(new Error('Method not allowed'))).toBe(true);
+  expect(runnerScopeRejected(new Error('The session has expired'))).toBe(true);
+  expect(dispatchCategory(new Error('Method not allowed'))).toBe('authorization');
+  for (const error of [new Error('Permission denied'), new Error('Syntax: Method not allowed'), 'Method not allowed']) {
+    expect(runnerScopeRejected(error)).toBe(false);
+  }
+});
+
+function scopeRecoveryFixture(healthy: boolean) {
+  const db = new CompanyDatabase({
+    url: 'ws://127.0.0.1:1/rpc', namespace: 'company_ns', database: 'control_plane', rootUser: '', rootPassword: '',
+    cloud: { idpIssuer: 'http://127.0.0.1:1', runnerClientId: 'fixture',
+      runnerClientSecretFile: '/unused-fixture-secret' },
+  });
+  const state = db as unknown as { session: Surreal; rebuild(): Promise<void> };
+  let probes = 0, rebuilds = 0;
+  state.session = {
+    query: () => ({ retry: () => ({ signal: async () => {
+      probes++;
+      if (!healthy) throw new Error('Method not allowed');
+      return [true];
+    } }) }),
+    close: async () => {},
+  } as unknown as Surreal;
+  state.rebuild = async () => {
+    rebuilds++;
+    state.session = { close: async () => {} } as unknown as Surreal;
+  };
+  return { db, state, counts: () => [probes, rebuilds] };
+}
+
+test('the affected reads share one verified session replacement and fence changed generations', async () => {
+  const { db, state, counts } = scopeRecoveryFixture(false);
+  try {
+    const denied = new Error('Method not allowed');
+    const a = db.runnerScopeRecovery()!;
+    const b = db.runnerScopeRecovery()!;
+    const [readyA, readyB] = await Promise.all([a(denied), b(denied)]);
+    expect(counts()).toEqual([1, 1]);
+    expect(typeof readyA).toBe('function');
+    expect(typeof readyB).toBe('function');
+    readyA!();
+    readyB!();
+    state.session = { close: async () => {} } as unknown as Surreal;
+    expect(readyA!).toThrow('runner read session changed');
+  } finally { await db.close(); }
+});
+
+test('a real denial is not retried when the current scope still passes its own probe', async () => {
+  const { db, counts } = scopeRecoveryFixture(true);
+  try {
+    const recover = db.runnerScopeRecovery()!;
+    expect(await recover(new Error('Permission denied'))).toBeUndefined();
+    expect(counts()).toEqual([0, 0]);
+    expect(await recover(new Error('Method not allowed'))).toBeUndefined();
+    expect(counts()).toEqual([1, 0]);
+  } finally { await db.close(); }
 });
 
 // ---- Real server: an isolated fork on a private RocksDB store, like the other fork tests ----

@@ -1,4 +1,4 @@
-import { dispatchCategory, dispatchCause } from './runner/health-alert.ts';
+import { dispatchCategory, dispatchCause, runnerScopeRejected } from './runner/health-alert.ts';
 import { inTick, RPC_MS, takeQueueRecovery } from './runner/tick-scope.ts';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -282,6 +282,9 @@ const BUILD_REUSE_PROBE_MS = 2_000;
 
 /** 云端会话的令牌到期前多久换新会话（续期即重连）。 */
 const RENEW_BEFORE_MS = 60_000;
+// The runner ACCESS in schema/055 caps the database session at 15 minutes independently
+// of JWT exp. Leave time to authenticate, select scope and rebind before that cap.
+const RUNNER_SCOPE_REFRESH_MS = 14 * 60_000;
 /** 续期定时器的最短延迟，防止令牌寿命过短时空转。 */
 const MIN_RENEW_MS = 1_000;
 /** 断线重连的指数退避起点与上限。 */
@@ -300,6 +303,13 @@ export type SessionBinder = (client: Surreal) => Promise<() => Promise<void>>;
 
 /** 云端身份：runner 为执行端（默认）；migrator 只供 company-migrate 应用结构。 */
 export type CloudRole = 'runner' | 'migrator';
+
+export function cloudSessionRenewAt(role: CloudRole, openedAt: number, expiresAt: number | undefined, renewBeforeMs: number): number | undefined {
+  const tokenRenewAt = expiresAt === undefined ? Infinity : expiresAt - renewBeforeMs;
+  const scopeRenewAt = role === 'runner' ? openedAt + RUNNER_SCOPE_REFRESH_MS : Infinity;
+  const due = Math.min(tokenRenewAt, scopeRenewAt);
+  return Number.isFinite(due) ? due : undefined;
+}
 
 // Keep the SDK's 30s ping. Its default 10s pong deadline could otherwise
 // tear down a runner socket before a 15s dispatch RPC gets its own answer.
@@ -328,6 +338,7 @@ export interface CompanyDatabaseOptions {
 /** 云端的一条会话：客户端、本会话所用令牌的到期时间、在它上面绑定的订阅，以及断线监听的取消函数。 */
 interface CloudSession {
   client: Surreal;
+  openedAt: number;
   expiresAt: number | undefined;
   /** 断线后置位：绑定期间或采用前断开，这个会话就不能用。 */
   broken: boolean;
@@ -558,6 +569,24 @@ export class CompanyDatabase {
     };
   }
 
+  /** Capture a generation for a fixed, read-only runner query. The caller can retry its read
+   * once only after a replacement has authenticated, selected and proved the configured scope. */
+  runnerScopeRecovery() {
+    if (!this.config.cloud || this.role !== 'runner' || this.closing) return;
+    const original = this.session;
+    return async (error: unknown): Promise<(() => void) | undefined> => {
+      if (!runnerScopeRejected(error) || this.closing) return;
+      // The keepalive and all concurrent callers share this proof/reconnect. If the old scope
+      // still works, surface the original denial instead of treating it as recoverable.
+      if (this.session === original) await this.ensureConnected();
+      const ready = this.session;
+      if (ready === original || this.closing || this.current?.broken) return;
+      return () => {
+        if (this.closing || this.session !== ready || this.current?.broken) throw new Error('runner read session changed');
+      };
+    };
+  }
+
   /** 建立新会话并换上：先在新会话上完成全部绑定，成功后才替换旧会话，旧会话延后关闭。同一时间只有一次重建在跑。 */
   private rebuild(): Promise<void> {
     this.rebuilding ??= this.rebuildNow().finally(() => {
@@ -569,6 +598,7 @@ export class CompanyDatabase {
   private async rebuildNow(): Promise<void> {
     if (this.closing) throw new Error('数据库连接已关闭');
     const client = new Surreal(cloudSocketOptions(this.role));
+    const openedAt = Date.now();
     let expiresAt: number | undefined;
     // 关闭 SDK 自动重连：断线立即发出 'disconnected'，由 onDisconnected 的退避重建接管（SDK 重连不会恢复 ns/db/登录）。
     const opening = openDb(client, this.cloudTarget(issued => {
@@ -581,10 +611,13 @@ export class CompanyDatabase {
       void opening.catch(() => undefined).then(() => CompanyDatabase.closeClient(client));
       throw error;
     }
-    const session: CloudSession = { client, expiresAt, broken: false, bound: new Map(), unwatch: () => undefined };
+    const session: CloudSession = { client, openedAt, expiresAt, broken: false, bound: new Map(), unwatch: () => undefined };
     // SDK 断线后不替我们恢复 ns/db/登录状态，所以断线即作废这个会话（见 onDisconnected）。
     session.unwatch = client.subscribe('disconnected', () => this.onDisconnected(session));
     try {
+      // openDb completes authenticate then use. Do not publish a runner session on
+      // transport success alone; verify its identity's database scope before any reuse.
+      if (this.role === 'runner') await probeRunnerScope(client, this.config);
       // 逐个绑定，直到没有遗漏：绑定期间新登记的绑定也在这里补上。
       for (let next = this.unbound(session); next; next = this.unbound(session)) {
         const teardown = await CompanyDatabase.withTimeout(next(client), BIND_TIMEOUT_MS, 'session bind');
@@ -604,6 +637,7 @@ export class CompanyDatabase {
     this.current = session;
     this.session = client;
     this.scheduleRenew(session);
+    if (this.role === 'runner') this.ensureKeepalive();
     if (previous) void this.retire(previous);
   }
 
@@ -641,8 +675,10 @@ export class CompanyDatabase {
   private scheduleRenew(session: CloudSession): void {
     clearTimeout(this.renewTimer);
     this.renewTimer = undefined;
-    if (session.expiresAt === undefined || this.closing) return;
-    const delay = Math.max(MIN_RENEW_MS, session.expiresAt - Date.now() - this.renewBeforeMs);
+    if (this.closing) return;
+    const due = cloudSessionRenewAt(this.role, session.openedAt, session.expiresAt, this.renewBeforeMs);
+    if (due === undefined) return;
+    const delay = Math.max(MIN_RENEW_MS, due - Date.now());
     this.renewTimer = setTimeout(() => {
       this.renewTimer = undefined;
       void this.refresh();
