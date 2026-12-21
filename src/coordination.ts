@@ -785,8 +785,9 @@ export class CoordinationDesk {
       (!g.tasks.includes(String(task.id)) && !g.projects.includes(keyOf(row.project) ?? ''))) {
       throw new CompanyError('forbidden', '任务不在协调范围');
     }
-    const [reports, evidence, costRows, resolutionRows] = await this.db.query<[
-      Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>
+    const [reports, evidence, costRows, resolutionRows, historyRows] = await this.db.query<[
+      Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>,
+      Array<Record<string, unknown>>, Array<Record<string, unknown>>
     ]>(`
       SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
         FROM audit WHERE task = $task AND action IN ['submit', 'checkpoint', 'block'] ORDER BY at DESC LIMIT 20;
@@ -795,6 +796,7 @@ export class CoordinationDesk {
         FROM acceptance_evidence WHERE task = $task ORDER BY at DESC LIMIT 50;
       SELECT cost FROM task_cost WHERE task = $task LIMIT 1;
       SELECT reason FROM company_meta WHERE kind = 'coordination_resolution' AND task = $task ORDER BY at;
+      SELECT action FROM audit WHERE task = $task AND action IN ['return', 'block'];
     `, { task });
     return {
       task: {
@@ -807,7 +809,8 @@ export class CoordinationDesk {
         elapsed_seconds: costRows?.[0]?.cost && typeof costRows[0].cost === 'object'
           && typeof (costRows[0].cost as Record<string, unknown>).elapsedSeconds === 'number'
           ? (costRows[0].cost as Record<string, unknown>).elapsedSeconds : null,
-        rework_count: 0, blocked_count: reports?.filter(item => item.action === 'block').length ?? 0,
+        rework_count: historyRows?.filter(item => item.action === 'return').length ?? 0,
+        blocked_count: historyRows?.filter(item => item.action === 'block').length ?? 0,
         block_reasons: Object.fromEntries((resolutionRows ?? []).map(item => [String(item.reason ?? 'unknown'),
           (resolutionRows ?? []).filter(other => String(other.reason ?? 'unknown') === String(item.reason ?? 'unknown')).length])),
         context_pack_hash: typeof row.context_pack_hash === 'string'
