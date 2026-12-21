@@ -1,11 +1,11 @@
 {
-  "version": "0.13.131",
-  "title": "原生回合成本结算与悬空租约自愈",
+  "version": "0.13.132",
+  "title": "持久排空与幽灵租约自愈",
   "changes": [
-    "原生员工回合进入 review/done 后及时结算 task_cost，区分未结算与 Magpie 未覆盖，不把空响应伪装为零成本。",
-    "确认 spawn 未绑定运行端且宽限期内无 turn 时自动回收悬空租约；有活动/未知运行状态仍保留 stop-proof 保护。",
-    "现有 coordination_progress 节点投影暴露资源闸门的实测内存/磁盘水位及配置下限。",
-    "沿用既有 task_cost、lease、MCP 工具与 schema 078，不放宽协调主体 QA 权限。"
+    "将待切版本的 drain 状态持久写入既有 company_meta，并在心跳与 coordination_progress 暴露 drain、阻塞会话/任务及版本信息。",
+    "排空状态跨 tick 与进程重启保持：停止新认领与 QA 复核派工，在途租约仍按原规则完成。",
+    "无员工绑定且无活动心跳的幽灵租约超过宽限期自动回收；有真实 turn/activity 或不可读状态继续保守保留。",
+    "沿用既有 lease、activity、MCP 工具与 schema 078，不新增碎工具、不放宽 QA 权限。"
   ],
   "impact": [
     "沿用 schema 078，不新增表或工具；只扩展既有自更新与协调投影。",
@@ -13,6 +13,6 @@
     "活动时间和计数来自既有 agent_activity，不读取员工正文或调试会话。",
     "不改变租约、派工、验收、权限或老板边界。"
   ],
-  "migration": "沿用 schema 078；发布后用正式 MCP 实测 task_cost、悬空租约回收与资源闸门投影。",
+  "migration": "沿用 schema 078；发布后用正式 MCP 实测持久 drain、ghost lease 回收与节点投影。",
   "rollback": "如需回退，使用兼容 schema 078 且已核验的上一实际发行包 v0.13.129；现有任务事实保持不变。"
 }
