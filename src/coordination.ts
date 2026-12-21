@@ -103,6 +103,13 @@ export interface CoordinationRow extends Omit<CoordinationTask, 'progressAt' | '
   context_pack_baseline_hash: string | null;
   context_pack_match: boolean | null;
 }
+export interface CoordinationResourceObservation {
+  freeMemMb: number;
+  freeDiskMb: number;
+  memoryPressure?: 1 | 2 | 4;
+  minFreeMemMb: number;
+  minFreeDiskMb: number;
+}
 export interface CoordinationNode {
   /** 运行端节点标识；不含主机路径、凭证或员工正文。 */
   node: string;
@@ -115,6 +122,8 @@ export interface CoordinationNode {
   checkedAt: string | null;
   dispatchAt: string | null;
   skipped: string | null;
+  /** Numeric host measurements are exposed when a resource gate is reported; no raw diagnostics. */
+  resources?: CoordinationResourceObservation;
   /** true only when another reported node is on a newer version. */
   versionLag: boolean;
 }
@@ -1083,10 +1092,22 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
       const metrics = row.metrics && typeof row.metrics === 'object' ? row.metrics as Record<string, unknown> : {};
       const dispatch = metrics.dispatch && typeof metrics.dispatch === 'object'
         ? metrics.dispatch as Record<string, unknown> : {};
+      const rawResources = dispatch.resources && typeof dispatch.resources === 'object'
+        ? dispatch.resources as Record<string, unknown> : undefined;
+      const resources = rawResources
+        && Number.isFinite(rawResources.freeMemMb) && Number.isFinite(rawResources.freeDiskMb)
+        && Number.isFinite(rawResources.minFreeMemMb) && Number.isFinite(rawResources.minFreeDiskMb)
+        ? {
+            freeMemMb: Number(rawResources.freeMemMb), freeDiskMb: Number(rawResources.freeDiskMb),
+            minFreeMemMb: Number(rawResources.minFreeMemMb), minFreeDiskMb: Number(rawResources.minFreeDiskMb),
+            ...(rawResources.memoryPressure === 1 || rawResources.memoryPressure === 2 || rawResources.memoryPressure === 4
+              ? { memoryPressure: rawResources.memoryPressure } : {}),
+          } satisfies CoordinationResourceObservation : undefined;
       nodes.set(node, {
         node, runner: typeof row.runner === 'string' ? row.runner : undefined,
         seenAt: null, checkedAt: null, dispatchAt: isoOf(dispatch.at),
         skipped: typeof dispatch.skipped === 'string' ? dispatch.skipped : null,
+        ...(resources ? { resources } : {}),
         ...(isoOf(row.at) ? { seenAt: isoOf(row.at) } : {}),
         version: typeof dispatch.version === 'string' ? dispatch.version : undefined,
         versionLag: false,
