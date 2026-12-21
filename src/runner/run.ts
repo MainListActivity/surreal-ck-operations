@@ -188,13 +188,13 @@ try {
       'SELECT id, current_employee FROM task WHERE current_employee IN $ids AND lease_expires_at > time::unix(time::now());',
       { ids });
     const blockedTasks = (held ?? []).map(row => String(row.id ?? '')).filter(Boolean).sort();
-    const fingerprint = JSON.stringify({ drain: draining, reason: drainReason, blockedSessions, blockedTasks, version: release.version, sha: release.sha });
+    const fingerprint = JSON.stringify({ drain: draining, reason: drainReason, blockedSessions, blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
     if (fingerprint === drainFingerprint) return;
     drainFingerprint = fingerprint;
     await ctx!.db.db.query(
       'UPSERT type::record("company_meta", $id) CONTENT { kind: "runner_drain", node: $node, runner: $runner, drain: $drain, reason: $reason, blocked_sessions: $sessions, blocked_tasks: $tasks, version: $version, sha: $sha, at: time::now() };',
       { id: `drain:${ctx!.nodeId}`, node: ctx!.nodeId, runner: `native:${hostId}`, drain: draining, reason: drainReason,
-        sessions: blockedSessions, tasks: blockedTasks, version: release.version, sha: release.sha });
+        sessions: blockedSessions, tasks: blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
     console.log(`[drain] drain=${draining} reason=${drainReason} blocked_sessions=${blockedSessions.join(',') || '-'} blocked_tasks=${blockedTasks.join(',') || '-'}`);
   };
   await persistDrainState();
