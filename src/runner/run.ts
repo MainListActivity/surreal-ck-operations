@@ -105,6 +105,7 @@ const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId),
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
       console.log(`[自更新] 启动确认：${confirmed}`);
     }
+    await persistDrainState().catch(error => console.warn(`[drain] state write failed: ${(error as Error).message}`));
     if (!installed || bootIsCurrent(home, release)) return;
     draining = true;
     const agents = await runtime.list();
@@ -167,17 +168,44 @@ configureCompanyRuntime({ gateway: runtime, native: true, release, requireProvid
 noteHost(host);
 let stop: import('./dispatch.ts').RunnerControl | undefined;
 let ctx: Awaited<ReturnType<typeof company>> | undefined;
+let drainReason = draining ? 'pending_update' : 'none';
+let drainFingerprint = '';
+let persistDrainState: () => Promise<void> = async () => {};
 let stopSelfUpdate: (() => void) | undefined;
 let preview: PreviewHost | undefined;
 const runtimeIdle = async () => ![...(await runtime.list()).values()].some(a => ['running', 'starting', 'unknown'].includes(a.status));
 try {
   ctx = await company();
+  persistDrainState = async () => {
+    const agents = await runtime.list();
+    const blockedSessions = [...agents.entries()]
+      .filter(([, a]) => ['running', 'starting', 'unknown'].includes(a.status))
+      .map(([id]) => id)
+      .sort();
+    const insts = await ctx!.workforce.insts();
+    const ids = insts.map(i => i.id);
+    const [held] = await ctx!.db.db.query<[Array<{ id?: unknown; current_employee?: unknown }>]>(
+      'SELECT id, current_employee FROM task WHERE current_employee IN $ids AND lease_expires_at > time::unix(time::now());',
+      { ids });
+    const blockedTasks = (held ?? []).map(row => String(row.id ?? '')).filter(Boolean).sort();
+    const fingerprint = JSON.stringify({ drain: draining, reason: drainReason, blockedSessions, blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
+    if (fingerprint === drainFingerprint) return;
+    drainFingerprint = fingerprint;
+    await ctx!.db.db.query(
+      'UPSERT type::record("company_meta", $id) CONTENT { kind: "runner_drain", node: $node, runner: $runner, drain: $drain, reason: $reason, blocked_sessions: $sessions, blocked_tasks: $tasks, version: $version, sha: $sha, at: time::now() };',
+      { id: `drain:${ctx!.nodeId}`, node: ctx!.nodeId, runner: `native:${hostId}`, drain: draining, reason: drainReason,
+        sessions: blockedSessions, tasks: blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
+    console.log(`[drain] drain=${draining} reason=${drainReason} blocked_sessions=${blockedSessions.join(',') || '-'} blocked_tasks=${blockedTasks.join(',') || '-'}`);
+  };
+  await persistDrainState();
   const principal = await ctx.core.authenticate(process.env.SCK_OWNER_TOKEN!);
   if (principal.role !== 'owner') throw new Error('原生执行端老板凭证身份不匹配，拒绝启动');
   if (installed) {
     settleDeps = { home, cloud: nodeCloud(ctx.db, ctx.nodeId), now: () => new Date(), log: line => console.log(`[自更新] ${line}`) };
     const settled = await settlePending(settleDeps, release);
     draining = installed && (!bootIsCurrent(home, release) || pendingUpdateRequiresDrain(home, release));
+    drainReason = draining ? 'pending_update' : 'none';
+    await persistDrainState();
     if (settled.kind !== 'confirming') {
       awaitingConfirm = false;
       if (confirmWatchdog) clearTimeout(confirmWatchdog);
@@ -187,9 +215,9 @@ try {
   if (installed && process.env.SCK_SELF_UPDATE !== '0') {
     const db = ctx.db, nodeId = ctx.nodeId;
     stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, bootRelease: release, idle: runtimeIdle,
-      onReadyToSwitch: () => { draining = true; },
-      onSwitchFailed: () => { draining = false; },
-      onSwitched: () => { draining = true; }, log: line => console.log(line) });
+      onReadyToSwitch: () => { draining = true; drainReason = 'ready_to_switch'; void persistDrainState(); },
+      onSwitchFailed: () => { draining = false; drainReason = 'switch_failed'; void persistDrainState(); },
+      onSwitched: () => { draining = true; drainReason = 'switched'; void persistDrainState(); }, log: line => console.log(line) });
   }
   // 交付预览、老板接口与协调身份接口（18777/18778）：sck owner、sck coord、交付链接与公网隧道都指向这里。
   if (installed && process.env.SCK_PREVIEW_HOST !== '0') {

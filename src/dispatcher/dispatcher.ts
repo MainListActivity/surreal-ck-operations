@@ -80,6 +80,8 @@ const PERSISTENT_QUOTA_FAILURES = 2;
 const GLOBAL_KEEP = new Set<BlockCode>(['paused', 'budget', 'resources', 'memory_pressure', 'disk_space', 'max_running', 'unknown']);
 /** Grace after a confirmed spawn-without-bind before reclaiming a lease with no runtime turn. */
 export const UNBOUND_LEASE_GRACE_SECONDS = 5 * 60;
+/** Grace before reclaiming a task whose employee record/binding disappeared and no heartbeat remains. */
+export const GHOST_LEASE_GRACE_SECONDS = 5 * 60;
 /** SYS03 AC04: holder notices delivered per pass, so a long backlog cannot turn one tick into hundreds of sends. */
 const HOLDER_NOTICE_BATCH = 20;
 
@@ -818,6 +820,8 @@ export class Dispatcher {
   private readonly closedSince = new Map<string, number>();
   /** employee id → first observation of a claimed task whose spawn never bound a runtime agent. */
   private readonly unboundSince = new Map<string, number>();
+  /** employee id → first observation of a lease with no employee/binding and no live activity heartbeat. */
+  private readonly ghostSince = new Map<string, number>();
   /** agentId → last timeline tail of a stalled busy holder, when it last changed, and the task it was holding. */
   private readonly activity = new Map<string, { tail: string; at: number; task: string }>();
   /** agentId → 租约内轮次遥测的观察：最后一次看见这一轮在动手的时刻、轮次与任务。 */
@@ -1395,11 +1399,30 @@ export class Dispatcher {
             `员工 ${task.currentEmployee} spawn 未绑定运行端，已超过 ${UNBOUND_LEASE_GRACE_SECONDS} 秒且无可观测 turn，自动回收悬空租约`,
             inst, report);
           this.unboundSince.delete(task.currentEmployee);
+        } else if (state === undefined && !inst) {
+          // A missing identity is safe to reclaim only after the durable activity heartbeat
+          // is also absent; an unreadable heartbeat keeps the lease for a later pass.
+          const hasActivity = await wf.hasRecentTaskActivity(task.currentEmployee!, task.id).catch(() => true);
+          if (!hasActivity) {
+            const ghostAt = this.ghostSince.get(task.currentEmployee!) ?? now;
+            this.ghostSince.set(task.currentEmployee!, ghostAt);
+            if (now - ghostAt >= GHOST_LEASE_GRACE_SECONDS) {
+              await owner.resolveNotice(`runtime-uncertain:${task.currentEmployee}:${task.id}`);
+              await this.revoke(task,
+                `员工 ${task.currentEmployee} 会话/绑定不存在，且超过 ${GHOST_LEASE_GRACE_SECONDS} 秒无活动心跳，自动回收悬空租约`,
+                undefined, report);
+              this.ghostSince.delete(task.currentEmployee!);
+              continue;
+            }
+          } else {
+            this.ghostSince.delete(task.currentEmployee!);
+          }
         } else {
-          // Unknown runtime is not proof of liveness. Keep bound/unknown holders until a
-          // confirmed stop, but never renew them, so late results cannot be misattributed.
-          await keepUncertain(task, inst);
+          this.ghostSince.delete(task.currentEmployee!);
         }
+        // Unknown runtime is not proof of liveness. Keep bound/unknown holders until a
+        // confirmed stop, but never renew them, so late results cannot be misattributed.
+        await keepUncertain(task, inst);
         continue;
       }
       if (state === 'busy') {

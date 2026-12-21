@@ -110,6 +110,15 @@ export interface CoordinationResourceObservation {
   minFreeMemMb: number;
   minFreeDiskMb: number;
 }
+export interface CoordinationDrainObservation {
+  active: boolean;
+  reason?: string;
+  blockedSessions: string[];
+  blockedTasks: string[];
+  at: string | null;
+  version?: string;
+  sha?: string;
+}
 export interface CoordinationNode {
   /** 运行端节点标识；不含主机路径、凭证或员工正文。 */
   node: string;
@@ -124,6 +133,8 @@ export interface CoordinationNode {
   skipped: string | null;
   /** Numeric host measurements are exposed when a resource gate is reported; no raw diagnostics. */
   resources?: CoordinationResourceObservation;
+  /** Persistent self-update drain state and the blocked session/task IDs. */
+  drain?: CoordinationDrainObservation;
   /** true only when another reported node is on a newer version. */
   versionLag: boolean;
 }
@@ -1080,11 +1091,12 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
   // readable on older installs that predate node_release/runner telemetry.
   const nodes = new Map<string, CoordinationNode>();
   try {
-    const [telemetryRows, releaseRows] = await db.query<
-      [Array<Record<string, unknown>>, Array<Record<string, unknown>>
+    const [telemetryRows, releaseRows, drainRows] = await db.query<
+      [Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>
     ]>(`
       SELECT node, runner, at, metrics FROM company_meta WHERE kind = 'runner_telemetry';
       SELECT id, host, platform, version, sha, seen_at, checked_at, last_status, last_error FROM node_release;
+      SELECT node, runner, drain, reason, blocked_sessions, blocked_tasks, version, sha, at FROM company_meta WHERE kind = 'runner_drain';
     `);
     for (const row of telemetryRows ?? []) {
       const node = typeof row.node === 'string' ? row.node : '';
@@ -1111,6 +1123,24 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
         ...(isoOf(row.at) ? { seenAt: isoOf(row.at) } : {}),
         version: typeof dispatch.version === 'string' ? dispatch.version : undefined,
         versionLag: false,
+      });
+    }
+    for (const row of drainRows ?? []) {
+      const node = typeof row.node === 'string' ? row.node : '';
+      if (!node) continue;
+      const prior = nodes.get(node) ?? { node, seenAt: null, checkedAt: null, skipped: null, dispatchAt: null, versionLag: false };
+      const sessions = Array.isArray(row.blocked_sessions) ? row.blocked_sessions.filter((v): v is string => typeof v === 'string').slice(0, 100) : [];
+      const tasks = Array.isArray(row.blocked_tasks) ? row.blocked_tasks.filter((v): v is string => typeof v === 'string').slice(0, 100) : [];
+      nodes.set(node, {
+        ...prior,
+        runner: typeof row.runner === 'string' ? row.runner : prior.runner,
+        drain: {
+          active: row.drain === true,
+          ...(typeof row.reason === 'string' ? { reason: row.reason.slice(0, 120) } : {}),
+          blockedSessions: sessions, blockedTasks: tasks, at: isoOf(row.at),
+          ...(typeof row.version === 'string' ? { version: row.version } : {}),
+          ...(typeof row.sha === 'string' ? { sha: row.sha } : {}),
+        },
       });
     }
     for (const row of releaseRows ?? []) {

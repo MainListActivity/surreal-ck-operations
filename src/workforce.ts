@@ -1070,6 +1070,16 @@ export class Workforce {
   }
 
   // ---- lease supervision ----
+  /** True only when the database still has an unexpired activity heartbeat for this exact holder/task. */
+  async hasRecentTaskActivity(employee: string, task: string, windowSeconds = 120): Promise<boolean> {
+    const [rows] = await this.db.query<[unknown[]]>(`
+      SELECT id FROM agent_activity
+      WHERE employee = $employee AND task = $task AND expires_at > time::now()
+        AND activity.lastActivityAt > (time::unix(time::now()) * 1000 - $windowMs)
+      LIMIT 1;`, { employee, task, windowMs: Math.max(1, windowSeconds) * 1000 });
+    return Boolean(rows?.length);
+  }
+
   async tasks(): Promise<SupervisedTask[]> {
     // Queue metadata only. Claim reads the actual task separately; never send a
     // schemaless task's prose/evidence over the runner connection on every pass.
