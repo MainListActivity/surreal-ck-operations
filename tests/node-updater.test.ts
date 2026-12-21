@@ -11,9 +11,11 @@ import {
   bootIsCurrent,
   confirmSwitch,
   pendingUpdateRequiresDrain,
+  preparedUpdateRequiresDrain,
   readBootRelease,
   runNodeUpdate,
   settlePending,
+  updateClaimGate,
   type NodeCloud,
   type PackageTools,
   type ReleaseRef,
@@ -415,6 +417,51 @@ describe('空闲、租约与锁', () => {
     writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, at: NOW.toISOString() }));
     expect((await runNodeUpdate(h.deps)).kind).toBe('switched');
     expect(existsSync(lock)).toBe(false);
+  });
+});
+
+describe('本机准备后的排空与认领', () => {
+  test('已准备先拒新认领，跨暂缓与重建保持；在途认领结束后才可切换', async () => {
+    const h = harness();
+    const old = installCurrent(h, '0.5.0', SHA_OLD);
+    const boot = bootIn(h, old);
+    h.release.publish(await buildFixture());
+    h.cloud.touchThrows = true; // A remote observation failure must not control local admission.
+    const blocked = () => preparedUpdateRequiresDrain(h.home, boot) || pendingUpdateRequiresDrain(h.home, boot);
+    const gate = updateClaimGate(blocked);
+    const finish = gate.begin();
+    expect(finish).toBeDefined();
+    let notified = 0;
+    const deps = { ...h.deps, idle: async () => gate.inFlight() === 0,
+      onReadyToSwitch: () => { notified++; expect(gate.allows()).toBe(false); } };
+
+    expect((await runNodeUpdate(deps)).kind).toBe('deferred');
+    expect(notified).toBe(1);
+    expect(currentReal(h)).toBe(realpathSync(old));
+    expect(gate.begin()).toBeUndefined(); // every new admission, independent of employee role
+    expect(gate.inFlight()).toBe(1);
+    expect(updateClaimGate(blocked).begin()).toBeUndefined(); // rebuild gate from disk on restart
+    expect(h.cloud.schemaCalls).toEqual([]);
+
+    finish!();
+    expect((await runNodeUpdate(deps)).kind).toBe('switched');
+    expect(preparedUpdateRequiresDrain(h.home, boot)).toBe(false);
+    expect(gate.allows()).toBe(false); // pending switch still fences the old boot
+    expect(preparedUpdateRequiresDrain(h.home, bootIn(h, currentReal(h)!))).toBe(false);
+  });
+
+  test('普通暂缓告警不扣住派工；目标经核验明确拒绝后解除本机排空', async () => {
+    const h = harness();
+    const old = installCurrent(h, '0.5.0', SHA_OLD);
+    const boot = bootIn(h, old);
+    mkdirSync(join(h.home, 'updater'), { recursive: true });
+    writeFileSync(join(h.home, 'updater', 'delay-old.json'), JSON.stringify({ since: h.clock }));
+    expect(preparedUpdateRequiresDrain(h.home, boot)).toBe(false);
+    h.release.publish(await buildFixture());
+    h.cloud.schemaFailAt.add(1);
+    expect((await runNodeUpdate(h.deps)).kind).toBe('refused');
+    expect(preparedUpdateRequiresDrain(h.home, boot)).toBe(false);
+    expect(currentReal(h)).toBe(realpathSync(old));
   });
 });
 
