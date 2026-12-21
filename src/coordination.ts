@@ -29,6 +29,10 @@ export interface CoordinationTask {
   progressAt?: number;
   submittedBy?: string;
   acceptedBy?: string;
+  /** Initial task context and its immutable baseline digest. Context text is never exposed in coordination rows. */
+  context?: string;
+  contextPackHash?: string;
+  contextPackBaselineHash?: string;
 }
 /** 运行时活动的机器观测：只含状态与计数，不含推理内容、工具输出或待办文字。 */
 export interface CoordinationObservation {
@@ -50,6 +54,8 @@ export interface CoordinationFact {
   at: string;
   /** 只有模型自报会携带正文（已脱敏、截断）。 */
   text?: string;
+  /** Structured blocker attribution, when a resolution row records one. */
+  reason?: string;
   /** 只有运行时活动携带机器观测。 */
   observed?: CoordinationObservation;
 }
@@ -83,6 +89,15 @@ export interface CoordinationRow extends Omit<CoordinationTask, 'progressAt' | '
   selfReport: (CoordinationEvent & { current: boolean; text?: string }) | null;
   /** 独立验收：当前版本，且验收人是任务记录的验收人、不是提交人。 */
   acceptance: CoordinationEvent | null;
+  /** Task-level token/time/blocked/rework facts; absent cost means not yet settled. */
+  task_cost: Record<string, unknown> | null;
+  elapsed_seconds: number | null;
+  rework_count: number;
+  blocked_count: number;
+  block_reasons: Record<string, number>;
+  context_pack_hash: string | null;
+  context_pack_baseline_hash: string | null;
+  context_pack_match: boolean | null;
 }
 export interface CoordinationNode {
   /** 运行端节点标识；不含主机路径、凭证或员工正文。 */
@@ -119,7 +134,7 @@ const ACCEPT_ACTIONS = ['accept', 'owner_approve'];
 const LIVE_ACTION = 'agent_activity';
 const EVENT_ACTIONS = [...PROGRESS_ACTIONS, ...ACCEPT_ACTIONS];
 /** SQL 读取的字段清单：SQL 快照与测试的完整重放共用，保证两条路径取到同样的事实。 */
-export const COORDINATION_TASK_FIELDS = 'id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by';
+export const COORDINATION_TASK_FIELDS = 'id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by, context, context_pack_hash, context_pack_baseline_hash';
 export const COORDINATION_LIVE_FIELDS = 'id, employee, activity.lastActivityAt AS last_at, activity.state AS state, '
   + 'activity.toolsCompleted AS tools, activity.tool AS tool, activity.checklist AS checklist';
 
@@ -158,8 +173,9 @@ const groupByTask = (facts: readonly CoordinationFact[]): Map<string, Coordinati
   }
   return groups;
 };
-const meta = ({ id, task, action, actor, version, at, observed }: CoordinationFact): CoordinationEvent =>
-  ({ id, task, action, actor, version, at, ...(observed === undefined ? {} : { observed }) });
+const meta = ({ id, task, action, actor, version, at, observed, reason }: CoordinationFact): CoordinationEvent =>
+  ({ id, task, action, actor, version, at, ...(observed === undefined ? {} : { observed }),
+    ...(reason === undefined ? {} : { reason }) });
 /** 独立验收：任务已完成，存在当前版本、由任务记录的验收人签署的 accept/owner_approve；验收人不得是提交人。 */
 const independentAcceptance = (task: CoordinationTask, history: readonly CoordinationFact[]): CoordinationFact | null => {
   if (task.state !== 'done' || !task.submittedBy || !task.acceptedBy || task.acceptedBy === task.submittedBy) return null;
@@ -196,8 +212,20 @@ export function buildCoordinationSnapshot(tasks: CoordinationTask[], facts: Coor
     const flows = history.filter(f => PROGRESS_ACTIONS.includes(f.action));
     const progress = latest(activity === null ? flows : [...flows, activity]);
     const report = latest(history.filter(f => REPORT_ACTIONS.includes(f.action)));
+    const rework_count = history.filter(f => f.action === 'return').length;
+    const blocked_count = history.filter(f => f.action === 'block').length;
+    const block_reasons: Record<string, number> = {};
+    for (const fact of history.filter(f => f.action === 'coordination_unblock' && f.reason)) {
+      block_reasons[fact.reason!] = (block_reasons[fact.reason!] ?? 0) + 1;
+    }
+    const context_pack_hash = task.contextPackHash
+      ?? (typeof task.context === 'string' ? createHash('sha256').update(task.context).digest('hex') : null);
+    const context_pack_baseline_hash = task.contextPackBaselineHash ?? null;
+    const context_pack_match = context_pack_hash === null || context_pack_baseline_hash === null
+      ? null : context_pack_hash === context_pack_baseline_hash;
     counts[stage]++;
-    const { progressAt: clock, leaseExpiresAt: until, ...base } = task;
+    const { progressAt: clock, leaseExpiresAt: until, context: _context, contextPackHash: _hash,
+      contextPackBaselineHash: _baseline, ...base } = task;
     return {
       ...base, stage, holder, lease, leaseUntil: clockOf(until), progressAt: clockOf(clock),
       progress: progress === null ? null : meta(progress),
@@ -205,6 +233,8 @@ export function buildCoordinationSnapshot(tasks: CoordinationTask[], facts: Coor
       selfReport: report === null ? null : { ...meta(report), current: report.version === task.version,
         ...(report.text !== undefined ? { text: report.text } : {}) },
       acceptance: acceptance === null ? null : meta(acceptance),
+      task_cost: null, elapsed_seconds: null, rework_count, blocked_count, block_reasons,
+      context_pack_hash, context_pack_baseline_hash, context_pack_match,
     };
   });
   rows.sort((a, b) => COORDINATION_STAGES.indexOf(a.stage) - COORDINATION_STAGES.indexOf(b.stage) || cmp(a.id, b.id));
@@ -287,6 +317,9 @@ export function coordinationTaskOf(row: Record<string, unknown>): CoordinationTa
     leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : undefined,
     progressAt: typeof row.progress_at === 'number' ? row.progress_at : undefined,
     submittedBy: keyOf(row.submitted_by), acceptedBy: keyOf(row.accepted_by),
+    context: typeof row.context === 'string' ? row.context : undefined,
+    contextPackHash: typeof row.context_pack_hash === 'string' ? row.context_pack_hash : undefined,
+    contextPackBaselineHash: typeof row.context_pack_baseline_hash === 'string' ? row.context_pack_baseline_hash : undefined,
   };
 }
 /** 审计行 → 事实。 */
@@ -296,6 +329,7 @@ export function coordinationFactOf(task: string, row: Record<string, unknown>): 
     id: recordText(row.id), task, action: String(row.action ?? ''), actor: keyOf(row.actor) ?? '',
     version: typeof row.version === 'number' ? row.version : undefined, at: isoOf(row.at),
     ...(body === undefined ? {} : { text: body }),
+    ...(typeof row.reason === 'string' ? { reason: row.reason } : {}),
   };
 }
 const observedOf = (row: Record<string, unknown>): CoordinationObservation => {
@@ -619,6 +653,7 @@ export class CoordinationDesk {
           title: $title, context: $context, executor_role: $executor_role, reviewer_role: $reviewer_role,
           project: $project_record, tag: $tag, requirement: $requirement, acceptance_text: $acceptance_text,
           state: 'ready', version: 1, fence: 0, kind: 'task', created_at: time::now(),
+          context_pack_hash: $context_pack_hash, context_pack_baseline_hash: $context_pack_hash,
           submitted_by: NONE, current_employee: NONE, previous_employee: NONE, handover: NONE,
           delivery_id: NONE, lease_expires_at: NONE, resume_role: NONE, resume_state: 'ready', blocked_to: NONE,
           acceptance_legacy: true, acceptance_head: NONE, acceptance_attempt: 0
@@ -628,13 +663,13 @@ export class CoordinationDesk {
         LET $created = CREATE ONLY $receipt CONTENT { kind: 'coordination_create', task: $task, subject: $subject,
           digest: $digest, at: time::now(),
           result: { taskId: record::id($task), project: $project_id, executorRole: $executor_role,
-            reviewerRole: $reviewer_role, state: 'ready', version: 1 } } RETURN AFTER;
+            reviewerRole: $reviewer_role, state: 'ready', version: 1, context_pack_hash: $context_pack_hash } } RETURN AFTER;
         RETURN $created;
       };
       COMMIT;`, {
       task, project_record: new RecordId('project', project), project_id: project,
       executor_role: executorRole, reviewer_role: reviewerRole, title, context, requirement, acceptance_text: acceptanceText,
-      tag, digest, receipt,
+      tag, digest, receipt, context_pack_hash: createHash('sha256').update(context).digest('hex'),
       evidence: `协调席 ${this.subject} 新建工单：${title}`,
     });
     return (result.result ?? {}) as Record<string, unknown>;
