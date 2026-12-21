@@ -792,7 +792,7 @@ export class CoordinationDesk {
       COMMIT;`, {
       task, project_record: new RecordId('project', project), project_id: project,
       executor_role: executorRole, reviewer_role: reviewerRole, title, context, requirement, acceptance_text: acceptanceText,
-      tag, experiment_tag: experimentTag, baseline_task_record: baselineTaskId ? new RecordId('task', baselineTaskId) : undefined,
+      tag, experiment_tag: experimentTag, baseline_task_record: baselineTaskId ? new RecordId('task', baselineTaskId) : null,
       digest, receipt, context_pack_hash: contextPackHash, context_pack_baseline_hash: contextPackBaselineHash,
       evidence: `协调席 ${this.subject} 新建工单：${title}`,
     });
