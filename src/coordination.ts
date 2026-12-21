@@ -784,7 +784,7 @@ export class CoordinationDesk {
             reviewerRole: $reviewer_role, state: 'ready', version: 1, context_pack_hash: $context_pack_hash,
             context_pack_baseline_hash: $context_pack_baseline_hash,
             context_pack_match: $context_pack_hash = $context_pack_baseline_hash,
-            ...(experimentTag === undefined ? {} : { experimentTag }),
+            experimentTag: $experiment_tag,
           } } RETURN AFTER;
         RETURN $created;
       };
