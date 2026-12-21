@@ -103,8 +103,9 @@ export function magpieSessionRows(headers: Record<string, string>, base = MAGPIE
  */
 export async function recordTaskCost(db: Surreal, taskId: string, fetchRows: UsageFetch): Promise<TaskCost | undefined> {
   const task = new RecordId('task', taskId);
-  const [claims, , , time] = await db.query<[
-    Array<{ actor: RecordId | string }>, unknown, unknown,
+  // The three LET results (accepted, submitted, row) precede the final RETURN.
+  const [claims, , , , time] = await db.query<[
+    Array<{ actor: RecordId | string }>, unknown, unknown, unknown,
     { state?: string; created?: number | null; submitted?: number | null; accepted?: number | null } | undefined,
   ]>(`SELECT actor FROM audit WHERE task = $task AND action = 'claim' GROUP BY actor;
       LET $accepted = (SELECT VALUE at FROM audit WHERE task = $task AND action = 'accept' ORDER BY at DESC LIMIT 1)[0];
