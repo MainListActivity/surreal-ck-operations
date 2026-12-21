@@ -785,12 +785,17 @@ export class CoordinationDesk {
       (!g.tasks.includes(String(task.id)) && !g.projects.includes(keyOf(row.project) ?? ''))) {
       throw new CompanyError('forbidden', '任务不在协调范围');
     }
-    const [reports, evidence] = await this.db.query<[Array<Record<string, unknown>>, Array<Record<string, unknown>>]>(`
+    const [reports, evidence, costRows, resolutionRows] = await this.db.query<[
+      Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>
+    ]>(`
       SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
         FROM audit WHERE task = $task AND action IN ['submit', 'checkpoint', 'block'] ORDER BY at DESC LIMIT 20;
       SELECT id, ac_id, kind, sha, environment, attempt, evidence_type, source, verified, verifier, actor, at,
         criteria_version, task_version, digest
-        FROM acceptance_evidence WHERE task = $task ORDER BY at DESC LIMIT 50;`, { task });
+        FROM acceptance_evidence WHERE task = $task ORDER BY at DESC LIMIT 50;
+      SELECT cost FROM task_cost WHERE task = $task LIMIT 1;
+      SELECT reason FROM company_meta WHERE kind = 'coordination_resolution' AND task = $task ORDER BY at;
+    `, { task });
     return {
       task: {
         id: recordText(row.id), title: String(row.title ?? ''), state: String(row.state ?? ''), version: Number(row.version),
@@ -798,6 +803,19 @@ export class CoordinationDesk {
         currentEmployee: keyOf(row.current_employee) ?? null,
         leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null,
         submittedBy: keyOf(row.submitted_by) ?? null, acceptedBy: keyOf(row.accepted_by) ?? null,
+        task_cost: costRows?.[0]?.cost && typeof costRows[0].cost === 'object' ? costRows[0].cost : null,
+        elapsed_seconds: costRows?.[0]?.cost && typeof costRows[0].cost === 'object'
+          && typeof (costRows[0].cost as Record<string, unknown>).elapsedSeconds === 'number'
+          ? (costRows[0].cost as Record<string, unknown>).elapsedSeconds : null,
+        rework_count: 0, blocked_count: reports?.filter(item => item.action === 'block').length ?? 0,
+        block_reasons: Object.fromEntries((resolutionRows ?? []).map(item => [String(item.reason ?? 'unknown'),
+          (resolutionRows ?? []).filter(other => String(other.reason ?? 'unknown') === String(item.reason ?? 'unknown')).length])),
+        context_pack_hash: typeof row.context_pack_hash === 'string'
+          ? row.context_pack_hash
+          : typeof row.context === 'string' ? createHash('sha256').update(row.context).digest('hex') : null,
+        context_pack_baseline_hash: typeof row.context_pack_baseline_hash === 'string' ? row.context_pack_baseline_hash : null,
+        context_pack_match: typeof row.context_pack_hash === 'string' && typeof row.context_pack_baseline_hash === 'string'
+          ? row.context_pack_hash === row.context_pack_baseline_hash : null,
       },
       reports: (reports ?? []).map((item) => {
         const body = textOf(item.evidence);
@@ -836,7 +854,7 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
     : { kind: 'owner', projects: ownerProjects ?? 'all' };
   const [rows] = await db.query<[Array<Record<string, unknown>>]>(`
     SELECT ${COORDINATION_TASK_FIELDS},
-      (SELECT id, action, actor, version, at FROM audit WHERE task = $parent.id AND action IN $event_actions) AS events,
+      (SELECT id, action, actor, version, at, reason FROM audit WHERE task = $parent.id AND action IN $event_actions) AS events,
       (SELECT ${COORDINATION_LIVE_FIELDS} FROM agent_activity WHERE task = $parent.id AND expires_at > $now) AS live
     FROM task WHERE state != 'void' AND (
       ($owner = true AND ($all_projects = true OR project IN $owner_projects))
@@ -876,6 +894,33 @@ export async function readCoordinationSnapshot(db: Surreal, view: CoordinationVi
     }
   }
   const projected = buildCoordinationSnapshot(tasks, facts, now, scope);
+  // Cost and blocker attribution are additive reads on existing task_cost/audit records.
+  // Missing rows remain explicit null/empty rather than being inferred as zero.
+  if (tasks.length > 0) {
+    const taskRecords = tasks.map(item => new RecordId('task', item.id));
+    const [costRows, resolutionRows] = await db.query<[
+      Array<Record<string, unknown>>, Array<Record<string, unknown>>
+    ]>(`
+      SELECT task, cost FROM task_cost WHERE task IN $task_records;
+      SELECT task, reason FROM company_meta WHERE kind = 'coordination_resolution' AND task IN $task_records;
+    `, { task_records: taskRecords });
+    const rowsById = new Map(projected.tasks.map(row => [row.id, row]));
+    for (const item of costRows ?? []) {
+      const id = keyOf(item.task);
+      const target = id ? rowsById.get(id) : undefined;
+      const cost = item.cost && typeof item.cost === 'object' ? item.cost as Record<string, unknown> : undefined;
+      if (target && cost) {
+        target.task_cost = cost;
+        target.elapsed_seconds = typeof cost.elapsedSeconds === 'number' ? cost.elapsedSeconds : null;
+      }
+    }
+    for (const item of resolutionRows ?? []) {
+      const id = keyOf(item.task);
+      const reason = typeof item.reason === 'string' ? item.reason : 'unknown';
+      const target = id ? rowsById.get(id) : undefined;
+      if (target) target.block_reasons[reason] = (target.block_reasons[reason] ?? 0) + 1;
+    }
+  }
   // Node telemetry is intentionally best-effort: coordination progress must remain
   // readable on older installs that predate node_release/runner telemetry.
   const nodes = new Map<string, CoordinationNode>();
