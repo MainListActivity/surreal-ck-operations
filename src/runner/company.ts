@@ -70,7 +70,7 @@ let paseoApi: PaseoApi | undefined;
 export function noteHost(api: PaseoApi | undefined): void { if (api) paseoApi = api; }
 export function currentHost(): PaseoApi | undefined { return paseoApi; }
 
-let runtimeOptions: { gateway: AgentRuntime; release?: { version: string; sha: string }; native?: boolean; providers?: string[]; requireProviderRoute?: boolean; dispatchAllowed?: () => boolean; runner?: { id: string; adoptLegacy?: boolean }; realign?: (id: string, model: string) => Promise<boolean> } | undefined;
+let runtimeOptions: { gateway: AgentRuntime; release?: { version: string; sha: string }; native?: boolean; providers?: string[]; requireProviderRoute?: boolean; dispatchAllowed?: () => boolean; beginClaim?: () => (() => void) | undefined; runner?: { id: string; adoptLegacy?: boolean }; realign?: (id: string, model: string) => Promise<boolean> } | undefined;
 export function configureCompanyRuntime(options: NonNullable<typeof runtimeOptions>): void {
   if (boot) throw new Error('执行端启动后不能替换运行后端');
   runtimeOptions = options;
@@ -181,6 +181,19 @@ export function company(): Promise<Company> {
     const core = new SurrealCompanyCore(db, { workforce, snapshotObserve, worktrees: worktreeOpts, nodeId, submitCheck: process.env.SCK_PR_GATE === "0" ? undefined : createSubmitCheck(),
       systemCheck: process.env.SCK_SUBMIT_CHECKS === "0" ? undefined : createSystemCheck({ serviceHome: serviceHome(), home: homedir() }),
       selfTestReader: selfTestReaderFor(join(dirname(runDir), "evidence")) });
+    const beginClaim = runtimeOptions?.beginClaim;
+    if (beginClaim) {
+      const { CompanyError } = await import('../core-errors.ts');
+      const claim = core.claim.bind(core);
+      // All claims on this runner (execute, review, reused sidecar) pass this last local fence.
+      // Existing lease settlement/heartbeat do not call claim and keep running during drain.
+      core.claim = async (credential, taskId) => {
+        const finish = beginClaim();
+        if (!finish) throw new CompanyError('temporarily_unavailable', '原生执行端等待升级排空，暂不认领新任务', true);
+        try { return await claim(credential, taskId); }
+        finally { finish(); }
+      };
+    }
     // Provider keys (ElevenLabs, sync, OCI) live only in sck-vault (Keychain-bound); this side never sees them.
     const vault = new VaultClient(join(serviceHome(), "vault", "vault.sock"));
     // Sealed credentials, login tokens and the Cloudflare token live only in this process; agents

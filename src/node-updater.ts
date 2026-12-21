@@ -1,5 +1,5 @@
 // 节点自更新核心：原生执行端自己检查、准备、切换 current，并在新版本启动后确认或回退。
-// 一轮更新：检查 → 准备发行目录 → 空闲与租约门禁 → schema 核验 → 写待确认标记 → 原子切换 current。
+// 一轮更新：检查 → 准备发行目录并本机排空 → 空闲与租约门禁 → schema 核验 → 写待确认标记 → 原子切换 current。
 // 切换后由执行端排空退出，服务管理器按新 current 拉起新版本；新版本健康后调用 confirmSwitch 收尾。
 // 新版本起不来时，启动脚本（scripts/native-service.ts 生成）按待确认标记计数，连续失败后把 current 指回旧版本，
 // 旧版本启动时由 settlePending 补记回退。坏版本的代码不参与自己的回退。
@@ -66,7 +66,7 @@ export interface UpdaterDeps extends SettleDeps {
   tools: PackageTools;
   /** 本执行端没有运行中的会话时为 true；切换只在空闲时发生。 */
   idle(): Promise<boolean>;
-  /** A verified target is fully prepared and is about to become current; callers should stop new claims. */
+  /** The verified target is locally staged; this fires BEFORE the idle/lease gates. */
   onReadyToSwitch?: (target: ReleaseRef) => void;
   /** The atomic switch failed after the drain signal; callers may reopen claims. */
   onSwitchFailed?: () => void;
@@ -90,6 +90,8 @@ const LOCK_STALE_MS = 60_000;
 const RETRY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 /** 待确认标记：第 1 行新运行目录，第 2 行旧运行目录（可空），第 3 行 JSON 元数据。启动脚本只读前两行。 */
 export const PENDING_FILE = join('updater', 'pending');
+// Unlike the alert's delay-*.json, this marker identifies both the current boot and the verified target.
+const PREPARED_DRAIN_FILE = join('updater', 'drain-prepared.json');
 
 /** 切换前的中止（拒绝、失败、暂缓）：由顶层转换成对应的结果。 */
 class StepError extends Error {
@@ -114,11 +116,16 @@ export async function runNodeUpdate(deps: UpdaterDeps): Promise<UpdateOutcome> {
   const unlock = acquired;
   const staging = join(deps.home, RELEASES, `.staging-${randomUUID()}`);
   try {
-    return await runLocked(deps, staging);
+    const outcome = await runLocked(deps, staging);
+    if (outcome.kind === 'no_release' || outcome.kind === 'current' || outcome.kind === 'switched') {
+      clearPreparedDrain(deps.home, deps.log);
+    }
+    return outcome;
   } catch (error) {
     // 切换前的拒绝与失败写入云端，运维才看得到；暂缓是正常等待，只更新检查时间。
     const kind = error instanceof StepError ? error.kind : 'failed';
     const reason = error instanceof StepError ? error.message : errorText(error);
+    if (kind === 'refused') clearPreparedDrain(deps.home, deps.log);
     deps.log(`节点更新${LABEL[kind]}：${reason}`);
     if (kind !== 'deferred') {
       await recordSafe(deps.log, '升级结果', () => deps.cloud.recordUpgrade({ status: kind, at: deps.now(), error: reason }));
@@ -185,6 +192,12 @@ async function runLocked(deps: UpdaterDeps, staging: string): Promise<UpdateOutc
   if (isReusable(target, manifest)) log(`复用已准备好的发行目录：${manifest.version}`);
   else await prepareRelease(deps, tag, manifest, staging, target);
   const targetPayload = payloadOf(target)!;
+  const to: ReleaseRef = { version: manifest.version, sha: manifest.sha };
+  const from = cur.path !== undefined && cur.version !== undefined && cur.sha !== undefined
+    ? { version: cur.version, sha: cur.sha } : undefined;
+  // Publish the local gate before checking idle. Busy/lease deferrals retain it across ticks and restarts.
+  if (from) writePreparedDrain(home, { from, to });
+  deps.onReadyToSwitch?.(to);
 
   // 6. 空闲与租约门禁：切换前最后一步。
   let idle: boolean;
@@ -211,15 +224,12 @@ async function runLocked(deps: UpdaterDeps, staging: string): Promise<UpdateOutc
   }
 
   // 8. 先写待确认标记再切换：启动脚本凭它判断新版本是否起得来。
-  const to: ReleaseRef = { version: manifest.version, sha: manifest.sha };
-  const from = cur.path !== undefined && cur.version !== undefined && cur.sha !== undefined
-    ? { version: cur.version, sha: cur.sha } : undefined;
   writePending(home, { toPath: targetPayload, fromPath: from ? cur.path : undefined, to, from, at: deps.now().getTime() });
-  deps.onReadyToSwitch?.(to);
   try {
     pointCurrent(home, targetPayload);
   } catch (error) {
     clearPending(home, log);
+    clearPreparedDrain(home, log);
     deps.onSwitchFailed?.();
     throw new StepError('failed', `切换 current 失败：${errorText(error)}`);
   }
@@ -259,6 +269,48 @@ function pendingMatchesBoot(home: string, pending: Pending, boot: BootRelease | 
 export function pendingUpdateRequiresDrain(home: string, boot: BootRelease | undefined): boolean {
   const pending = readPending(home);
   return pending !== undefined && !pendingMatchesBoot(home, pending, boot);
+}
+
+/** A prepared target blocks only its own old boot; a stale alert file does not grant this authority. */
+export function preparedUpdateRequiresDrain(home: string, boot: Readonly<ReleaseRef> | undefined): boolean {
+  if (!boot) return false;
+  const marker = readJson(join(home, PREPARED_DRAIN_FILE)) as { from?: unknown; to?: unknown } | null | undefined;
+  const from = refOf(marker?.from), to = refOf(marker?.to);
+  if (!from || !to || from.sha !== boot.sha || from.version !== boot.version
+      || !SHA40.test(to.sha) || !SEMVER.test(to.version) || compareVersions(to.version, boot.version) <= 0) return false;
+  const target = join(home, RELEASES, to.sha);
+  const recorded = refOf(readJson(join(target, 'release.json')));
+  const payload = payloadOf(target);
+  return recorded?.sha === to.sha && recorded.version === to.version
+    && !!payload && isDirectory(join(payload, 'node_modules'));
+}
+
+function writePreparedDrain(home: string, target: { from: ReleaseRef; to: ReleaseRef }): void {
+  const dest = join(home, PREPARED_DRAIN_FILE), tmp = dest + '.' + randomUUID() + '.tmp';
+  mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(tmp, JSON.stringify(target), { flag: 'wx', mode: 0o600 });
+    renameSync(tmp, dest);
+  } finally { rmSync(tmp, { force: true }); }
+}
+
+function clearPreparedDrain(home: string, log: (line: string) => void): void {
+  try { rmSync(join(home, PREPARED_DRAIN_FILE), { force: true }); }
+  catch { log('清除本机排空标记失败'); }
+}
+
+/** A local admission fence and count for calls already admitted before the prepared marker landed. */
+export function updateClaimGate(draining: () => boolean) {
+  let inFlight = 0;
+  return {
+    allows: () => !draining(),
+    inFlight: () => inFlight,
+    begin: () => {
+      if (draining()) return undefined;
+      inFlight++;
+      return () => { inFlight--; };
+    },
+  };
 }
 
 /** 云端核验期间若换了尝试，不能用本轮的结果清掉后来写入的标记。 */

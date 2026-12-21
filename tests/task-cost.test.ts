@@ -56,6 +56,26 @@ test('the Magpie reader sends the employee key, pages one session and keeps only
   expect(await magpieSessionRows({}, 'https://magpie.test', (async () => new Response('', { status: 500 })) as unknown as typeof fetch)('sck-x')).toBeUndefined();
 });
 
+test('cost records use the fifth statement for elapsed time and settlement in review and done', async () => {
+  const measured: Array<{ elapsedSeconds?: number; settled?: boolean }> = [];
+  let state = 'review';
+  const db = { query: async (sql: string, vars: { cost?: { elapsedSeconds?: number; settled?: boolean } }) => {
+    if (sql.startsWith('UPSERT')) {
+      measured.push(vars.cost!);
+      return [];
+    }
+    return [[{ actor: 'engineering-a' }], undefined, undefined,
+      { state, created_at: 'task row, not the timing projection' },
+      { state, created: 100, submitted: 125, accepted: state === 'done' ? 145 : null }];
+  } } as unknown as Parameters<typeof recordTaskCost>[0];
+  const usage = async (session: string): Promise<UsageRow[]> => [{ session, in: 12, out: 3, status: 200, cost: 0.02, priced: true }];
+
+  expect(await recordTaskCost(db, 'cost-time-fixture', usage)).toMatchObject({ elapsedSeconds: 25, settled: false });
+  state = 'done';
+  expect(await recordTaskCost(db, 'cost-time-fixture', usage)).toMatchObject({ elapsedSeconds: 45, settled: true });
+  expect(measured).toMatchObject([{ elapsedSeconds: 25, settled: false }, { elapsedSeconds: 45, settled: true }]);
+});
+
 const run = process.env.RUN_SCK_CHANNEL_FORK_TESTS === '1' ? test : test.skip;
 let dir: string, server: ReturnType<typeof Bun.spawn>, db: CompanyDatabase;
 const password = 'isolated-task-cost-fixture-only';
