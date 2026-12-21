@@ -10,11 +10,12 @@ import { RUNNER_BEAT_MS, writeBoardView, writeRunnerHeartbeat } from "../board.t
 import { beatNodeRelease } from "../node-release.ts";
 import { openUserPaths, scratchKeepReason } from "../dispatcher/scratch-gc.ts";
 import { pruneOperationalData } from "../data-retention.ts";
-import { magpieSessionRows, recordPendingTaskCosts } from "../task-cost.ts";
+import { magpieSessionRows, recordPendingTaskCosts, recordTaskCost } from "../task-cost.ts";
 import { consolidateDue } from "../lane-notes-consolidate.ts";
 import { checkMacLandscape } from "../landscape-mac.ts";
 import { reconcileOpsAlerts } from "../ops-alert.ts";
 import { settleCompanyTurn, TurnInterruptions } from "./turn-closeout.ts";
+import { hostResources } from "../dispatcher/host.ts";
 /**
  * 老板中止或暂停了任务（owner-api 的 stopTask）：租约已经收回，这里把还在跑的会话停掉，并清掉本机的领取残留。
  * 请求按员工记在 employee.stop_requested 上；只处理本执行端自己的员工，停完才清掉请求，停失败的下一轮再试。
@@ -312,6 +313,28 @@ async function snapshotSubmitUsage(paseo: PaseoApi, ctx: Company, agent: { id: s
   }
 }
 
+/** Capture usage as soon as a native/Paseo turn reaches review or done. Empty/unknown Magpie rows are retried later. */
+async function snapshotTaskCosts(paseo: PaseoApi, ctx: Company, agent: { id: string }): Promise<void> {
+  const detail = await paseo.agents.ref(agent.id).refresh().catch(() => undefined);
+  const employeeId = (detail as { agent?: { labels?: Record<string, string> } } | null | undefined)?.agent?.labels?.employee_id;
+  if (!employeeId) return;
+  const { RecordId } = await import("surrealdb");
+  const [reviewRows, doneRows] = await ctx.db.db.query<[
+    Array<{ id: InstanceType<typeof RecordId> }>,
+    Array<{ id: InstanceType<typeof RecordId> }>,
+  ]>(`SELECT id FROM task WHERE state = 'review' AND submitted_by = $e AND created_at > time::now() - 30d ORDER BY created_at DESC LIMIT 20;
+      SELECT id FROM task WHERE state = 'done' AND accepted_by = $e AND created_at > time::now() - 30d ORDER BY created_at DESC LIMIT 20;`,
+    { e: employeeId });
+  const ids = new Map<string, InstanceType<typeof RecordId>>();
+  for (const row of [...(reviewRows ?? []), ...(doneRows ?? [])]) ids.set(String(row.id), row.id);
+  if (!ids.size) return;
+  const fetchRows = magpieSessionRows(magpieAuthorization(serviceHome()));
+  for (const row of ids.values()) {
+    const cost = await recordTaskCost(ctx.db.db, String(row.id.id), fetchRows);
+    if (cost) console.log(`turn cost for ${String(row.id.id)}: requests=${cost.requests} tokens=${cost.inputTokens + cost.outputTokens} usd=${cost.usd} settled=${cost.settled === true}`);
+  }
+}
+
 export const QA_DISPATCH_OBSERVATION_MAX_BYTES = 4 * 1024 * 1024;
 export const QA_DISPATCH_ITEM_MAX_BYTES = 256 * 1024;
 let lastObservation = '';
@@ -576,7 +599,16 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           phase = 'tick';
           const previousAt = ctx.dispatcher.dispatchSnapshot().at;
           const report = await timing.measure("tick", () => ctx.dispatcher.tick());
-          lastDispatchTelemetry = { at: Date.now(), skipped: report.skipped ?? null };
+          const resourceSample = hostResources(serviceHome());
+          const resourceConfig = await ctx.workforce.config();
+          lastDispatchTelemetry = {
+            at: Date.now(), skipped: report.skipped ?? null,
+            resources: {
+              freeMemMb: resourceSample.freeMemMb, freeDiskMb: resourceSample.freeDiskMb,
+              ...(resourceSample.memoryPressure === undefined ? {} : { memoryPressure: resourceSample.memoryPressure }),
+              minFreeMemMb: resourceConfig.minFreeMemMb, minFreeDiskMb: resourceConfig.minFreeDiskMb,
+            },
+          };
           // Pauses and explicit resource gates are not proof that dispatch recovered.
           if (report.skipped === 'scheduling-unavailable') fault = { phase: 'tick', category: 'unknown' };
           else if (report.skipped) fault = null;
@@ -668,6 +700,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
         }
         try {
           await snapshotSubmitUsage(paseo, ctx, event.agent);
+          await snapshotTaskCosts(paseo, ctx, event.agent);
         } catch (error) {
           console.warn(`usage snapshot failed: ${(error as Error).message}`);
         }
