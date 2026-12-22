@@ -314,6 +314,21 @@ describe('员工调用的命令守卫与审计', () => {
     expect(audits[0]!.vars.actorKind).toBe('agent');
   });
 
+  test('g2. incident.drill：有租约的员工可查演练状态；非法 action 与 at 为 invalid', async () => {
+    const gateway = agentGateway({ identity: IDENTITY_ALICE, task: VALID_LEASE });
+    const deps = depsWith(fakeSessions(gateway.db));
+    await expect(runCommand(deps, agentCaller, 'incident.drill', { action: 'status' })).resolves.toEqual({ tasks: [], audits: [] });
+    const audits = auditsOf(gateway.calls);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]!.vars.command).toBe('incident.drill');
+    expect(audits[0]!.vars.outcome).toBe('ok');
+    for (const input of [{ action: 'bogus' }, { action: 'status', at: 'not-a-date' }, { action: 'status', at: 123 }]) {
+      const error = await errorOf(() => runCommand(deps, agentCaller, 'incident.drill', input));
+      expect(error).toBeInstanceOf(CompanyError);
+      expect((error as CompanyError).code).toBe('invalid');
+    }
+  });
+
   test('h. 有有效租约，但老板观测命令在员工拒绝清单里（ops.job.list、audit.list）：forbidden 只能由老板调用，denied 审计', async () => {
     for (const command of ['ops.job.list', 'audit.list', ...ITERATION_COMMANDS, ...LIFECYCLE_COMMANDS]) {
       const gateway = agentGateway({ identity: IDENTITY_ALICE, task: VALID_LEASE });

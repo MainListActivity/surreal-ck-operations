@@ -67,12 +67,17 @@ export async function publishRunnerAlert(db: Surreal, event: RunnerAlert): Promi
         IF $incident = NONE OR $incident.task = NONE OR $incident.last_at < <datetime>$open_at {
           THROW 'runner-alert:incident-pending';
         };
+        -- Recovery is bound to this occurrence (source + key + opened_at), never to a newer occurrence's ticket.
+        LET $bound = SELECT * FROM task WHERE type = 'incident' AND incident_source = 'surreal-ck-host'
+          AND incident_key = $key AND incident_occurrence = <datetime>$open_at ORDER BY created_at DESC LIMIT 1;
+        IF array::len($bound) = 0 { THROW 'runner-alert:incident-pending'; };
         -- Recovery never enters the generic alert outbox. During rolling upgrades
         -- an older reconciler would otherwise interpret it as a new incident.
         UPSERT ONLY $receipt CONTENT {
-          task: $incident.task, actor: 'system:ops-alert', action: 'incident_recovered',
-          alert_key: $key, evidence: '执行端恢复', at: <datetime>$at
+          task: $bound[0].id, actor: 'system:ops-alert', action: 'incident_recovered',
+          alert_key: $key, source: 'surreal-ck-host', occurrence: $open_at, evidence: '执行端恢复', at: <datetime>$at
         } RETURN NONE;
+        UPDATE ONLY $bound[0].id SET incident_recovered_at = <datetime>$at;
         UPDATE ONLY $aggregate SET severity = 'info', title = '执行端恢复', detail = {status:true},
           occurred_at = <datetime>$at, last_at = <datetime>$at, received_at = time::now() RETURN NONE;
         UPDATE ONLY $cursor SET recovered = true RETURN NONE;
@@ -91,7 +96,7 @@ export async function publishRunnerAlert(db: Surreal, event: RunnerAlert): Promi
     COMMIT TRANSACTION;`, {
     cursor: new RecordId('company_meta', ['runner-alert', key]), key,
     aggregate: new RecordId('ops_alert', ['surreal-ck-host', key]),
-    receipt: new RecordId('audit', ['runner-alert-recovery', key, event.openedAt]),
+    receipt: new RecordId('audit', ['incident-recovery', 'surreal-ck-host', key, new Date(event.openedAt).toISOString()]),
     title: subject, opened: event.openedAt, restored: recovered,
     open_at: new Date(event.openedAt).toISOString(), at: new Date(at).toISOString(),
   }).retry(false).signal(AbortSignal.timeout(5000));

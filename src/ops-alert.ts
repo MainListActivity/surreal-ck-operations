@@ -58,7 +58,10 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
             title: string::slice(string::concat(IF $severity = 'critical' { '[P0] ' } ELSE { '' }, $title), 0, 200),
             context: $summary, requirement: $summary, incident_snapshot: $summary, resources: $resources,
             acceptance_text: '用可核验的证据说明告警是否恢复、影响范围和后续行动；复核不得仅以告警静默作为恢复依据。',
-            created_at: time::now()
+            created_at: time::now(),
+            incident_source: $incoming.source, incident_key: $incoming.key, incident_severity: $severity,
+            incident_occurrence: $incoming.occurred_at,
+            incident_escalation_policy: IF $severity = 'critical' { 1 } ELSE { 0 }
           };
           CREATE audit CONTENT { task: $next, actor: 'system:ops-alert', action: 'create', version: 1, at: time::now() };
         };

@@ -7,9 +7,10 @@ import { RUNNER_STALE_MS } from '../../../src/board.ts';
 import type { RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
 import type { Requirement } from '../../../src/iteration/requirements.ts';
 import {
-  outcomeText, readDashboard, readDispatchPaused, readHeartbeats, readRequirementsWithStage, readTaskSummaries,
+  outcomeText, readDashboard, readDispatchPaused, readDispatchStall, readHeartbeats, readRequirementsWithStage, readTaskSummaries,
   type Outcome,
 } from './api.ts';
+import type { DispatchStallView } from '../../../src/incident-escalation-shared.ts';
 import type { HeartbeatPatch } from './source.ts';
 import { subscribeLive } from './realtime.ts';
 import { expireObservations, useObservationClock } from './runtime-state.ts';
@@ -192,10 +193,14 @@ export const useTasks = () => tasks.use();
 const dispatch = sharedSource<{ paused: boolean }>(readDispatchPaused, '派工状态读取失败', ['company_meta']);
 export const useDispatch = () => dispatch.use();
 
+const dispatchStall = sharedSource<DispatchStallView>(readDispatchStall as () => Promise<Outcome<DispatchStallView>>, '派工停滞状态读取失败', ['company_meta']);
+export const useDispatchStall = () => dispatchStall.use();
+
 /** 退出登录时清空缓存，避免下一位登录者看到上一份数据。 */
 export function resetShared(): void {
   dashboard.reset();
   requirements.reset();
   tasks.reset();
   dispatch.reset();
+  dispatchStall.reset();
 }

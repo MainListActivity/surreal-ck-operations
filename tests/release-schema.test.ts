@@ -131,6 +131,7 @@ expect(schemaRequirementFor('0.13.56').schema).toBe(73);
     expect(schemaRequirementFor('0.13.94').tables).toContain('product_trial_replay');
     expect(schemaRequirementFor('0.13.97').schema).toBe(77);
     expect(schemaRequirementFor('0.13.104').schema).toBe(78);
+    expect(schemaRequirementFor('0.13.137').schema).toBe(78);
     expect(CLOUD_SCHEMA_VERSION).toBe(78);
   });
 

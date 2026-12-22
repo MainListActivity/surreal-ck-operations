@@ -1,7 +1,10 @@
 import { useLiveRefresh } from '../realtime.ts';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { outcomeText, runCommand } from '../api.ts';
-import { useTasks } from '../store.ts';
+import { useDispatchStall, useTasks } from '../store.ts';
+import {
+  incidentEscalationBadge, isIncidentRed, summarizeDispatchStall, type DispatchStallView,
+} from '../../../../src/incident-escalation-shared.ts';
 import {
   Badge, Dialog, EmptyState, ErrorState, Field, FilterTabs, Loading, NoticeLine, PageHeader, Pre, RoleSelect, Section, roleText, timeText, useAction,
 } from '../common.tsx';
@@ -47,6 +50,7 @@ const inGroup = (state: string | undefined, group: string) => {
 
 const ACTION_ZH: Record<string, string> = {
   create: '创建', claim: '领取', checkpoint: '更新进度', submit: '提交交付', review: '复核', return: '退回返工', block: '报告受阻', approve: '通过', accept: '验收通过', reject: '退回', reassign: '改派', void: '作废', release: '释放', revoked: '中止这一轮', owner_note: '老板插话', owner_reply: '老板答复',
+  incident_escalated: '严重故障单升级', incident_recovered: '告警恢复', incident_drill_closed: '演练单关闭',
 };
 
 export function TasksPage({ route }: { route: Route }) {
@@ -57,6 +61,7 @@ function TaskList({ route }: { route: Route }) {
   const shared = useTasks();
   const tasks = shared.data as TaskRow[] | undefined;
   const error = shared.error;
+  const stall = summarizeDispatchStall(useDispatchStall().data as DispatchStallView | undefined, Date.now());
   const [query, setQuery] = useState('');
   const [creating, setCreating] = useState(false);
   const group = GROUPS.some(g => g.id === route.params.s) ? route.params.s! : 'all';
@@ -71,6 +76,12 @@ function TaskList({ route }: { route: Route }) {
         description="任务完成表示执行与复核结束，不代表已上线。"
         actions={<button type="button" class="primary" onClick={() => setCreating(true)}>新建任务</button>}
       />
+      {stall ? (
+        <div class="notice err incident-stall" role="alert">
+          <span class="notice-icon" aria-hidden="true">!</span>
+          <span class="notice-text">派工停滞：{stall.reasonText} · {stall.durationText}</span>
+        </div>
+      ) : null}
       <div class="toolbar">
         <FilterTabs label="按任务状态筛选" value={group} onChange={id => { location.hash = hrefOf('tasks', undefined, { s: id === 'all' ? undefined : id }); }}
           items={GROUPS.map(g => ({ id: g.id, label: g.label, count: counts[g.id] ?? 0 }))} />
@@ -93,9 +104,10 @@ function TaskList({ route }: { route: Route }) {
             <tbody>
               {rows.map(t => {
                 const id = taskIdOf(t);
+                const escalation = incidentEscalationBadge(t);
                 return (
-                  <tr key={id} class={t.state === 'blocked' ? 'is-blocked' : undefined}>
-                    <td class="cell-title"><a class="row-link" href={hrefOf('tasks', id)}>{t.title || id}</a><span class="cell-sub" title={id}><code>#{id.slice(0, 8)}</code></span></td>
+                  <tr key={id} class={isIncidentRed(t) ? 'is-red' : t.state === 'blocked' ? 'is-blocked' : undefined}>
+                    <td class="cell-title"><a class="row-link" href={hrefOf('tasks', id)}>{t.title || id}</a>{escalation ? <span class={`tag ${escalation.tone === 'red' ? 'danger' : 'warn'} incident-escalation-tag`}>{escalation.text}</span> : null}<span class="cell-sub" title={id}><code>#{id.slice(0, 8)}</code></span></td>
                     <td data-label="状态"><Badge tone={taskTone(t.state)}>{TASK_STATE_ZH[t.state ?? ''] ?? t.state ?? '未知'}</Badge></td>
                     <td data-label="执行岗">{roleText(t.executor_role)}</td>
                     <td data-label="复核岗">{roleText(t.reviewer_role)}</td>
@@ -118,6 +130,7 @@ function TaskList({ route }: { route: Route }) {
 }
 
 function TaskDetailPage({ taskId }: { taskId: string }) {
+  const dispatchStall = useDispatchStall();
   const [detail, setDetail] = useState<TaskDetail>();
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
@@ -141,6 +154,8 @@ function TaskDetailPage({ taskId }: { taskId: string }) {
   if (!detail) return <div class="page"><PageHeader title="任务详情" crumbs={crumbs} /><Loading label="正在读取任务…" rows={5} /></div>;
 
   const t = detail.task;
+  const escalation = incidentEscalationBadge(t);
+  const stall = summarizeDispatchStall(dispatchStall.data as DispatchStallView | undefined, Date.now());
   const text = (key: string) => (typeof t[key] === 'string' && (t[key] as string).trim() ? t[key] as string : undefined);
   const description = text('requirement');
   const resources = text('resources');
@@ -163,6 +178,17 @@ function TaskDetailPage({ taskId }: { taskId: string }) {
         )}
         actions={<button type="button" class="ghost" onClick={() => setTick(x => x + 1)}>刷新</button>}
       />
+      {escalation ? (
+        <div class={`callout ${escalation.tone === 'red' ? 'tone-red' : 'tone-warn'}`} role="alert">
+          <div class="callout-body">
+            <p class="callout-title">{escalation.text}</p>
+            <div class="callout-text">
+              <p>建单后无人接单的按时长升级；{typeof t.incident_substitute === 'string' && t.incident_substitute ? `替补员工 ${t.incident_substitute}` : '未找到替补，仅提升优先级'}。高级别升级不改变任务状态，也不关闭任务。</p>
+              {stall ? <p>派工停滞：{stall.reasonText} · {stall.durationText}</p> : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
       {t.runtime_execution ? <p class="hint">执行端：{
         ({ reserved: '已预留，等待启动确认', running: '执行中', collecting: '正在保存结果', pending: '结果已保存，自动处理中',
           settled: '结果已入库', interrupted: '本轮中断，等待恢复', superseded: '执行批次已被接替', attention: '等待处理' } as Record<string, string>)[t.runtime_execution.state]
