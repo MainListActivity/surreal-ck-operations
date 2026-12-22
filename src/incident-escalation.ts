@@ -5,7 +5,7 @@
  * - 只写公司库既有表（task / audit / company_meta），不新增 schema；不调用任何外发通道，不改全局暂停和阈值。
  * - 每次写入在一个事务里重新读取并核对状态、版本、租约与在途派工；两级升级各用固定审计 id 去重。
  */
-import { RecordId, isRetryableConflict } from 'surrealdb';
+import { RecordId } from 'surrealdb';
 import type { Surreal } from 'surrealdb';
 import {
   INCIDENT_ESCALATION_LEVEL1_MS,
@@ -13,6 +13,7 @@ import {
   isEscalatableIncident,
   type DispatchStallView,
 } from './incident-escalation-shared.ts';
+import { bareId, timeMs, withConflictRetry } from './incident-recovery.ts';
 import { inWorkHours, parseWorkHours } from './work-hours.ts';
 
 const ACTOR = 'system:incident-escalation';
@@ -59,58 +60,12 @@ export interface EscalationOutcome {
   stall: DispatchStallRecord;
 }
 
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
-const isConflict = (error: unknown) => isRetryableConflict(error) || /transaction conflict|write conflict|can be retried/i.test(errorText(error));
 const isDuplicate = (error: unknown) => /incident-escalation:duplicate|incident-recovery:duplicate|already exists/i.test(errorText(error));
 const isSkipped = (error: unknown) => /incident-escalation:skipped|incident-recovery:changed/i.test(errorText(error));
 
-async function withConflictRetry<T>(work: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try { return await work(); } catch (error) {
-      if (!isConflict(error) || attempt >= 2) throw error;
-      await sleep(25 + Math.floor(Math.random() * 50));
-    }
-  }
-}
-
-function timeMs(value: unknown): number {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'string') return Date.parse(value);
-  if (value && typeof value === 'object' && 'toDate' in value && typeof (value as { toDate?: unknown }).toDate === 'function') {
-    return (value as { toDate(): Date }).toDate().getTime();
-  }
-  return NaN;
-}
-
-function bareId(value: unknown, table?: string): string {
-  let text = '';
-  if (typeof value === 'string') text = value;
-  else if (value && typeof value === 'object') {
-    const inner = (value as { id?: unknown }).id;
-    text = typeof inner === 'string' ? inner : inner !== undefined ? bareId(inner) : String(value);
-  } else text = String(value ?? '');
-  text = text.replace(/^⟨|⟩$/g, '');
-  if (table && text.startsWith(`${table}:`)) text = text.slice(table.length + 1).replace(/^⟨|⟩$/g, '');
-  return text;
-}
-
-function occurrenceIso(input: string | number | Date): string {
-  if (input instanceof Date) return input.toISOString();
-  if (typeof input === 'number') return new Date(input).toISOString();
-  if (typeof input === 'string') {
-    const parsed = Date.parse(input);
-    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : input;
-  }
-  const value = input as unknown as { toDate?: () => Date };
-  if (value && typeof value.toDate === 'function') return value.toDate().toISOString();
-  return String(input);
-}
-
 const LEVEL1_RECEIPT = (taskId: string) => new RecordId('audit', ['incident-escalation', taskId, 'level1']);
 const LEVEL2_RECEIPT = (taskId: string) => new RecordId('audit', ['incident-escalation', taskId, 'level2']);
-const RECOVERY_RECEIPT = (source: string, key: string, occurrence: string) =>
-  new RecordId('audit', ['incident-recovery', source, key, occurrence]);
 
 interface CandidateRow {
   id: RecordId;
@@ -433,67 +388,7 @@ export async function readDispatchStall(db: Surreal): Promise<DispatchStallRecor
   };
 }
 
-export interface RecoveryInput {
-  source: string;
-  key: string;
-  /** 本次故障的起始时刻（告警首次 occurred_at / 执行端告警 openedAt）。 */
-  occurrence: string | number | Date;
-  at?: number;
-}
-
-export interface RecoveryOutcome {
-  status: 'recorded' | 'duplicate' | 'pending';
-  taskId?: string;
-}
-
-/**
- * 恢复通知：按来源 + 告警键 + 本次故障（occurrence）关联到原故障单，用固定审计 id 去重。
- * 只追加审计（及原单 recovered_at），不关闭任务、不改状态、不新建「已恢复」故障单；原单尚未建出时返回 pending 等重试。
- */
-export async function recordIncidentRecovery(db: Surreal, input: RecoveryInput): Promise<RecoveryOutcome> {
-  const occurrence = occurrenceIso(input.occurrence);
-  const at = new Date(input.at ?? Date.now()).toISOString();
-  const receipt = RECOVERY_RECEIPT(input.source, input.key, occurrence);
-  const [tasks] = await db.query<[CandidateRow[]]>(
-    `SELECT id FROM task WHERE type = 'incident' AND incident_source = $source AND incident_key = $key
-       AND incident_occurrence = <datetime>$occurrence ORDER BY created_at DESC LIMIT 1;`,
-    { source: input.source, key: input.key, occurrence });
-  const task = tasks?.[0];
-  if (!task) return { status: 'pending' };
-  const taskId = bareId(task.id, 'task');
-  try {
-    const status = await withConflictRetry(async () => {
-      try {
-        const [existing] = await db.query<[unknown]>('SELECT * FROM ONLY $receipt;', { receipt });
-        if (existing !== null && existing !== undefined) return 'duplicate' as const;
-        await db.query(`BEGIN TRANSACTION;
-          LET $t = SELECT * FROM ONLY $task;
-          LET $existing = SELECT * FROM ONLY $receipt;
-          IF $t = NONE OR $t.type != 'incident' OR $t.incident_source != $source OR $t.incident_key != $key
-            OR $t.incident_occurrence != <datetime>$occurrence THEN THROW 'incident-recovery:changed'; END;
-          IF $existing = NONE {
-            CREATE $receipt CONTENT {
-              task: $task, actor: 'system:ops-alert', action: 'incident_recovered', alert_key: $key,
-              source: $source, occurrence: $occurrence, evidence: '恢复通知：本次故障已恢复',
-              at: <datetime>$at
-            };
-            UPDATE ONLY $task SET incident_recovered_at = <datetime>$at;
-          };
-          COMMIT TRANSACTION;`, {
-          task: task.id, receipt, source: input.source, key: input.key, occurrence, at,
-        }).retry(false);
-        return 'recorded' as const;
-      } catch (error) {
-        if (isDuplicate(error)) return 'duplicate' as const;
-        if (isSkipped(error)) return 'pending' as const;
-        throw error;
-      }
-    });
-    return { status, taskId };
-  } catch (error) {
-    if (isSkipped(error)) return { status: 'pending' };
-    throw error;
-  }
-}
+export { recordIncidentRecovery, replayPendingIncidentRecoveries, markAlertStreamRecovered } from './incident-recovery.ts';
+export type { RecoveryInput, RecoveryOutcome } from './incident-recovery.ts';
 
 export { INCIDENT_ESCALATION_LEVEL1_MS };

@@ -85,6 +85,8 @@ try {
     'tests/company-access.test.ts', 'tests/company-access.fork.test.ts', 'tests/command-guard.test.ts',
     // 严重故障单两级升级、停滞标红、恢复关联与并发去重（自建隔离库，RUN_SCK_INCIDENT_ESCALATION_TESTS）。
     'tests/incident-escalation.fork.test.ts',
+    // 同一告警键第二次故障时的恢复关联基线用例：升级前基线树与当前树都要过（自建隔离库，RUN_SCK_INCIDENT_ESCALATION_TESTS）。
+    'tests/incident-recovery-merge.fork.test.ts',
     // 老板端网关访问规则（自建隔离库应用 058，访问方式用生产的 055；058 之后 gateway 令牌写 protected_command / agent_policy 被拒、改删 ops_audit 被拒；RUN_SCK_OWNER_END_TESTS）。
     'owner-end/tests/gateway-access.fork.test.ts',
     // 节点记录、升级结果、回退记录与租约计数（自建隔离库，RUN_SCK_NODE_RELEASE_TESTS）。

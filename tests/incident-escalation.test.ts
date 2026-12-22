@@ -7,6 +7,7 @@ import {
   isEscalatableIncident, isIncidentRed,
 } from '../src/incident-escalation-shared.ts';
 import { orderWork, type SchedulingFact } from '../src/dispatcher/scheduling.ts';
+import { recoveryBaseKey } from '../src/incident-recovery.ts';
 
 const base = { type: 'incident', incident_escalation_policy: 1, incident_severity: 'critical', title: '[P0] 线上故障', created_at: '2026-12-21T00:00:00Z' };
 
@@ -82,9 +83,20 @@ test('演练键固定且标题注明演练', () => {
   expect(INCIDENT_ESCALATION_LEVEL2_MS).toBe(4 * 3_600_000);
 });
 
+test('恢复类投递的键形态：只有 <原键>:recovery:<标记> 才算恢复通知', () => {
+  expect(recoveryBaseKey('security-scan-freshness:surreal_ck:recovery:2026012213058')).toBe('security-scan-freshness:surreal_ck');
+  expect(recoveryBaseKey('host:recovery')).toBe('host');
+  expect(recoveryBaseKey('host:recovery:mark')).toBe('host');
+  expect(recoveryBaseKey('security-scan-freshness:surreal_ck')).toBeUndefined();
+  expect(recoveryBaseKey('runner:dispatch:0123456789abcdef:tick:synthetic')).toBeUndefined();
+  expect(recoveryBaseKey('host:recovery-service:probe')).toBeUndefined();
+});
+
 test('升级与恢复实现不包含任何外发通道', () => {
-  const source = readFileSync(join(import.meta.dir, '..', 'src', 'incident-escalation.ts'), 'utf8');
-  for (const forbidden of ['fetch(', 'nodemailer', 'sendmail', 'smtp', 'twilio', 'webhook', 'outbound_message', 'paused = true', 'paused:true']) {
-    expect(source.toLowerCase()).not.toContain(forbidden.toLowerCase());
+  for (const file of ['incident-escalation.ts', 'incident-recovery.ts', 'runner/health-alert.ts']) {
+    const source = readFileSync(join(import.meta.dir, '..', 'src', file), 'utf8');
+    for (const forbidden of ['fetch(', 'nodemailer', 'sendmail', 'smtp', 'twilio', 'webhook', 'outbound_message', 'paused = true', 'paused:true']) {
+      expect(`${file}:${source.toLowerCase()}`).not.toContain(forbidden.toLowerCase());
+    }
   }
 });

@@ -15,6 +15,7 @@ import { consolidateDue } from "../lane-notes-consolidate.ts";
 import { checkMacLandscape } from "../landscape-mac.ts";
 import { reconcileOpsAlerts } from "../ops-alert.ts";
 import { evaluateIncidentEscalations } from "../incident-escalation.ts";
+import { replayPendingIncidentRecoveries } from "../incident-recovery.ts";
 import type { TickStallSignal } from "../incident-escalation.ts";
 import { settleCompanyTurn, TurnInterruptions } from "./turn-closeout.ts";
 import { hostResources } from "../dispatcher/host.ts";
@@ -488,6 +489,12 @@ export function startDispatch(server: PluginServerContext): RunnerControl {
       await evaluateIncidentEscalations(db, { tick });
     } catch (error) {
       console.warn(`incident escalation evaluation failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
+    }
+    // 恢复待办的重放同样与派工 tick 无关：派工停滞时也要把恢复事实补记到原单。
+    try {
+      await replayPendingIncidentRecoveries(db);
+    } catch (error) {
+      console.warn(`incident recovery replay failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
     }
   };
   const escalationTimer = setInterval(() => {
