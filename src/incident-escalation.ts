@@ -37,6 +37,8 @@ export interface EvaluateOptions {
   now?: number;
   tick?: TickStallSignal;
   hook?: EscalationHook;
+  /** 只评估指定任务（演练用），不触碰其它故障单，也不改写派工停滞状态。 */
+  onlyTaskIds?: readonly string[];
 }
 
 export interface DispatchStallRecord {
@@ -360,9 +362,11 @@ export async function evaluateIncidentEscalations(db: Surreal, options: Evaluate
      FROM task WHERE type = 'incident' AND incident_escalation_policy = 1 AND state = 'ready' AND current_employee = NONE
      ORDER BY created_at, id;`);
   const outcome: EscalationOutcome = { evaluated: 0, level1: [], level2: [], skipped: [], stall: { stalled: false, at: now } };
+  const only = options.onlyTaskIds ? new Set(options.onlyTaskIds) : undefined;
   let missingSubstitute: { taskId: string; reason: string } | undefined;
   for (const task of candidates ?? []) {
     const taskId = bareId(task.id, 'task');
+    if (only && !only.has(taskId)) continue;
     const createdAt = timeMs(task.created_at);
     const rowForCheck = { ...task, created_at: createdAt };
     if (!isEscalatableIncident(rowForCheck)) continue;
@@ -409,7 +413,8 @@ export async function evaluateIncidentEscalations(db: Surreal, options: Evaluate
       }
     }
   }
-  outcome.stall = await computeStall(db, now, tick, missingSubstitute);
+  // 演练只动指定演练单，不覆盖生产派工停滞状态。
+  outcome.stall = only ? await readDispatchStall(db) : await computeStall(db, now, tick, missingSubstitute);
   return outcome;
 }
 

@@ -25,6 +25,7 @@ import { auditSummary, listAudit } from './audit.ts';
 import { commandCatalogOf } from './catalog.ts';
 import type { Caller } from './auth/caller.ts';
 import { dbRead, dbWrite } from './db-commands.ts';
+import { closeIncidentDrill, escalateIncidentDrill, incidentDrillStatus, openIncidentDrill, recoverIncidentDrill } from '../../src/runner/incident-drill.ts';
 import { withSession, type Sessions } from './db.ts';
 import type { Config } from './env.ts';
 import { cloudflareApi } from './cf.ts';
@@ -215,6 +216,7 @@ async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: stri
   switch (command) {
     case 'db.read': return dbRead(db, input);
     case 'db.write': return dbWrite(db, input);
+    case 'incident.drill': return incidentDrill(deps, db, input);
     case 'cf.api': return cloudflareApi(cfg(), { method: String(input.method ?? ''), path: String(input.path ?? ''), body: input.body }, deps.fetch);
     case 'ops.job.list': return { jobs: await listJobs(db, input) };
     case 'ops.job.get': return jobGet(db, input);
@@ -235,6 +237,36 @@ async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: stri
     case 'message.send': return release(deps, db, command, input, who);
     default: return runOwnerApi(db, command, input, who.via);
   }
+}
+
+/**
+ * 生产演练：只操作固定演练键的严重告警与演练单。`at` 是测试时钟，仅评估演练单本身，
+ * 不触碰其它故障单或派工停滞状态。
+ */
+const INCIDENT_DRILL_ACTIONS: readonly string[] = ['open', 'level1', 'level2', 'recover', 'close', 'status'];
+
+async function incidentDrill(deps: DispatchDeps, db: Surreal, input: Input): Promise<unknown> {
+  const action = input.action;
+  if (typeof action !== 'string' || !INCIDENT_DRILL_ACTIONS.includes(action)) throw new CompanyError('invalid', 'action invalid');
+  let clock = deps.now ? deps.now().getTime() : Date.now();
+  if (input.at !== undefined) {
+    if (typeof input.at !== 'string') throw new CompanyError('invalid', 'at invalid');
+    const parsed = Date.parse(input.at);
+    if (!Number.isFinite(parsed)) throw new CompanyError('invalid', 'at invalid');
+    clock = parsed;
+  }
+  if (action === 'open') return openIncidentDrill(db, { now: clock });
+  if (action === 'level1' || action === 'level2') return escalateIncidentDrill(db, { now: clock });
+  if (action === 'recover') return recoverIncidentDrill(db, { now: clock });
+  if (action === 'close') {
+    let taskId: string | undefined;
+    if (input.taskId !== undefined) {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) throw new CompanyError('invalid', 'taskId invalid');
+      taskId = input.taskId.trim();
+    }
+    return closeIncidentDrill(db, { now: clock, taskId });
+  }
+  return incidentDrillStatus(db);
 }
 
 /**

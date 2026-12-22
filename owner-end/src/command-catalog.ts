@@ -151,6 +151,7 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
 
   c('db.read', '数据与审计', '只读查询（单条 SELECT）', 'sql, vars?', { readOnly: true }),
   c('db.write', '数据与审计', '任意写入（SurrealQL）', 'sql, vars?', { risk: 'high' }),
+  c('incident.drill', '数据与审计', '严重故障单升级演练（固定演练键，只动演练单；at 为测试时钟）', 'action, at?, taskId?', { risk: 'high' }),
   c('ops.job.list', '数据与审计', '执行端作业列表', 'state?, limit?', { readOnly: true }),
   c('ops.job.get', '数据与审计', '执行端作业详情', 'id', { readOnly: true }),
   c('audit.list', '数据与审计', '审计记录（可按员工、任务、命令筛选）', 'limit?, agent?, task?, command?', { readOnly: true }),

@@ -58,10 +58,13 @@ export async function openIncidentDrill(db: Surreal, options: { now?: number } =
   };
 }
 
-export async function escalateIncidentDrill(db: Surreal, options: { now: number; tick?: TickStallSignal }): Promise<EscalationOutcome & { taskId?: string }> {
+export async function escalateIncidentDrill(db: Surreal, options: { now: number; tick?: TickStallSignal }): Promise<EscalationOutcome & { taskId: string }> {
   const task = await drillTask(db);
-  const outcome = await evaluateIncidentEscalations(db, { now: options.now, tick: options.tick ?? {} });
-  return { ...outcome, ...(task ? { taskId: taskIdOf(task) } : {}) };
+  if (!task) throw new Error('incident-drill: no open drill task');
+  const taskId = taskIdOf(task);
+  // 只评估演练单：注入时钟不会提前升级任何真实故障单，也不改写生产派工停滞状态。
+  const outcome = await evaluateIncidentEscalations(db, { now: options.now, tick: options.tick ?? {}, onlyTaskIds: [taskId] });
+  return { ...outcome, taskId };
 }
 
 export async function recoverIncidentDrill(db: Surreal, options: { now?: number } = {}): Promise<RecoveryOutcome> {
@@ -120,18 +123,4 @@ export async function runIncidentDrillCli(args: string[], company: { db: Surreal
   else if (action === 'status') result = await incidentDrillStatus(company.db);
   else throw new Error('usage: incident-drill <open|level1|level2|recover|close|status> [ISO time]');
   return result;
-}
-
-if (import.meta.main) {
-  const { loadDatabaseConfig } = await import('../config.ts');
-  const { CompanyDatabase } = await import('../database.ts');
-  const config = loadDatabaseConfig();
-  const company = new CompanyDatabase(config, { role: 'runner' });
-  try {
-    await company.connect();
-    const result = await runIncidentDrillCli(process.argv.slice(2), company);
-    console.log(JSON.stringify(result));
-  } finally {
-    await company.close();
-  }
 }

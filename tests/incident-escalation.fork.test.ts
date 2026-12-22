@@ -431,6 +431,32 @@ run('演练：固定键 + 演练标题走完整两级升级、老板端标红、
   await expect(closeIncidentDrill(company.db, { now: Date.now() + 3000, taskId: bystander.id.id } as never)).rejects.toThrow();
 });
 
+run('演练只评估演练单：注入时钟不提前升级真实严重单，也不改写派工停滞状态', async () => {
+  await resetState();
+  await clearPool();
+  const realId = await seedRawTask('fixture-real-p0', { incident_key: uniqueKey('real-p0') });
+  const stallSince = new Date(Date.now() - 2 * 3_600_000).toISOString();
+  await company.db.query(`UPSERT company_meta:dispatch_stall CONTENT { stalled: true, reason: 'update_drain',
+    detail: 'fixture', since: <datetime>$since, at: time::now() };`, { since: stallSince });
+  const beforeStall = await readDispatchStall(company.db);
+
+  await openIncidentDrill(company.db, { now: Date.now() });
+  const drill = await incidentTask(INCIDENT_ESCALATION_DRILL_KEY);
+  const createdAt = ms(drill.created_at);
+  const outcome = await escalateIncidentDrill(company.db, { now: createdAt + INCIDENT_ESCALATION_LEVEL2_MS + 60_000 });
+  expect(outcome.taskId).toBe(drill.id.id);
+  expect(outcome.evaluated).toBe(1);
+  expect(outcome.level2).toContain(drill.id.id);
+  expect(outcome.level1).not.toContain(realId);
+  expect(isIncidentRed(await taskRow(drill.id.id))).toBe(true);
+
+  const realRow = await taskRow(realId);
+  expect(realRow.incident_escalation_level).toBeUndefined();
+  expect(realRow.incident_red).toBeUndefined();
+  expect(await escalationsOf(realId)).toEqual([]);
+  expect(await readDispatchStall(company.db)).toEqual(beforeStall);
+});
+
 run('无任何外发：升级与恢复不调用网络、不写外发消息、不改全局暂停或阈值', async () => {
   await resetState();
   await clearPool();
