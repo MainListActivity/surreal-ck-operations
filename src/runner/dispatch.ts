@@ -14,6 +14,8 @@ import { magpieSessionRows, recordPendingTaskCosts, recordTaskCost } from "../ta
 import { consolidateDue } from "../lane-notes-consolidate.ts";
 import { checkMacLandscape } from "../landscape-mac.ts";
 import { reconcileOpsAlerts } from "../ops-alert.ts";
+import { evaluateIncidentEscalations } from "../incident-escalation.ts";
+import type { TickStallSignal } from "../incident-escalation.ts";
 import { settleCompanyTurn, TurnInterruptions } from "./turn-closeout.ts";
 import { hostResources } from "../dispatcher/host.ts";
 /**
@@ -477,6 +479,23 @@ export function startDispatch(server: PluginServerContext): RunnerControl {
     const timer = setTimeout(() => { wake = undefined; resolve(); }, ms);
     wake = () => { wake = undefined; clearTimeout(timer); resolve(); };
   });
+  // 严重故障单升级与派工停滞记录不由派工 tick 驱动：tick 卡住/跳过/失败时也按自己的计时器运行。
+  let lastTickSignal: TickStallSignal = {};
+  let skippedStreak = 0;
+  let escalationBusy = false;
+  const evaluateIncidents = async (db: Company['db']['db'], tick: TickStallSignal) => {
+    try {
+      await evaluateIncidentEscalations(db, { tick });
+    } catch (error) {
+      console.warn(`incident escalation evaluation failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
+    }
+  };
+  const escalationTimer = setInterval(() => {
+    if (stopped || escalationBusy) return;
+    escalationBusy = true;
+    void company().then(ctx => scopedTick(() => evaluateIncidents(ctx.db.db, lastTickSignal), () => {})).catch(() => {})
+      .finally(() => { escalationBusy = false; });
+  }, 30_000);
 
 
 async function runLifecycleGc(ctx: Company): Promise<void> {
@@ -547,6 +566,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
       let phase: DispatchPhase = 'init';
       let fault: DispatchFault | undefined | null;
       let current: Company | undefined;
+      let passSignal: TickStallSignal = {};
       try {
         const ctx: Company = await timing.measure("init", () => company());
         current = ctx;
@@ -614,6 +634,8 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           phase = 'tick';
           const previousAt = ctx.dispatcher.dispatchSnapshot().at;
           const report = await timing.measure("tick", () => ctx.dispatcher.tick());
+          if (report.skipped) { skippedStreak++; passSignal = { skipped: report.skipped, consecutiveSkipped: skippedStreak }; }
+          else { skippedStreak = 0; passSignal = {}; }
           const resourceSample = hostResources(serviceHome());
           const resourceConfig = await ctx.workforce.config();
           lastDispatchTelemetry = {
@@ -652,10 +674,14 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
         failures++;
         wait = Math.min(wait * 2 ** Math.min(failures, 5), 300_000);
         fault = { phase, category: dispatchCategory(error) };
+        skippedStreak = 0;
+        passSignal = { failed: true };
         console.error(`tick failed: ${phase}/${fault.category} at=${new Date().toISOString()} cause=${dispatchCause(error)}`);
         // A dropped SurrealDB socket never heals on its own; rebuild it so the next tick can run.
         if (current) await current.db.ensureConnected().catch(() => {});
       } finally {
+        lastTickSignal = passSignal;
+        if (current) await scopedTick(() => evaluateIncidents(current!.db.db, passSignal), () => {});
         await scopedTick(() => health.observe(fault, async event => {
           if (!current) throw new Error('dispatch database unavailable');
           await publishRunnerAlert(current.db.db, { ...event, nodeId: JSON.stringify([current.nodeId, runner]) });
@@ -764,6 +790,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
   const stop = () => {
     stopped = true;
     clearInterval(runnerBeat);
+    clearInterval(escalationTimer);
     stopWatch();
     interruptions.stop();
     wake?.();

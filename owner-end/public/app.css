@@ -267,6 +267,12 @@ button.tiny { min-height: 26px; padding: 0 8px; font-size: 12.5px; }
 .status-line { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; margin: 0; }
 .priority { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
 .priority.p0 { color: var(--blocked); }
+.data-table tr.is-red td { background: color-mix(in srgb, var(--blocked) 10%, transparent); }
+.data-table tr.is-red .row-link { color: var(--blocked); font-weight: 600; }
+.incident-escalation-tag { margin-left: 8px; white-space: normal; }
+.callout.tone-red { border-left: 3px solid var(--blocked); }
+.callout.tone-red .callout-title::before { background: var(--blocked); }
+.callout.tone-warn .callout-title::before { background: var(--decide); }
 .priority.p1 { color: var(--text); }
 .next-step { font-weight: 500; font-size: 13px; }
 .next-step.tone-decide { color: var(--text); font-weight: 600; }

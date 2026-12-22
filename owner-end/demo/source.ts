@@ -72,6 +72,10 @@ export async function readDispatchPausedData(): Promise<{ paused: boolean }> {
   return { paused: out.paused === true };
 }
 
+export async function readDispatchStallData(): Promise<Record<string, unknown>> {
+  return { stalled: false };
+}
+
 export async function readTaskSummariesData(): Promise<Array<Record<string, unknown>>> {
   const out = await postCmd<{ tasks?: Array<Record<string, unknown>> }>('task.list');
   return out.tasks ?? [];

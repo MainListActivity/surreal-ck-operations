@@ -1799,6 +1799,11 @@ export class Dispatcher {
       exclusion?: ReviewExclusion, anchorHome?: string) => {
       const home = task?.repoPath ?? anchorHome ?? this.deps.env.opsRepo;
       const eligible = eligibleInsts(role, home, task, excludeSubmitter, exclusion);
+      // 严重故障单 30 分钟无人接单时选出的替补员工优先；仅当它此刻仍合格、有空时生效。
+      if (task?.incidentSubstitute) {
+        const substitute = eligible.find(inst => inst.id === task.incidentSubstitute);
+        if (substitute) return substitute;
+      }
       // Oneshot: a task never lands on an unrelated session's context. No continuing session means a new one,
       // except an explicit same-project/same-domain continuation the pool already admitted.
       if (cfg.sessionPolicy === 'oneshot' && task) {

@@ -8,6 +8,8 @@ import { memo } from 'preact/compat';
 import { readBoard, readChains, outcomeText } from '../api.ts';
 import type { ChainRow, MessageChain } from '../../../../src/message-chain.ts';
 import { Empty, NoticeLine, PageHeader, Panel, roleText, useAction } from '../common.tsx';
+import { useDispatchStall } from '../store.ts';
+import { summarizeDispatchStall, type DispatchStallView } from '../../../../src/incident-escalation-shared.ts';
 import {
   buildBoardView, clockText, draftOf, isDirty, translationView, type BoardViewModel, type Drafts, type EmployeeView, type MessageView,
   type QueueView, type TranslationView,
@@ -173,6 +175,8 @@ function TranslateBox(p: TranslateBoxProps) {
 }
 
 export function BoardPage({ drafts, onDraft, onDraftSaved }: BoardPageProps) {
+  const dispatchStall = useDispatchStall();
+  const stall = summarizeDispatchStall(dispatchStall.data as DispatchStallView | undefined, Date.now());
   const [state, setState] = useState<BoardState>({ flash: new Set() });
   const [picks, setPicks] = useState<Readonly<Record<string, string>>>({});
   const [previews, setPreviews] = useState<Readonly<Record<string, Preview>>>({});
@@ -356,6 +360,7 @@ export function BoardPage({ drafts, onDraft, onDraftSaved }: BoardPageProps) {
         )}
       />
       {state.error ? <p class="notice err" role="alert"><span class="notice-text">看板读取失败：{state.error}</span></p> : null}
+      {stall ? <p class="notice err incident-stall" role="alert"><span class="notice-icon" aria-hidden="true">!</span><span class="notice-text">派工停滞：{stall.reasonText} · {stall.durationText}</span></p> : null}
       <NoticeLine notice={notice} />
       {!board && !state.error ? <p class="hint" role="status">正在读取员工动态…</p> : null}
 

@@ -7,7 +7,7 @@ import { accessToken, clearSession, parseMeFromToken, signOutLocal, type Fetcher
 import { errorText } from './model.ts';
 import type { OwnerBoard } from './types.ts';
 import {
-  readBoardData, readChainsData, readDashboardData, readDispatchPausedData, readHeartbeatsData,
+  readBoardData, readChainsData, readDashboardData, readDispatchPausedData, readDispatchStallData, readHeartbeatsData,
   readRequirementsWithStageData, readTaskSummariesData, runOwnerCommand, runsInPage, SourceError,
   type HeartbeatPatch, type SourceDiagnostic,
 } from './source.ts';
@@ -144,6 +144,7 @@ async function fromSource<T>(read: () => Promise<T>): Promise<Outcome<T>> {
 export const readBoard = (): Promise<Outcome<OwnerBoard>> => fromSource(readBoardData);
 export const readChains = () => fromSource(readChainsData);
 export const readDispatchPaused = () => fromSource(readDispatchPausedData);
+export const readDispatchStall = () => fromSource(readDispatchStallData);
 export const readTaskSummaries = () => fromSource(readTaskSummariesData);
 export const readRequirementsWithStage = (project?: string, offset = 0) =>
   fromSource(() => readRequirementsWithStageData(project, offset));

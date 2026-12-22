@@ -6,7 +6,7 @@
  * 本地设计模式（demo/server.ts）把本模块替换为 demo/source.ts，不连接任何数据库。
  */
 import { AuthenticationError, InvalidSessionError, NotAllowedError, RecordId, Surreal, Table, ThrownError } from 'surrealdb';
-import { readBoard } from '../../../src/board.ts';
+import { readBoard, RUNNER_STALE_MS } from '../../../src/board.ts';
 import type { Requirement } from '../../../src/iteration/requirements.ts';
 import { readMessageChains, type MessageChain } from '../../../src/message-chain.ts';
 import { readRuntimeDashboard, type HostMetrics, type RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
@@ -348,10 +348,39 @@ export async function readTaskSummariesData(): Promise<Array<Record<string, unkn
   try {
     return normalizePlain(await withSession(async (db) => {
       const [rows] = await db.query<[Array<Record<string, unknown>>]>(
-        'SELECT id, title, state, project, executor_role, reviewer_role, type, parent, runtime_execution, created_at, updated_at FROM task ORDER BY created_at DESC LIMIT 300;',
+        `SELECT id, title, state, project, executor_role, reviewer_role, type, parent, runtime_execution, created_at, updated_at,
+                incident_escalation_level, incident_red, incident_priority_boost, incident_substitute,
+                incident_substitute_reason, incident_escalation_at, incident_escalation_reason, incident_recovered_at,
+                incident_severity, incident_source, incident_key
+         FROM task ORDER BY created_at DESC LIMIT 300;`,
       );
       return rows ?? [];
     }));
+  } catch (error) {
+    throw classify(error);
+  }
+}
+
+/** 执行端写入的派工停滞状态（原因、起始时间）；没有记录即未停滞。 */
+export async function readDispatchStallData(): Promise<Record<string, unknown>> {
+  try {
+    return normalizePlain(await withSession(async (db) => {
+      const [row, beats] = await db.query<[Record<string, unknown> | undefined, Array<{ at?: unknown }>]>(
+        'SELECT stalled, reason, detail, since, at, skipped, consecutive FROM ONLY company_meta:dispatch_stall;\nSELECT at FROM runner_heartbeat;',
+      );
+      if (row?.stalled === true) return row;
+      const times = (beats ?? []).map(beat => {
+        const at = beat.at as { toDate?: () => Date } | string | undefined;
+        return at && typeof at === 'object' && typeof at.toDate === 'function' ? at.toDate().getTime()
+          : typeof at === 'string' ? Date.parse(at) : typeof at === 'number' ? at : NaN;
+      }).filter(Number.isFinite);
+      const latest = times.length ? Math.max(...times) : NaN;
+      if (Number.isFinite(latest) && Date.now() - latest > RUNNER_STALE_MS) {
+        return { stalled: true, reason: 'runner_offline', detail: `最近心跳 ${new Date(latest).toISOString()}`,
+          since: new Date(latest).toISOString(), at: new Date().toISOString() };
+      }
+      return row ?? { stalled: false };
+    })) as Record<string, unknown>;
   } catch (error) {
     throw classify(error);
   }

@@ -198,6 +198,16 @@ export interface TaskRow {
   work_intent?: WorkIntent;
   worktree?: WorktreeAssignment;
   repo_path?: string;
+  /** 严重故障单升级（schemaless）：级别、优先、替补与标红。 */
+  incident_escalation_level?: number;
+  incident_priority_boost?: boolean;
+  incident_substitute?: string | null;
+  incident_red?: boolean;
+  incident_escalation_policy?: number;
+  incident_severity?: string;
+  incident_source?: string;
+  incident_key?: string;
+  incident_occurrence?: unknown;
   /** Screenplay-revision edge fields (schema 015). */
   revises?: RecordId;
   superseded_by?: RecordId;

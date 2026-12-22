@@ -315,6 +315,10 @@ export interface SupervisedTask {
   codeRepoPath?: string;
   /** Effective project (task override, else the goal's project, else 'company'). Domain reuse compares it exactly. */
   projectId?: string;
+  /** 严重故障单升级：优先排队、替补员工、级别（0/1/2）。 */
+  incidentEscalationLevel?: number;
+  incidentPriorityBoost?: boolean;
+  incidentSubstitute?: string;
 }
 
 /** What Jev reads for a release or escalation decision. */
@@ -341,7 +345,10 @@ const supervised = (row: TaskRow): SupervisedTask => {
     kind: v.kind, title: v.title,
     ownerRerouted: row.owner_rerouted === true, repoPath: row.repo_path ?? undefined,
     codeRepoPath: row.code_repo_path ?? undefined,
-    projectId: row.project ? asId(row.project) : row.goal_project ? asId(row.goal_project) : 'company' };
+    projectId: row.project ? asId(row.project) : row.goal_project ? asId(row.goal_project) : 'company',
+    incidentEscalationLevel: typeof row.incident_escalation_level === 'number' ? row.incident_escalation_level : undefined,
+    incidentPriorityBoost: row.incident_priority_boost === true,
+    incidentSubstitute: typeof row.incident_substitute === 'string' && row.incident_substitute ? row.incident_substitute : undefined };
 };
 
 const COOLDOWN_BASE = 30 * 60;
@@ -1111,6 +1118,7 @@ export class Workforce {
               current_employee, submitted_by, previous_employee, dispatch_blocked_phase, dispatch_blocked_since,
               lease_expires_at, progress_at, blocked_to, resume_state, resume_role, quota_resets_at, owner_rerouted,
               code_repo_path, project, delivery_id, fence, provider_failures, model_tier, worktree, created_at,
+              incident_escalation_level, incident_priority_boost, incident_substitute,
               code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path, goal.project AS goal_project
        FROM task WHERE state IN ['ready', 'doing', 'review', 'blocked']${this.runner ? ' AND (current_employee = NONE OR current_employee IN (SELECT VALUE record::id(id) FROM employee WHERE runner_id = $runner OR ($legacy AND runner_id = NONE)))' : ''} ORDER BY created_at, id;`,
       this.runner ? { runner: this.runner.id, legacy: this.runner.adoptLegacy === true } : {});
@@ -1212,12 +1220,19 @@ export class Workforce {
    * Approval is immutable; editing a new draft cannot reprioritize the approved scope. */
   async schedulingFacts(taskIds: readonly string[]): Promise<Map<string, SchedulingFact>> {
     if (!taskIds.length) return new Map();
-    const [since, [runs]] = await Promise.all([
+    const [since, [runs], [flags]] = await Promise.all([
       this.readySince(taskIds),
       this.db.query<[Array<{ requirement: string; revision: number; tasks: string[] }>]>(
         'SELECT requirement, revision, tasks FROM requirement_execution WHERE tasks CONTAINSANY $tasks;', { tasks: [...taskIds] }),
+      this.db.query<[Array<{ id: RecordId; incident_escalation_level?: number; incident_priority_boost?: boolean }>]>(
+        'SELECT id, incident_escalation_level, incident_priority_boost FROM task WHERE id IN $ids;', { ids: taskIds.map(task => id('task', task)) }),
     ]);
-    const facts = new Map<string, SchedulingFact>([...since].map(([task, readyAt]) => [task, { readyAt }]));
+    const escalated = new Set((flags ?? []).filter(row => (row.incident_escalation_level ?? 0) >= 1 || row.incident_priority_boost === true)
+      .map(row => asId(row.id)));
+    const facts = new Map<string, SchedulingFact>([...since].map(([task, readyAt]) => [
+      task, { readyAt, ...(escalated.has(task) ? { escalated: true } : {}) },
+    ]));
+    for (const task of escalated) if (!facts.has(task)) facts.set(task, { escalated: true });
     const keys = [...new Set(runs.filter(r => typeof r.requirement === 'string' && Number.isInteger(r.revision))
       .map(r => `${r.requirement}:${r.revision}`))];
     if (!keys.length) return facts;
@@ -1233,8 +1248,9 @@ export class Workforce {
         || !Number.isInteger(priority) || priority! < 0 || priority! > 3) continue;
       for (const task of run.tasks) {
         if (!wanted.has(task) || ambiguous.has(task)) continue;
-        if (facts.get(task)?.requirement) { facts.set(task, { readyAt: since.get(task) }); ambiguous.add(task); continue; }
-        facts.set(task, { readyAt: since.get(task), priority, requirement: run.requirement, revision: run.revision });
+        const base = { readyAt: since.get(task), ...(escalated.has(task) ? { escalated: true } : {}) };
+        if (facts.get(task)?.requirement) { facts.set(task, base); ambiguous.add(task); continue; }
+        facts.set(task, { ...base, priority, requirement: run.requirement, revision: run.revision });
       }
     }
     return facts;
