@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { RecordId, type Surreal } from 'surrealdb';
+import { AGGREGATE_ID, PENDING_RECOVERY_ID, RECOVERY_RECEIPT, recoveryBaseKey } from './incident-recovery.ts';
 
 const BACKUP_RUNBOOK = '[SurrealDB 离站备份手册](https://github.com/MainListActivity/surreal_ck/blob/main/docs/runbooks/surrealdb-offsite-backup.md)';
 const PADDLE_RUNBOOK = '[Paddle 计费与 Webhook](https://github.com/MainListActivity/surreal_ck/blob/main/docs/adr/paddle-hosted-workspace-quota.md) · [Paddle 签名验证](https://developer.paddle.com/webhooks/signature-verification)';
@@ -18,6 +19,9 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
     ORDER BY received_at, id LIMIT 32;`,
     { runnerKey: RUNNER_ALERT_KEY.source, incident: new RecordId('route', 'incident') });
   for (const incoming of pending ?? []) {
+    const recoveryKey = recoveryBaseKey(incoming.key);
+    // 恢复类投递不是新故障：只追加到原单，不另建「已恢复」故障单。
+    if (recoveryKey && await applyRecoveryDelivery(db, incoming, recoveryKey)) continue;
     const key = incoming.key.toLowerCase();
     const resources = key.startsWith('paddle-') ? PADDLE_RUNBOOK : key.includes('backup') ? BACKUP_RUNBOOK : RELEASE_RUNBOOK;
     await db.query(`BEGIN TRANSACTION;
@@ -50,7 +54,9 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
           UPDATE $task.id SET
             requirement = IF requirement = incident_snapshot { $summary } ELSE { requirement },
             context = IF context = incident_snapshot { $summary } ELSE { context },
-            incident_snapshot = $summary;
+            incident_snapshot = $summary,
+            -- 重复告警合并进同一张单：记下本次故障，之后的恢复通知才能回到这张单上。
+            incident_occurrences = array::append(incident_occurrences ?? [], <datetime>$incoming.occurred_at);
         } ELSE {
           CREATE $next CONTENT {
             type: 'incident', kind: 'task', state: 'ready', resume_state: 'ready', version: 1, fence: 0,
@@ -61,6 +67,7 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
             created_at: time::now(),
             incident_source: $incoming.source, incident_key: $incoming.key, incident_severity: $severity,
             incident_occurrence: $incoming.occurred_at,
+            incident_occurrences: [<datetime>$incoming.occurred_at],
             incident_escalation_policy: IF $severity = 'critical' { 1 } ELSE { 0 }
           };
           CREATE audit CONTENT { task: $next, actor: 'system:ops-alert', action: 'create', version: 1, at: time::now() };
@@ -81,4 +88,59 @@ export async function reconcileOpsAlerts(db: Surreal): Promise<void> {
       resources,
     }).retry();
   }
+}
+
+/**
+ * 恢复类投递（键形如 `<原键>:recovery:<标记>`）只追加到同一来源同一告警键的原单：
+ * 不新建「已恢复」故障单、不关闭原单、不改原单状态。
+ * 原单还没建出时留下可重放待办，恢复事实不丢；完全找不到原单痕迹时按普通故障处理，不吞掉告警。
+ * 返回 true 表示这条投递已按恢复通知处理。
+ */
+async function applyRecoveryDelivery(db: Surreal, delivery: { id: RecordId; source: string; key: string }, baseKey: string): Promise<boolean> {
+  const [aggregate] = await db.query<[unknown]>('SELECT id FROM ONLY $aggregate;', { aggregate: AGGREGATE_ID(delivery.source, baseKey) });
+  const [tasks] = await db.query<[Array<{ id: RecordId }>]>(
+    `SELECT id FROM task WHERE type = 'incident' AND incident_source = $source AND incident_key = $baseKey LIMIT 1;`,
+    { source: delivery.source, baseKey });
+  if ((aggregate === null || aggregate === undefined) && !(tasks?.length)) return false;
+  const [rows] = await db.query<[Array<{ occurred_at?: unknown }>]>(
+    'SELECT occurred_at FROM $delivery LIMIT 1;', { delivery: delivery.id });
+  const occurred = rows?.[0]?.occurred_at;
+  const occurrence = occurred instanceof Date ? occurred.toISOString()
+    : typeof occurred === 'string' ? occurred : new Date().toISOString();
+  await db.query(`BEGIN TRANSACTION;
+    LET $incoming = SELECT * FROM ONLY $delivery;
+    IF $incoming != NONE {
+      LET $aggregate = SELECT * FROM ONLY $baseAggregate;
+      LET $linked = SELECT id, state FROM ONLY $aggregate.task;
+      LET $open = (SELECT VALUE id FROM task WHERE type = 'incident' AND incident_source = $source
+        AND incident_key = $baseKey AND state NOT IN ['done', 'void'] ORDER BY created_at DESC LIMIT 1);
+      LET $target = IF $linked != NONE { $linked.id } ELSE IF array::len($open) > 0 { $open[0] } ELSE { NONE };
+      IF $target != NONE {
+        LET $existing = SELECT * FROM ONLY $receipt;
+        IF $existing = NONE {
+          CREATE $receipt CONTENT {
+            task: $target, actor: 'system:ops-alert', action: 'incident_recovered', alert_key: $baseKey,
+            source: $source, occurrence: <datetime>$occurrence, evidence: '恢复通知：本次故障已恢复',
+            at: <datetime>$occurrence
+          };
+          UPDATE ONLY $target SET incident_recovered_at = <datetime>$occurrence;
+        };
+        UPDATE $baseAggregate SET severity = 'info', detail = {status: true},
+          occurred_at = <datetime>$occurrence, last_at = <datetime>$occurrence, received_at = time::now() RETURN NONE;
+      } ELSE {
+        UPSERT $pending CONTENT {
+          kind: 'incident_recovery_pending', source: $source, key: $baseKey,
+          occurrence: <datetime>$occurrence, at: <datetime>$occurrence, created_at: time::now()
+        } RETURN NONE;
+      };
+      DELETE $delivery;
+    };
+    COMMIT TRANSACTION;`, {
+    delivery: delivery.id,
+    baseAggregate: AGGREGATE_ID(delivery.source, baseKey),
+    receipt: RECOVERY_RECEIPT(delivery.source, baseKey, occurrence),
+    pending: PENDING_RECOVERY_ID(delivery.source, baseKey, occurrence),
+    source: delivery.source, baseKey, occurrence,
+  }).retry();
+  return true;
 }

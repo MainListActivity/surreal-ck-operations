@@ -7,6 +7,7 @@ import { reconcileOpsAlerts } from '../src/ops-alert.ts';
 import {
   evaluateIncidentEscalations, readDispatchStall, recordIncidentRecovery,
 } from '../src/incident-escalation.ts';
+import { replayPendingIncidentRecoveries } from '../src/incident-recovery.ts';
 import {
   INCIDENT_ESCALATION_DRILL_KEY, INCIDENT_ESCALATION_DRILL_TITLE,
   INCIDENT_ESCALATION_LEVEL1_MS, INCIDENT_ESCALATION_LEVEL2_MS,
@@ -352,6 +353,81 @@ run('恢复通知按来源、告警键和本次故障关联并去重：只追加
   expect(incidents).toHaveLength(2);
   expect(incidents.every(i => !i.title.includes('恢复'))).toBe(true);
   expect(second.state).toBe('ready');
+});
+
+run('同一告警键第二次故障合并进同一张单：恢复通知回到这张单，不丢也不重建', async () => {
+  await resetState();
+  await clearPool();
+  const key = uniqueKey('merge-recovery');
+  const at0 = new Date(Date.now() - 120_000).toISOString();
+  await reportAlert({ key, at: at0 });
+  const first = await incidentTask(key);
+  // 同一告警键的第二次故障：故障单还开着，合并进同一张单，不重置建单时间。
+  const at2 = new Date(Date.now() - 60_000).toISOString();
+  await reportAlert({ key, at: at2 });
+  const merged = await incidentTask(key);
+  expect(merged.id.id).toBe(first.id.id);
+
+  const recovered = await recordIncidentRecovery(company.db, { source: 'surreal-ck-server', key, occurrence: at2, at: Date.now() });
+  expect(recovered).toMatchObject({ status: 'recorded', taskId: first.id.id });
+  expect((await escalationsOf(first.id.id)).filter(e => e.action === 'incident_recovered')).toHaveLength(1);
+  expect((await taskRow(first.id.id)).state).toBe('ready');
+  const [incidents] = await company.db.query<[Array<{ id: string }>]>(
+    "SELECT id FROM task WHERE type = 'incident' AND incident_source = 'surreal-ck-server' AND incident_key = $key;", { key });
+  expect(incidents).toHaveLength(1);
+});
+
+run('恢复类投递只追加到原单：不再新建「已恢复」故障单', async () => {
+  await resetState();
+  await clearPool();
+  const key = uniqueKey('recovery-delivery');
+  const at0 = new Date(Date.now() - 120_000).toISOString();
+  await reportAlert({ key, at: at0 });
+  const original = await incidentTask(key);
+
+  // 外部探测的恢复通知：键形如 <原键>:recovery:<标记>。
+  await reportAlert({ key: `${key}:recovery:20260101000000`, severity: 'warning', title: '探测已恢复',
+    at: new Date(Date.now() - 30_000).toISOString() });
+
+  const [incidents] = await company.db.query<[Array<{ id: string; title: string }>]>(
+    "SELECT id, title FROM task WHERE type = 'incident' AND incident_source = 'surreal-ck-server' AND incident_key = $key;", { key });
+  expect(incidents).toHaveLength(1);
+  expect(incidents[0].title.includes('已恢复')).toBe(false);
+  const [allTasks] = await company.db.query<[Array<{ incident_key?: string }>]>(
+    "SELECT incident_key FROM task WHERE type = 'incident' AND incident_source = 'surreal-ck-server';");
+  expect(allTasks.filter(row => String(row.incident_key ?? '').startsWith(`${key}:recovery:`))).toEqual([]);
+  expect((await escalationsOf(original.id.id)).filter(e => e.action === 'incident_recovered')).toHaveLength(1);
+  expect((await taskRow(original.id.id)).incident_recovered_at).toBeTruthy();
+  // 同一告警键的聚合行标记为已恢复；恢复投递本身不再单独建单。
+  const [aggregate] = await company.db.query<[{ severity: string; task?: unknown } | null]>(
+    'SELECT severity, task FROM ONLY $aggregate;', { aggregate: new RecordId('ops_alert', ['surreal-ck-server', key]) });
+  expect(aggregate?.severity).toBe('info');
+  const [alertRows] = await company.db.query<[Array<{ key?: string }>]>(
+    "SELECT key FROM ops_alert WHERE source = 'surreal-ck-server';");
+  expect(alertRows.filter(row => String(row.key ?? '').startsWith(`${key}:recovery:`))).toEqual([]);
+});
+
+run('找不到原单时不丢恢复事实：留下可重放待办，原单建出后补记', async () => {
+  await resetState();
+  await clearPool();
+  const key = uniqueKey('pending-recovery');
+  const at0 = new Date(Date.now() - 120_000).toISOString();
+  const pending = await recordIncidentRecovery(company.db, { source: 'surreal-ck-server', key, occurrence: at0, at: Date.now() });
+  expect(pending.status).toBe('pending');
+  const [todos] = await company.db.query<[Array<{ id: string; key: string }>]>(
+    "SELECT id, key FROM company_meta WHERE kind = 'incident_recovery_pending' AND key = $key;", { key });
+  expect(todos).toHaveLength(1);
+
+  // 原单建出后重放：恢复事实补记到原单，待办清掉。
+  await reportAlert({ key, at: at0 });
+  const task = await incidentTask(key);
+  const replay = await replayPendingIncidentRecoveries(company.db);
+  expect(replay.applied).toBeGreaterThan(0);
+  expect((await taskRow(task.id.id)).incident_recovered_at).toBeTruthy();
+  expect((await escalationsOf(task.id.id)).filter(e => e.action === 'incident_recovered')).toHaveLength(1);
+  const [left] = await company.db.query<[Array<{ id: string }>]>(
+    "SELECT id FROM company_meta WHERE kind = 'incident_recovery_pending' AND key = $key;", { key });
+  expect(left).toEqual([]);
 });
 
 run('派工停滞时升级与标红照常生效，老板端可读停滞原因和已停时长', async () => {
