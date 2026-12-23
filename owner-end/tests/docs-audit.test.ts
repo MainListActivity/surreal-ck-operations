@@ -2,6 +2,8 @@ import { test, expect } from 'bun:test';
 import { CompanyError } from '../../src/core-errors.ts';
 import { documentAudit, documentAuditName } from '../src/docs-audit.ts';
 import type { AuditEntry } from '../../src/command-guard.ts';
+import { DocsClientError } from '../src/knowledge/docs-call.ts';
+import type { DocsField } from '../src/knowledge/docs-service.ts';
 const marker = 'SYNTHETIC_CONTENT_DO_NOT_LOG';
 const commands = ['mcp.docs_search','mcp.docs_get','mcp.docs_put','docs.list_drafts','docs.publish','docs.retract'];
 for (const command of commands) test(command + ' releases data only to caller', async () => {
@@ -33,6 +35,25 @@ test('unknown names never echo the supplied suffix; audit outage withholds respo
   await expect(documentAudit('docs.'+marker,'owner','fixture',async r => {rows.push(r);},async () => {ran=true;})).rejects.toThrow('文档请求无效');
   expect(ran).toBe(false); expect(rows[1]?.command).toBe('docs.unknown');
   await expect(documentAudit(commands[0]!,'agent','fixture',async () => {throw Error(marker);},async () => marker)).rejects.toThrow('文档审计不可用');
+});
+
+test('only fixed document categories and allowlisted fields can cross the audit boundary', async () => {
+  const rows: AuditEntry[] = [];
+  for (const [failure, expected] of [
+    [new DocsClientError('invalid', 'ledger'), { code: 'invalid', field: 'ledger', category: 'invalid_field' }],
+    [new DocsClientError('invalid', marker as DocsField), { code: 'invalid', field: 'arguments', category: 'invalid_field' }],
+    [new DocsClientError('content_denied', 'body'), { code: 'invalid', message: '内容被拒', category: 'content_denied' }],
+  ] as const) {
+    failure.message = marker;
+    let caught: unknown;
+    try { await documentAudit('mcp.docs_put','agent','fixture',async row => {rows.push(row);},async()=>{throw failure;}); }
+    catch (error) { caught = error; }
+    expect(caught).toMatchObject(expected);
+    expect((caught as Error).message).not.toContain(marker);
+    if (expected.category === 'content_denied') expect((caught as DocsClientError).field).toBeUndefined();
+  }
+  expect(JSON.stringify(rows)).not.toContain(marker);
+  expect(rows.filter(row => row.outcome === 'error').map(row => row.reason)).toEqual(['invalid','invalid','invalid']);
 });
 
 test('failed attempt audit prevents handler execution; failed completion does not release content', async()=>{

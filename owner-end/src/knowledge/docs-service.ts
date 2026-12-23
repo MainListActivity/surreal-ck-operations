@@ -4,15 +4,16 @@ import { containsRestrictedDocsText } from './docs-admission.ts';
 
 export type Ledger = 'decision' | 'dispatch';
 export type Failure = 'unavailable' | 'forbidden' | 'invalid' | 'content_denied' | 'not_found' | 'conflict';
+export type DocsField = 'arguments' | 'docId' | 'draftId' | 'baseVersion' | 'version' | 'ledger' | 'requestKey' | 'title' | 'body' | 'query' | 'limit';
 export class DocsError extends Error {
   readonly code: Failure;
-  constructor(code: Failure) { super(code); this.name = 'DocsError'; this.code = code; }
+  constructor(code: Failure, readonly field?: DocsField) { super(code); this.name = 'DocsError'; this.code = code; }
 }
 // Internal control flow only, never a public success by itself.
 export class DocsRequestKeyCollision extends DocsError {
   constructor() { super('unavailable'); }
 }
-const fail = (code: Failure): never => { throw new DocsError(code); };
+const fail = (code: Failure, field?: DocsField): never => { throw new DocsError(code, field); };
 export interface MachinePrincipal { subject: string; registered: boolean; allowed: boolean }
 export interface ReviewPrincipal { subject: string; isOwner: boolean }
 export interface Draft {
@@ -54,17 +55,18 @@ export interface DocsConfig {
 }
 type Data = Record<string, unknown>;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const DOCS_INPUT_LIMITS = Object.freeze({ uuidPattern: ID.source, version: Number.MAX_SAFE_INTEGER - 1, query: 512, title: 240, body: 65536, searchLimit: 5 });
 const fields = (x: unknown, allowed: string[]): Data => {
   if (x === null || typeof x !== 'object' || Array.isArray(x)
       || ![Object.prototype, null].includes(Object.getPrototypeOf(x))
-      || Object.keys(x).some(k => !allowed.includes(k))) return fail('invalid');
+      || Object.keys(x).some(k => !allowed.includes(k))) return fail('invalid', 'arguments');
   return x as Data;
 };
-const uuid = (x: unknown): string => typeof x === 'string' && ID.test(x) ? x : fail('invalid');
-const version = (x: unknown): number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0 && x < Number.MAX_SAFE_INTEGER ? x : fail('invalid');
-const limitOf = (x: unknown, max: number) => x === undefined ? max : typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= max ? x : fail('invalid');
-const textOf = (x: unknown, bytes: number): string => {
-  if (typeof x !== 'string' || Buffer.byteLength(x) > bytes || x.trim().length === 0 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(x)) return fail('invalid');
+const uuid = (x: unknown, field: DocsField): string => typeof x === 'string' && ID.test(x) ? x : fail('invalid', field);
+const version = (x: unknown, field: DocsField): number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0 && x <= DOCS_INPUT_LIMITS.version ? x : fail('invalid', field);
+const limitOf = (x: unknown, max: number) => x === undefined ? max : typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= max ? x : fail('invalid', 'limit');
+const textOf = (x: unknown, bytes: number, field: DocsField): string => {
+  if (typeof x !== 'string' || Buffer.byteLength(x) > bytes || x.trim().length === 0 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(x)) return fail('invalid', field);
   return x.normalize('NFKC').replace(/\r\n?/g, '\n').trim();
 };
 function checkText(...parts: string[]) { if (parts.some(containsRestrictedDocsText)) fail('content_denied'); }
@@ -88,24 +90,25 @@ export class InternalDocs {
   private machine(p: MachinePrincipal) { this.gate(); if (p?.registered !== true || p.allowed !== true || !p.subject) fail('forbidden'); }
   private owner(p: ReviewPrincipal) { this.gate(); if (p?.isOwner !== true || !p.subject) fail('forbidden'); }
   private async searchImpl(p: MachinePrincipal, raw: unknown) {
-    this.machine(p); const a=fields(raw,['query','limit']); const q=textOf(a.query,512);
-    const n = limitOf(a.limit, 5);
+    this.machine(p); const a=fields(raw,['query','limit']); const q=textOf(a.query,DOCS_INPUT_LIMITS.query,'query');
+    const n = limitOf(a.limit, DOCS_INPUT_LIMITS.searchLimit);
     checkText(q);
     let terms: string[];
-    try { terms = queryWindows(q); } catch { return fail('invalid'); }
+    try { terms = queryWindows(q); } catch { return fail('invalid', 'query'); }
     return { hits: (await this.repo.searchPublished(terms, n)).slice(0, n).map(hit) };
   }
   private async getImpl(p: MachinePrincipal, raw: unknown) {
-    this.machine(p); const a=fields(raw,['docId']); const row=await this.repo.getPublished(uuid(a.docId));
+    this.machine(p); const a=fields(raw,['docId']); const docId=uuid(a.docId,'docId');
+    const row=await this.repo.getPublished(docId);
     if (!row) return fail('not_found'); return {...hit(row),body:row.body};
   }
   private async putImpl(p: MachinePrincipal, raw: unknown) {
     this.machine(p); const a=fields(raw,['docId','baseVersion','ledger','title','body','requestKey']);
-    const id=a.docId===undefined ? null : uuid(a.docId); const base=version(a.baseVersion);
-    if (!id && base!==0) return fail('invalid');
-    const ledger=a.ledger; if (ledger!=='decision' && ledger!=='dispatch') return fail('invalid');
-    const key=uuid(a.requestKey), title=textOf(a.title,240), body=textOf(a.body,65536);
-    if (/[\r\n\t]/.test(title)) return fail('invalid'); checkText(title,body);
+    const id=a.docId===undefined ? null : uuid(a.docId,'docId'); const base=version(a.baseVersion,'baseVersion');
+    if (!id && base!==0) return fail('invalid','baseVersion');
+    const ledger=a.ledger; if (ledger!=='decision' && ledger!=='dispatch') return fail('invalid','ledger');
+    const key=uuid(a.requestKey,'requestKey'), title=textOf(a.title,DOCS_INPUT_LIMITS.title,'title'), body=textOf(a.body,DOCS_INPUT_LIMITS.body,'body');
+    if (/[\r\n\t]/.test(title)) return fail('invalid','title'); checkText(title,body);
     if (!this.config.admit) return fail('unavailable');
     let admission; try { admission=await this.config.admit({actor:p.subject,ledger,title,body}); } catch { return fail('unavailable'); }
     if (admission!=='allow') return fail('content_denied');
@@ -138,13 +141,13 @@ export class InternalDocs {
   }
   private async listDraftsImpl(p: ReviewPrincipal, raw: unknown) {
     this.owner(p); const a=fields(raw,['draftId','limit']); if (a.draftId!==undefined) {
-      if (a.limit!==undefined) return fail('invalid'); const d=await this.repo.getDraft(uuid(a.draftId));
+      if (a.limit!==undefined) return fail('invalid','limit'); const d=await this.repo.getDraft(uuid(a.draftId,'draftId'));
       if (!d || d.status!=='draft') return fail('not_found'); return {draft:{...draftMeta(d),body:d.body}};
     }
     const n=limitOf(a.limit,30); return {drafts:(await this.repo.listDrafts(n)).slice(0,n).map(draftMeta)};
   }
   private async publishImpl(p: ReviewPrincipal, raw: unknown) {
-    this.owner(p); const a=fields(raw,['draftId','baseVersion']);const draftId=uuid(a.draftId), base=version(a.baseVersion);
+    this.owner(p); const a=fields(raw,['draftId','baseVersion']);const draftId=uuid(a.draftId,'draftId'), base=version(a.baseVersion,'baseVersion');
     return this.repo.transaction(async tx=>{
       const d=await tx.draft(draftId); if(!d)return fail('not_found'); if(d.baseVersion!==base)return fail('conflict');
       const h=await tx.head(d.docId);
@@ -154,8 +157,8 @@ export class InternalDocs {
     });
   }
   private async retractImpl(p: ReviewPrincipal, raw: unknown) {
-    this.owner(p); const a=fields(raw,['docId','version']); const docId=uuid(a.docId), v=version(a.version);
-    if (!v) return fail('invalid');
+    this.owner(p); const a=fields(raw,['docId','version']); const docId=uuid(a.docId,'docId'), v=version(a.version,'version');
+    if (!v) return fail('invalid','version');
     return this.repo.transaction(async tx=>{
       const h=await tx.head(docId); if(!h)return fail('not_found');
       if (!h.publishedDraft && h.version===v+1) return {docId,version:h.version};
