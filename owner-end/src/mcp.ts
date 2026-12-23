@@ -23,8 +23,8 @@ import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LI
 import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
 import { documentAudit, documentAuditName } from './docs-audit.ts';
 import { requireDocsGrant } from '../../src/knowledge/docs-access.ts';
-import { docsCall } from './knowledge/docs-call.ts';
-import type { InternalDocs } from './knowledge/docs-service.ts';
+import { docsCall, DocsClientError } from './knowledge/docs-call.ts';
+import { DOCS_INPUT_LIMITS, type InternalDocs } from './knowledge/docs-service.ts';
 import { auditSummary } from './audit.ts';
 import { ALGORITHMS, jwksFor } from './auth/jwt.ts';
 import type { Sessions } from './db.ts';
@@ -131,7 +131,8 @@ function toolSuccess(value: unknown) {
 
 function toolError(error: unknown) {
   const payload = error instanceof CompanyError
-    ? { error: { code: error.code, message: clip(redactText(error.message), 200) } }
+    ? { error: { code: error.code, message: clip(redactText(error.message), 200),
+      ...(error instanceof DocsClientError ? { category: error.category, ...(error.field ? { field: error.field } : {}) } : {}) } }
     : { error: { code: 'internal', message: '工具执行失败' } };
   return {
     isError: true as const,
@@ -810,17 +811,38 @@ function buildServer(ctx: ToolContext): McpServer {
 
   const docs = ctx.deps.docs;
   if (docs && ctx.deps.cfg.docsGrants?.length) {
-    // Lenient protocol field types keep user data out of generated validation failures;
-    // the audited service applies strict shapes, bounds and fixed errors before any I/O.
+    // Advertise the strict service contract via Zod JSON Schema metadata. Keep
+    // protocol parsing lenient so SDK-generated errors never echo submitted data
+    // or bypass the grant check and document audit. InternalDocs alone validates.
+    const caps = DOCS_INPUT_LIMITS;
+    const uuid = (description: string) => ({ type: 'string', minLength: 36, maxLength: 36, pattern: caps.uuidPattern, description });
+    // maxLength is JSON Schema's character ceiling, not a UTF-8 byte check. The
+    // extension and description advertise the actual byte limit; the service enforces it.
+    const plainText = (maxLength: number, description: string) => ({ type: 'string', minLength: 1, maxLength, 'x-maxUtf8Bytes': maxLength, description });
+    const schema = (fields: Record<string, Record<string, unknown>>, required: string[]) => {
+      const shape = Object.fromEntries(Object.entries(fields).map(([field, meta]) => [field, z.unknown().optional().meta(meta)]));
+      return z.object(shape).passthrough().meta({ required, additionalProperties: false });
+    };
     const tools = [
-      { name: 'docs_search', fields: ['query', 'limit'], description: 'Search current published internal documents by keywords.', run: docs.search.bind(docs) },
-      { name: 'docs_get', fields: ['docId'], description: 'Read a current published document by ID.', run: docs.get.bind(docs) },
-      { name: 'docs_put', fields: ['docId', 'baseVersion', 'ledger', 'title', 'body', 'requestKey'], description: 'Submit an internal decision or dispatch draft for owner review.', run: docs.put.bind(docs) },
+      { name: 'docs_search', description: '按关键词搜索已发布的内部文档。query 必填；limit 可选（默认 5，最多 5）。', run: docs.search.bind(docs), inputSchema: schema({
+        query: plainText(caps.query, '必填非空关键词。原文最多 512 UTF-8 字节；规范化后最多 256 个 UTF-16 码元，须含有效检索词，去重后最多 64 个。'),
+        limit: { type: 'integer', minimum: 1, maximum: caps.searchLimit, default: caps.searchLimit, description: '返回条数，1..5，省略为 5。' },
+      }, ['query']) },
+      { name: 'docs_get', description: '以小写 UUID 读取已发布文档。docId 必填。', run: docs.get.bind(docs), inputSchema: schema({
+        docId: uuid('已发布文档 ID，小写 UUID。'),
+      }, ['docId']) },
+      { name: 'docs_put', description: '提交内部决策或派工草稿，待老板审核。新建时省略 docId 并传 baseVersion=0；更新时传 docId 与当前版本。ledger 只能为 decision 或 dispatch。requestKey 为小写 UUID，同次请求重试使用同一值。', run: docs.put.bind(docs), inputSchema: schema({
+        docId: uuid('更新已有文档时必填的小写 UUID；新建时省略。'),
+        baseVersion: { type: 'integer', minimum: 0, maximum: caps.version, description: '必填，新建传 0；更新传当前版本。' },
+        ledger: { type: 'string', enum: ['decision', 'dispatch'], description: '必填：decision 决策或 dispatch 派工。' },
+        title: plainText(caps.title, '必填非空标题，原文最多 240 UTF-8 字节，规范化后为单行且不含制表符。'),
+        body: plainText(caps.body, '必填非空正文，原文最多 65536 UTF-8 字节。须通过既有文档安全校验。'),
+        requestKey: uuid('必填小写 UUID；同一请求重试使用同一键。'),
+      }, ['baseVersion', 'ledger', 'title', 'body', 'requestKey']) },
     ] as const;
     for (const tool of tools) {
-      const shape = Object.fromEntries(tool.fields.map(field => [field, z.unknown().optional()]));
       server.registerTool(tool.name, {
-        description: tool.description, inputSchema: z.object(shape).passthrough(),
+        description: tool.description, inputSchema: tool.inputSchema,
       }, guard<Record<string, unknown>>(ctx, `mcp.${tool.name}`, async args => {
         const principal = await principalOf(ctx);
         const grant = requireDocsGrant(ctx.deps.cfg.docsGrants ?? [], ctx.token.sub, principal);

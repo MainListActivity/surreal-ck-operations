@@ -1,6 +1,7 @@
 // A document operation never hands its input, output, exception or trace to audit.
 import { CompanyError } from '../../src/core-errors.ts';
 import type { AuditEntry, ActorKind } from '../../src/command-guard.ts';
+import { DocsClientError } from './knowledge/docs-call.ts';
 
 const known = new Set(['mcp.docs_search','mcp.docs_get','mcp.docs_put','docs.list_drafts','docs.publish','docs.retract']);
 export function documentAuditName(command: string): string | undefined {
@@ -12,6 +13,9 @@ const messages = {
   not_found: '未找到文档', conflict: '文档操作冲突', unavailable: '文档服务不可用',
 } as const;
 function fixedError(error: unknown): CompanyError {
+  if (error instanceof DocsClientError) {
+    return new DocsClientError(error.category === 'content_denied' ? 'content_denied' : 'invalid', error.field);
+  }
   const code = error instanceof CompanyError && Object.hasOwn(messages, error.code)
     ? error.code as keyof typeof messages : 'unavailable';
   return new CompanyError(code, messages[code]);

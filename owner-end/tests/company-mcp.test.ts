@@ -15,6 +15,7 @@ import { handleCompanyMcp, verifyMcpToken, type McpDeps } from '../src/mcp.ts';
 import { authenticate } from '../src/auth/caller.ts';
 import { HARD_OWNER_ONLY, matchesCommand } from '../../src/command-guard.ts';
 import { runOwnerApi } from '../src/commands.ts';
+import { InternalDocs, type DocsRepository } from '../src/knowledge/docs-service.ts';
 
 const ORIGIN = 'https://company.test.invalid';
 const RESOURCE = `${ORIGIN}/api/mcp`;
@@ -712,4 +713,119 @@ test('dormant docs tools require a grant and live subject, not a task lease; pri
   for (const marker of [query, title, 'synthetic-body-sentinel', 'synthetic-draft-sentinel', 'synthetic-raw-error-sentinel', key]) {
     expect(JSON.stringify([calls, missing.calls])).not.toContain(marker);
   }
+});
+
+test('docs tools/list advertises required, typed and bounded document fields', async () => {
+  const fixture = await keyFixture();
+  const key = await signToken(fixture, { sub: SUB, ac: 'agent', scope: 'openid company.work' }, { audience: RESOURCE });
+  const { db } = mcpDb({ principals: [PRINCIPAL] });
+  const docs = new InternalDocs({} as DocsRepository);
+  const allowed = { ...cfg, docsGrants: [{ sub: SUB, provider: PRINCIPAL.providers[0]! }] };
+  const response = await handleCompanyMcp(authed(rpc('tools/list'), key), deps(db, { docs, cfg: allowed, keys: fixture.keys }));
+  expect(response.status).toBe(200);
+  const body = await response.json() as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean } }> } };
+  const schemaOf = (name: string) => body.result.tools.find(tool => tool.name === name)!.inputSchema;
+  const put = schemaOf('docs_put'), search = schemaOf('docs_search'), get = schemaOf('docs_get');
+  expect((put.required ?? []).slice().sort()).toEqual(['baseVersion', 'body', 'ledger', 'requestKey', 'title']);
+  expect(put.additionalProperties).toBe(false);
+  expect(put.properties.ledger).toMatchObject({ type: 'string', enum: ['decision', 'dispatch'] });
+  expect(put.properties.baseVersion).toMatchObject({ type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 });
+  expect(JSON.stringify(put.properties.baseVersion)).toContain('新建传 0');
+  expect(put.properties.requestKey).toMatchObject({ type: 'string', minLength: 36, maxLength: 36 });
+  const uuidPattern = new RegExp((put.properties.requestKey as { pattern: string }).pattern);
+  expect(uuidPattern.test('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')).toBe(true);
+  expect(uuidPattern.test('AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA')).toBe(false);
+  expect(put.properties.docId).toMatchObject({ type: 'string', minLength: 36, maxLength: 36 });
+  expect(put.properties.title).toMatchObject({ type: 'string', maxLength: 240, 'x-maxUtf8Bytes': 240 });
+  expect(put.properties.body).toMatchObject({ type: 'string', maxLength: 65536, 'x-maxUtf8Bytes': 65536 });
+  expect(search.required).toEqual(['query']);
+  expect(search.additionalProperties).toBe(false);
+  expect(search.properties.query).toMatchObject({ type: 'string', maxLength: 512, 'x-maxUtf8Bytes': 512 });
+  expect(search.properties.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 5 });
+  expect(get.required).toEqual(['docId']);
+  expect(get.additionalProperties).toBe(false);
+});
+
+test('docs MCP returns bounded field labels and generic safety category, never input or raw diagnostics', async () => {
+  const fixture = await keyFixture();
+  const key = await signToken(fixture, { sub: SUB, ac: 'agent', scope: 'openid company.work' }, { audience: RESOURCE });
+  const { db, calls } = mcpDb({ principals: [PRINCIPAL] });
+  const allowed = { ...cfg, docsGrants: [{ sub: SUB, provider: PRINCIPAL.providers[0]! }] };
+  const marker = 'synthetic-opaque-private-marker';
+  const rejectedContent = '客户资料：合成样例'; // same benign denial fixture as docs-service.test.ts
+  let io = 0, admissions = 0;
+  const repo = new Proxy({} as DocsRepository, { get() { io++; throw new Error(marker); } });
+  const docs = new InternalDocs(repo, { enabled: () => true, admit: async () => { admissions++; return 'deny'; } });
+  const input = () => ({ title: '示例决策', body: '普通测试说明', ledger: 'decision', requestKey: crypto.randomUUID(), baseVersion: 0 });
+  const missingFields: Array<[string, Record<string, unknown>, string]> = ['ledger', 'baseVersion', 'title', 'body', 'requestKey'].map(field => {
+    const args: Record<string, unknown> = input(); delete args[field]; return ['docs_put', args, field];
+  });
+  const checks: Array<[string, Record<string, unknown>, string]> = [
+    ...missingFields,
+    ['docs_put', { ...input(), ledger: marker }, 'ledger'],
+    ['docs_put', { ...input(), baseVersion: 1 }, 'baseVersion'],
+    ['docs_put', { ...input(), baseVersion: Number.MAX_SAFE_INTEGER }, 'baseVersion'],
+    ['docs_put', { ...input(), requestKey: 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA' }, 'requestKey'],
+    ['docs_put', { ...input(), docId: marker }, 'docId'],
+    ['docs_put', { ...input(), title: '字'.repeat(81) }, 'title'],
+    ['docs_put', { ...input(), body: 'x'.repeat(65537) }, 'body'],
+    ['docs_put', { ...input(), body: '字'.repeat(21846) }, 'body'],
+    ['docs_put', { ...input(), [marker]: marker }, 'arguments'],
+    ['docs_get', { docId: marker }, 'docId'],
+    ['docs_search', {}, 'query'],
+    ['docs_search', { query: { value: marker } }, 'query'],
+    ['docs_search', { query: 'alpha beta '.repeat(26) }, 'query'],
+    ['docs_search', { query: '字'.repeat(171) }, 'query'],
+    ['docs_search', { query: '普通', limit: 6 }, 'limit'],
+  ];
+  for (const [name, args] of [['docs_put', { ...input(), body: rejectedContent }], ['docs_search', { query: rejectedContent }], ['docs_put', input()]] as const) {
+    const output = (await callTool(key, db, name, args, { docs, cfg: allowed, keys: fixture.keys })).body;
+    expect(resultOf(output)?.isError).toBe(true);
+    expect(resultOf(output)?.structuredContent).toEqual({ error: { code: 'invalid', category: 'content_denied', message: '内容被拒' } });
+    expect(JSON.stringify(output)).not.toContain(rejectedContent);
+  }
+  for (const [name, args, field] of checks) {
+    const output = (await callTool(key, db, name, args, { docs, cfg: allowed, keys: fixture.keys })).body;
+    expect(resultOf(output)?.isError).toBe(true);
+    expect(resultOf(output)?.structuredContent).toMatchObject({ error: { code: 'invalid', category: 'invalid_field', field } });
+    expect(JSON.stringify(output)).not.toContain(marker);
+  }
+  const missing = mcpDb({ principals: [] });
+  const unauthorized = resultOf((await callTool(key, missing.db, 'docs_put', { ledger: marker }, { docs, cfg: allowed, keys: fixture.keys })).body);
+  expect(unauthorized?.structuredContent).toMatchObject({ error: { code: 'forbidden' } });
+  expect(JSON.stringify(unauthorized)).not.toContain(marker);
+  expect(io).toBe(0);
+  expect(admissions).toBe(1);
+  for (const raw of [marker, rejectedContent, key]) {
+    expect(JSON.stringify([calls, missing.calls])).not.toContain(raw);
+  }
+});
+
+test('docs MCP keeps existing UTF-8 exact limits and normalization semantics', async () => {
+  const fixture = await keyFixture();
+  const key = await signToken(fixture, { sub: SUB, ac: 'agent', scope: 'openid company.work' }, { audience: RESOURCE });
+  const { db } = mcpDb({ principals: [PRINCIPAL] });
+  const allowed = { ...cfg, docsGrants: [{ sub: SUB, provider: PRINCIPAL.providers[0]! }] };
+  const admitted: Array<{ title: string; body: string }> = [];
+  const searches: Array<{ terms: readonly string[]; limit: number }> = [];
+  const unexpected = async (): Promise<never> => { throw new Error('unexpected repository operation'); };
+  const repo: DocsRepository = {
+    async searchPublished(terms, limit) { searches.push({ terms, limit }); return []; },
+    transaction: unexpected, getPublished: unexpected, listDrafts: unexpected, getDraft: unexpected,
+  };
+  const docs = new InternalDocs(repo, { enabled: () => true, admit: async ({ title, body }) => { admitted.push({ title, body }); return 'deny'; } });
+  const input = (title: string, body: string) => ({ title, body, ledger: 'dispatch', requestKey: crypto.randomUUID(), baseVersion: 0 });
+  for (const args of [input('字'.repeat(80), '字'.repeat(21845) + 'x'), input(' \tＡ合成标题 \r\n', ' 普通合成说明\r\n ')]) {
+    const r = resultOf((await callTool(key, db, 'docs_put', args, { docs, cfg: allowed, keys: fixture.keys })).body);
+    expect(r?.structuredContent).toEqual({ error: { code: 'invalid', category: 'content_denied', message: '内容被拒' } });
+  }
+  expect(admitted).toHaveLength(2);
+  expect(Buffer.byteLength(admitted[0]!.title)).toBe(240);
+  expect(Buffer.byteLength(admitted[0]!.body)).toBe(65536);
+  expect(admitted[1]).toEqual({ title: 'A合成标题', body: '普通合成说明' });
+  for (const query of ['字'.repeat(170) + 'aa', ' '.repeat(250) + '普通' + ' '.repeat(250)]) {
+    const r = resultOf((await callTool(key, db, 'docs_search', { query }, { docs, cfg: allowed, keys: fixture.keys })).body);
+    expect(r?.structuredContent).toEqual({ hits: [] });
+  }
+  expect(searches).toEqual([{ terms: ['字字', 'aa'], limit: 5 }, { terms: ['普通'], limit: 5 }]);
 });
