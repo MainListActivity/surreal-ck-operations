@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ActivationRefusedError, isActivationRefused, NativeRuntime, nativeArgs, parseNativeResult, type NativeOptions, type NativeSession } from '../src/runner/native.ts';
+import { ActivationRefusedError, isActivationRefused, NativeRuntime, nativeArgs, parseNativeResult, STARTING_REAP_GRACE_MS, UNSTARTED_SESSION_ERROR, type NativeOptions, type NativeSession } from '../src/runner/native.ts';
 import type { SpawnInput, TurnEnded } from '../src/runner/contracts.ts';
 
 const input = (provider = 'factory-droid'): SpawnInput => ({ title: 'SCK · fixture', provider, model: 'fixture-model',
@@ -237,7 +237,7 @@ test('原生回合结束通知失败后持久保存结果，重启只重放结�
   } finally { await replacement?.close(); await f.close(); }
 });
 
-test('真实执行端进程 SIGKILL 后内核锁释放，可接管但不自动激活或重发', async () => {
+test('真实执行端进程 SIGKILL 后内核锁释放，可接管；未激活 starting 持久落 error 且不自动激活或重发', async () => {
   const root = mkdtempSync(join(tmpdir(), 'sck-native-process-crash-'));
   const source = new URL('../src/runner/native.ts', import.meta.url).pathname;
   const script = join(root, 'runner.ts');
@@ -265,7 +265,11 @@ test('真实执行端进程 SIGKILL 后内核锁释放，可接管但不自动�
     expect(await replacement.exited).toBe(0);
     const recovered = JSON.parse(readFileSync(join(root, 'reopened'), 'utf8'));
     expect(recovered).toHaveLength(1); expect(recovered[0][1].status).toBe('error');
-    expect(readFileSync(join(root, 'sessions.json'), 'utf8')).toBe(before);
+    const after = JSON.parse(readFileSync(join(root, 'sessions.json'), 'utf8')) as { sessions: NativeSession[] };
+    expect(after.sessions[0]?.status).toBe('error');
+    expect(after.sessions[0]?.notStarted).toBe(true);
+    expect(after.sessions[0]?.error).toBe(UNSTARTED_SESSION_ERROR);
+    expect(after.sessions[0]?.pendingEnd).toBeUndefined();
     // Permanent inode remains; takeover never deletes the lock or replays a prompt.
   } finally { if (child && child.exitCode === null) { child.kill(); await child.exited; } rmSync(root, { recursive: true, force: true }); }
 }, 10000);
@@ -522,4 +526,122 @@ test('原生开始镜像超时不重派，结束事件仍等真实开始镜像',
     expect(starts).toBe(1);
     expect(f.events[0]?.outcome.kind).toBe('completed');
   } finally { release?.(); await f.close(); }
+});
+
+test('M1 启动入口：超期 starting 无 pid/turn 持久落 error；重读/重启幂等且无业务成功回执', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sck-native-m1-starting-'));
+  const ghost: NativeSession = {
+    id: 'native:test:b2d58b26-ghost', host: 'test', provider: 'claude', title: 'SCK · fixture',
+    cwd: tmpdir(), model: 'm', labels: { employee_id: 'retired-fixture' }, status: 'starting',
+    // Legacy row: no spawnedAt, no pid, no turn — same shape as the production .142 ghost.
+  };
+  writeFileSync(join(root, 'sessions.json'), JSON.stringify({ version: 1, host: 'test', workspaces: [], sessions: [ghost] }));
+  const events: TurnEnded[] = [];
+  const options: NativeOptions = {
+    root, host: 'test',
+    command: () => { throw new Error('不得启动/重发'); },
+    environment: async () => ({}),
+    onEnded: async event => { events.push(event); },
+  };
+  let first: NativeRuntime | undefined;
+  let second: NativeRuntime | undefined;
+  try {
+    first = new NativeRuntime(options);
+    expect(first.describe(ghost.id)?.status).toBe('error');
+    expect(first.describe(ghost.id)?.notStarted).toBe(true);
+    expect(first.describe(ghost.id)?.error).toBe(UNSTARTED_SESSION_ERROR);
+    expect(first.activationRefused(ghost.id)).toBe(true);
+    expect((await first.list()).get(ghost.id)?.status).toBe('error');
+    const persisted = JSON.parse(readFileSync(join(root, 'sessions.json'), 'utf8')) as { sessions: NativeSession[] };
+    expect(persisted.sessions[0]).toMatchObject({
+      id: ghost.id, status: 'error', notStarted: true, error: UNSTARTED_SESSION_ERROR,
+    });
+    expect(persisted.sessions[0]?.pendingEnd).toBeUndefined();
+    expect(persisted.sessions[0]?.pid).toBeUndefined();
+    expect(persisted.sessions[0]?.turnId).toBeUndefined();
+    await first.recoverFinishedTurns();
+    await first.heartbeat();
+    expect(events).toHaveLength(0);
+    await first.close();
+    first = undefined;
+    second = new NativeRuntime(options);
+    expect(second.describe(ghost.id)?.status).toBe('error');
+    expect(second.describe(ghost.id)?.notStarted).toBe(true);
+    expect(second.activationRefused(ghost.id)).toBe(true);
+    await second.recoverFinishedTurns();
+    expect(events).toHaveLength(0);
+    const again = JSON.parse(readFileSync(join(root, 'sessions.json'), 'utf8')) as { sessions: NativeSession[] };
+    expect(again.sessions[0]?.status).toBe('error');
+    expect(again.sessions[0]?.error).toBe(UNSTARTED_SESSION_ERROR);
+  } finally {
+    await second?.close();
+    await first?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M2 运行入口：宽限后收割未激活 starting 并解锁排空；短窗/在途/存活负例不误收', async () => {
+  let now = 1_000_000;
+  const events: TurnEnded[] = [];
+  const f = fixture(success, {
+    activityClock: () => now,
+    onEnded: async event => { events.push(event); },
+    command: () => { throw new Error('负例不得启动'); },
+  });
+  // Keep a second live runtime path for the "still launching / within grace" checks via spawn only.
+  const live = fixture(`require('fs').writeFileSync(process.env.FIXTURE_ROOT + '/ready', 'ready'); process.stdin.resume(); setInterval(() => {}, 1000);`, {
+    activityClock: () => now,
+  });
+  try {
+    // Positive: spawn then abandon past grace → error, notStarted, no pendingEnd, list not running.
+    const abandoned = await f.runtime.spawn(input());
+    expect((await f.runtime.status(abandoned))?.status).toBe('running'); // starting projected as running
+    expect(f.runtime.describe(abandoned)?.status).toBe('starting');
+    now += STARTING_REAP_GRACE_MS - 1;
+    expect((await f.runtime.list()).get(abandoned)?.status).toBe('running');
+    expect(f.runtime.describe(abandoned)?.status).toBe('starting');
+    now += 2;
+    expect((await f.runtime.list()).get(abandoned)?.status).toBe('error');
+    expect(f.runtime.describe(abandoned)?.status).toBe('error');
+    expect(f.runtime.describe(abandoned)?.notStarted).toBe(true);
+    expect(f.runtime.describe(abandoned)?.error).toBe(UNSTARTED_SESSION_ERROR);
+    expect(f.runtime.activationRefused(abandoned)).toBe(true);
+    const disk = JSON.parse(readFileSync(join(f.root, 'sessions.json'), 'utf8')) as { sessions: NativeSession[] };
+    expect(disk.sessions.find(s => s.id === abandoned)).toMatchObject({
+      status: 'error', notStarted: true, error: UNSTARTED_SESSION_ERROR,
+    });
+    expect(disk.sessions.find(s => s.id === abandoned)?.pendingEnd).toBeUndefined();
+    // Replay reconcile: no duplicate close, no business end.
+    expect((await f.runtime.list()).get(abandoned)?.status).toBe('error');
+    await f.runtime.recoverFinishedTurns();
+    expect(events).toHaveLength(0);
+
+    // Negative: within grace stays starting.
+    const fresh = await f.runtime.spawn(input());
+    expect(f.runtime.describe(fresh)?.status).toBe('starting');
+    now += STARTING_REAP_GRACE_MS - 10;
+    expect((await f.runtime.list()).get(fresh)?.status).toBe('running');
+    expect(f.runtime.describe(fresh)?.status).toBe('starting');
+
+    // Negative: activated / live process must not be reaped as unstarted.
+    const liveId = await live.runtime.spawn(input());
+    await live.runtime.activate(liveId);
+    await until(() => existsSync(join(live.root, 'ready')));
+    now += STARTING_REAP_GRACE_MS + 1_000;
+    expect((await live.runtime.status(liveId))?.status).toBe('running');
+    expect(live.runtime.describe(liveId)?.status).toBe('running');
+    expect(live.runtime.describe(liveId)?.notStarted).toBeUndefined();
+    expect(live.runtime.describe(liveId)?.error === UNSTARTED_SESSION_ERROR).toBe(false);
+
+    // Negative: stop() on starting is explicit cancel, not the overdue reap path; still notStarted.
+    const canceled = await f.runtime.spawn(input());
+    await f.runtime.stop(canceled);
+    expect(f.runtime.describe(canceled)?.status).toBe('error');
+    expect(f.runtime.describe(canceled)?.error).toBe('首轮激活前取消');
+    expect(f.runtime.activationRefused(canceled)).toBe(true);
+    expect(events).toHaveLength(0);
+  } finally {
+    await live.close();
+    await f.close();
+  }
 });

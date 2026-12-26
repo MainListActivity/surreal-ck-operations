@@ -11,6 +11,14 @@ import { isLaneProvider, nativeArgs, type NativeProvider } from './native-args.t
 import { QUOTA_ERROR } from '../dispatcher/quota-failure.ts';
 import { unavailableProviderMessage } from '../dispatcher/provider-failover.ts';
 export { nativeArgs, type NativeProvider };
+/**
+ * Grace after spawn before an unactivated `starting` session may be reaped.
+ * Matches dispatcher UNBOUND_LEASE_GRACE_SECONDS: activate is same-tick after spawn,
+ * so five minutes means the dispatch path abandoned the session.
+ */
+export const STARTING_REAP_GRACE_MS = 5 * 60_000;
+/** Persisted when a never-started starting record is closed on recovery or runtime reap. */
+export const UNSTARTED_SESSION_ERROR = '启动前未激活：已确认无进程/回合';
 export interface NativeSession {
   id: string; host: string; provider: NativeProvider; nativeSessionId?: string;
   title: string; cwd: string; model: string; thinking?: string; mode?: string;
@@ -18,6 +26,8 @@ export interface NativeSession {
   status: 'starting' | 'running' | 'idle' | 'error' | 'unknown' | 'archived';
   pendingEnd?: TurnEnded;
   turnId?: string; pid?: number; error?: string; inputTokens?: number; notStarted?: true;
+  /** Clock ms when spawn() wrote `starting`; used only for the unactivated reap grace. */
+  spawnedAt?: number;
 }
 interface State { version: 1; host: string; sessions: NativeSession[]; workspaces: RuntimeWorkspace[] }
 export interface NativeOptions {
@@ -143,7 +153,10 @@ export function parseNativeResult(provider: NativeProvider, output: string): Nat
 import { ActivationRefusedError } from './activation-refused.ts';
 export { ActivationRefusedError, isActivationRefused } from './activation-refused.ts';
 /** 这些文本只会出现在子进程创建之前；历史记录按它们补记 notStarted，其他错误一律不补。 */
-const PRE_START_ERROR_TEXTS = new Set(['员工身份或 sidecar 通道不可用', '原生启动命令必须使用绝对路径', '执行端正在关闭']);
+const PRE_START_ERROR_TEXTS = new Set([
+  '员工身份或 sidecar 通道不可用', '原生启动命令必须使用绝对路径', '执行端正在关闭',
+  UNSTARTED_SESSION_ERROR, '首轮激活前取消',
+]);
 const isPreStartError = (error: unknown): error is string =>
   typeof error === 'string' && (PRE_START_ERROR_TEXTS.has(error)
     || (error.startsWith('本节点没有配置 ') && error.endsWith(' 的员工沙箱命令')));
@@ -162,10 +175,14 @@ export class NativeRuntime implements AgentRuntime {
   private readonly pending = new Map<string, string>();
   private readonly processes = new Map<string, { child: ChildProcessWithoutNullStreams; done: Promise<void>; cancel: () => void; kill: (signal: NodeJS.Signals) => void; checkExit: () => void }>();
   private readonly launches = new Set<Promise<void>>();
+  /** Session ids whose launch() is on the stack (including the pre-running pendingEnd await). */
+  private readonly launching = new Set<string>();
   private readonly turns = new Set<Promise<void>>();
   private readonly settling = new Map<string, string>();
   private readonly logs = new Map<string, string>();
   private readonly activities = new Map<string, ActivityCollector>();
+  /** First wall-clock observation of a legacy starting row that has no spawnedAt. */
+  private readonly startingSeenAt = new Map<string, number>();
   activity(): AgentActivity[] { return [...this.activities.values()].map(a => a.snapshot()); }
   acknowledgeActivity(agent: string, turn: string): void {
     const activity = this.activities.get(turn);
@@ -200,8 +217,15 @@ export class NativeRuntime implements AgentRuntime {
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
       if (state) {
         if (state.version !== 1 || state.host !== options.host) throw new Error('会话存储版本或执行节点不匹配');
+        let dirty = false;
         for (const session of state.sessions) {
-          if (session.status === 'running' || session.status === 'starting' || session.status === 'unknown') {
+          if (session.status === 'starting' && !validPid(session.pid) && !session.turnId) {
+            // Never-started ghost: missing pid is NOT process-exit evidence. Persist the close.
+            session.status = 'error';
+            session.error = UNSTARTED_SESSION_ERROR;
+            session.notStarted = true;
+            dirty = true;
+          } else if (session.status === 'running' || session.status === 'starting' || session.status === 'unknown') {
             if (session.host === options.host && !isLaneProvider(session.provider) && validPid(session.pid)) {
               // An adopted process has no new 'close' listener in this runner. Recheck until proven gone.
               this.adoptedPids.add(session.id);
@@ -210,12 +234,15 @@ export class NativeRuntime implements AgentRuntime {
               session.status = validPid(session.pid) && alive(session.pid) ? 'unknown' : 'error';
             }
             session.error = '执行端中断；先核对原回合，不自动重发';
+            dirty = true;
           } else if (session.status === 'error' && session.pid === undefined && session.nativeSessionId === undefined
             && isPreStartError(session.error)) session.notStarted = true;
           this.sessions.set(session.id, session);
         }
         for (const workspace of state.workspaces) this.workspaces.set(workspace.workspaceId, workspace);
         this.reconcileExitedSessions();
+        // Persist recovery closes so a later reader of sessions.json does not revive a drain block.
+        if (dirty) this.save();
       }
     } catch (error) { this.releaseWriter(); throw error; }
   }
@@ -247,6 +274,26 @@ export class NativeRuntime implements AgentRuntime {
       this.adoptedPids.delete(id); changed = true;
       console.info('[native] reaped exited local session', id, s.turnId ?? '-');
     }
+    // Runtime harvest of abandoned `starting` ghosts. Missing pid ≠ process exit:
+    // only close when there is no turn, no live launch/process, and the grace has elapsed
+    // (or spawnedAt is absent and the first-seen clock says so). Short windows, in-flight
+    // launches and anything with a pid/turn stay untouched.
+    const now = this.clock();
+    for (const s of this.sessions.values()) {
+      if (s.status !== 'starting') { this.startingSeenAt.delete(s.id); continue; }
+      if (validPid(s.pid) || s.turnId || this.processes.has(s.id) || this.launching.has(s.id) || this.settling.has(s.id)) continue;
+      const seenAt = s.spawnedAt ?? this.startingSeenAt.get(s.id) ?? now;
+      if (s.spawnedAt === undefined) this.startingSeenAt.set(s.id, seenAt);
+      if (now - seenAt < STARTING_REAP_GRACE_MS) continue;
+      this.pending.delete(s.id);
+      this.startingSeenAt.delete(s.id);
+      s.status = 'error';
+      s.error = UNSTARTED_SESSION_ERROR;
+      s.notStarted = true;
+      // No pendingEnd: there was never a turn boundary to finalize.
+      changed = true;
+      console.info('[native] reaped unstarted session', s.id);
+    }
     if (changed) this.save();
   }
   async list() { this.reconcileExitedSessions(); return new Map([...this.sessions.values()].filter(s => s.status !== 'archived').map(s => [s.id, { id: s.id, status: s.status === 'starting' || this.settling.has(s.id) ? 'running' : s.status, model: s.model }])); }
@@ -261,8 +308,9 @@ export class NativeRuntime implements AgentRuntime {
     const id = `native:${this.options.host}:${randomUUID()}`;
     const s: NativeSession = { id, host: this.options.host, provider: input.provider, title: input.title,
       cwd: input.cwd, model: input.model, thinking: input.thinking, mode: input.mode,
-      labels: { ...input.labels }, workspaceId: input.workspaceId, status: 'starting' };
-    this.sessions.set(id, s); this.pending.set(id, input.prompt); this.save();
+      labels: { ...input.labels }, workspaceId: input.workspaceId, status: 'starting',
+      spawnedAt: this.clock() };
+    this.sessions.set(id, s); this.pending.set(id, input.prompt); this.startingSeenAt.set(id, s.spawnedAt!); this.save();
     return id;
   }
   /** 派工器先登记员工和 sidecar 绑定，再激活，避免极快退出事件早于身份登记。 */
@@ -280,14 +328,15 @@ export class NativeRuntime implements AgentRuntime {
     await this.start(s, prompt);
   }
   private start(s: NativeSession, prompt: string): Promise<void> {
-    const pending = this.launch(s, prompt);
+    this.launching.add(s.id);
+    const pending = this.launch(s, prompt).finally(() => this.launching.delete(s.id));
     this.launches.add(pending);
     void pending.then(() => this.launches.delete(pending), () => this.launches.delete(pending));
     return pending;
   }
   private async launch(s: NativeSession, prompt: string): Promise<void> {
     if (s.pendingEnd) { await this.recoverFinishedTurns(); if (s.pendingEnd) throw new Error('上一轮结果尚未交付执行端'); }
-    s.status = 'running'; s.turnId = randomUUID(); s.error = undefined; this.save();
+    s.status = 'running'; s.turnId = randomUUID(); s.error = undefined; this.startingSeenAt.delete(s.id); this.save();
     let command: string[], env: Record<string, string>;
     try {
       command = this.options.command(s.provider);
@@ -461,7 +510,10 @@ export class NativeRuntime implements AgentRuntime {
     const s = this.get(id), active = this.processes.get(id);
     if (!active) {
       if (s.status === 'unknown') throw new Error('不能接管存活但不属于当前执行端的进程');
-      this.pending.delete(id); if (s.status === 'starting') { s.status = 'error'; s.error = '首轮激活前取消'; this.save(); }
+      this.pending.delete(id); this.startingSeenAt.delete(id);
+      if (s.status === 'starting') {
+        s.status = 'error'; s.error = '首轮激活前取消'; s.notStarted = true; this.save();
+      }
       return;
     }
     active.cancel(); active.kill('SIGTERM');
