@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { CompanyDatabase } from './database.ts';
+import { retryAfterSessionRecovery } from './db-session-error.ts';
 import { activeLeaseCount, ensureNodeRelease, recordNodeRollback, recordNodeUpgrade, touchNodeCheck } from './node-release.ts';
 import type { NodeCloud, PackageTools, ReleaseSource } from './node-updater.ts';
 import { verifyReleaseSchema } from './release-schema.ts';
@@ -20,9 +21,13 @@ export function nodeCloud(cdb: CompanyDatabase, node: string): NodeCloud {
       await verifyReleaseSchema(cdb.db, version);
     },
     async touchCheck(at) {
-      const sec = unixSeconds(at);
-      await ensureNodeRelease(cdb, { node, host: hostname(), platform: process.platform, at: sec });
-      await touchNodeCheck(cdb, node, sec);
+      // UPSERT/UPDATE MERGE 幂等：升级检查时间写入与 heartbeat/drain 共用 writeScopeRecovery。
+      const write = async () => {
+        const sec = unixSeconds(at);
+        await ensureNodeRelease(cdb, { node, host: hostname(), platform: process.platform, at: sec });
+        await touchNodeCheck(cdb, node, sec);
+      };
+      await write().catch(error => retryAfterSessionRecovery(write, cdb.writeScopeRecovery?.(), error));
     },
     async recordUpgrade(r) {
       await recordNodeUpgrade(cdb, { node, status: r.status, target: r.target?.version, at: unixSeconds(r.at), error: r.error });

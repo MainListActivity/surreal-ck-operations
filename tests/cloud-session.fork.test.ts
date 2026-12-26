@@ -10,6 +10,9 @@ import { connectDb, type DbTarget } from '../src/db-connection.ts';
 import { subscribeWake, WAKE_TABLES } from '../src/cloud/wake.ts';
 import { OpsJobRunner } from '../src/cloud/ops-jobs.ts';
 import { writeDrainProjection } from '../src/runner/drain-projection.ts';
+import { joinSessionRecovery, retryAfterSessionRecovery } from '../src/db-session-error.ts';
+import { writeRunnerHeartbeat } from '../src/board.ts';
+import { nodeCloud } from '../src/node-update-sources.ts';
 
 // 云端会话（续期、断线重连、关闭、绑定）的真实 fork 测试（门控 RUN_SCK_CLOUD_RUNNER_TESTS=1）。
 // 在 mkdtemp 目录里起本地 fork（~/.surrealdb/surreal，rocksdb）。身份服务用本地 Bun.serve 充当：/token 发 client_credentials 令牌。
@@ -443,6 +446,115 @@ run('真实会话过期：drain 投影经受控恢复重发，company_meta 落�
         "SELECT drain, reason FROM type::record('company_meta', 'drain:expiry-node');");
       expect(again?.length).toBe(1);
       expect(again?.[0]).toMatchObject({ drain: false, reason: 'none' });
+    } finally {
+      await db.close();
+    }
+  } finally {
+    await setRunnerSessionDuration('15m');
+  }
+});
+
+// ---- 0.13.144：真实过期下多入口共用单飞恢复（heartbeat / upgrade check / drain / 只读） ----
+
+run('0.13.144 真实会话过期：并发 heartbeat/upgrade-check/drain/只读 同代只恢复一次后全部成功', async () => {
+  lifetimeSec = 600;
+  await setRunnerSessionDuration('5s');
+  const started = Date.now();
+  try {
+    const admin = new Surreal();
+    await connectDb(admin, rootTarget());
+    await admin.use({ namespace: NS, database: DATABASE });
+    await admin.query('DEFINE TABLE IF NOT EXISTS company_meta SCHEMALESS PERMISSIONS FULL;');
+    await admin.query('DEFINE TABLE IF NOT EXISTS runner_heartbeat SCHEMALESS PERMISSIONS FULL;');
+    await admin.query('DEFINE TABLE IF NOT EXISTS node_release SCHEMALESS PERMISSIONS FULL;');
+    await admin.close();
+
+    const db = newDb();
+    try {
+      await db.connect();
+      await db.useDatabase();
+      // 等服务端作废会话（5s）；与生产 Method not allowed / The session has expired 同族。
+      await delay(6500);
+      const recover = db.writeScopeRecovery();
+      const readRecover = db.runnerScopeRecovery();
+      const cloud = nodeCloud(db, 'expiry-concurrent-node');
+
+      // 四个入口并发撞失权：心跳写、升级检查写、drain 投影写、固定只读。
+      const heartbeat = async () => {
+        const write = () => writeRunnerHeartbeat(db.db, { runner: 'native:expiry-concurrent', host: 'fixture', version: '0.13.144' });
+        return write().catch(error => retryAfterSessionRecovery(write, recover, error));
+      };
+      const upgradeCheck = async () => {
+        await cloud.touchCheck(new Date());
+      };
+      const drainWrite = async () => {
+        await writeDrainProjection({
+          db: db.db, nodeId: 'expiry-concurrent-node', runner: 'native:expiry-concurrent',
+          scopeRecovery: recover,
+        }, {
+          drain: false, reason: 'none', blockedSessions: [], blockedTasks: [],
+          version: '0.13.144', sha: 'fixture-sha',
+        });
+      };
+      const fixedRead = async () => {
+        const read = () => db.db.query<[boolean[]]>('RETURN [true];');
+        return read().catch(error => retryAfterSessionRecovery(read, readRecover, error));
+      };
+
+      const tokensBefore = tokenLog.length;
+      // 四个入口并发撞真实失权后都应成功；同代只走共享单飞（令牌仍有效时可 0 次换发，至多 1 次）。
+      await Promise.all([heartbeat(), upgradeCheck(), drainWrite(), fixedRead()]);
+      const elapsed = Date.now() - started;
+      expect(tokenLog.length - tokensBefore).toBeLessThanOrEqual(1);
+
+      // 恢复后实际读/写都落库（真实过期证据：服务端作废后仍能经一次重建完成幂等写）。
+      const [beats] = await db.db.query<[Array<{ runner: string; version: string }>]>(
+        "SELECT runner, version FROM type::record('runner_heartbeat', 'native:expiry-concurrent');");
+      expect(beats?.[0]).toMatchObject({ runner: 'native:expiry-concurrent', version: '0.13.144' });
+      const [drains] = await db.db.query<[Array<{ kind: string; version: string }>]>(
+        "SELECT kind, version FROM type::record('company_meta', 'drain:expiry-concurrent-node');");
+      expect(drains?.[0]).toMatchObject({ kind: 'runner_drain', version: '0.13.144' });
+      const [nodes] = await db.db.query<[Array<{ checked_at?: number }>]>(
+        "SELECT checked_at FROM type::record('node_release', 'expiry-concurrent-node');");
+      expect(typeof nodes?.[0]?.checked_at).toBe('number');
+      // 连接耗时记录：从开始到四入口完成（含 5s 等待 + 一次有界重建）。
+      expect(elapsed).toBeLessThan(30_000);
+    } finally {
+      await db.close();
+    }
+  } finally {
+    await setRunnerSessionDuration('15m');
+  }
+});
+
+run('0.13.144 真实会话过期：副作用路径只 join 恢复不重放；负例保留错误', async () => {
+  lifetimeSec = 600;
+  await setRunnerSessionDuration('5s');
+  try {
+    const db = newDb();
+    try {
+      await db.connect();
+      await db.useDatabase();
+      await delay(6500);
+      // 模拟 stop 路径：撞失权后只 join，不重放副作用计数器。
+      let sideEffects = 0;
+      const boom = async () => {
+        sideEffects++;
+        await db.db.query('RETURN true;'); // 会话已过期 → 失权
+      };
+      let joined = false;
+      try {
+        await boom();
+      } catch (error) {
+        joined = await joinSessionRecovery(db.writeScopeRecovery(), error);
+      }
+      expect(joined).toBe(true);
+      expect(sideEffects).toBe(1); // 副作用绝不因恢复而重放
+
+      // 负例：非会话错误不经恢复
+      await expect(joinSessionRecovery(db.writeScopeRecovery(), new Error('socket hang up'))).resolves.toBe(false);
+      // 负例：永久拒权形态不经恢复
+      await expect(joinSessionRecovery(db.writeScopeRecovery(), new Error('Permission denied'))).resolves.toBe(false);
     } finally {
       await db.close();
     }

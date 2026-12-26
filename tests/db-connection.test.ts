@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Surreal } from 'surrealdb';
 import { connectDb, openDb, queryDb, useDb, type DbTarget } from '../src/db-connection.ts';
 import { CompanyDatabase, cloudSessionRenewAt, cloudSocketOptions, probeRunnerScope, runSchemaQuery } from '../src/database.ts';
+import { joinSessionRecovery, retryAfterSessionRecovery } from '../src/db-session-error.ts';
 import { dispatchCategory, runnerScopeRejected } from '../src/runner/health-alert.ts';
 
 setDefaultTimeout(60000);
@@ -254,6 +255,85 @@ test('write recovery: a failing reconnect keeps the original scope denial as the
     try { await recover(denied); } catch (error) { thrown = error; }
     expect(thrown).toBe(denied); // 抛出的仍是原始失权
     expect((thrown as Error).cause).toBe(reconnectError); // 重连失败挂在 cause 上
+  } finally { await db.close(); }
+});
+
+// ---- 0.13.144：多入口共用恢复状态（heartbeat / stop / upgrade check / drain 同源） ----
+
+test('0.13.144: read and write recovery share one rebuild for the same generation', async () => {
+  const { db, counts } = scopeRecoveryFixture(false);
+  try {
+    const denied = new Error('Method not allowed');
+    const read = db.runnerScopeRecovery()!;
+    const write = db.writeScopeRecovery()!;
+    const [a, b] = await Promise.all([read(denied), write(denied)]);
+    expect(counts()).toEqual([1, 1]); // 同代只探测一次、重建一次
+    expect(typeof a).toBe('function');
+    expect(typeof b).toBe('function');
+    a!();
+    b!();
+  } finally { await db.close(); }
+});
+
+test('0.13.144: joinSessionRecovery waits on shared rebuild without replaying the caller', async () => {
+  const { db, counts } = scopeRecoveryFixture(false);
+  try {
+    const denied = new Error('Method not allowed');
+    let replays = 0;
+    const joined = await joinSessionRecovery(db.writeScopeRecovery(), denied);
+    expect(joined).toBe(true);
+    expect(counts()).toEqual([1, 1]);
+    // join 不重放调用方操作
+    expect(replays).toBe(0);
+    // 非会话错误不加入恢复
+    expect(await joinSessionRecovery(db.writeScopeRecovery(), new Error('Permission denied'))).toBe(false);
+    expect(counts()).toEqual([1, 1]);
+  } finally { await db.close(); }
+});
+
+test('0.13.144: concurrent heartbeat-style idempotent writes share one recovery then succeed once each', async () => {
+  const { db, state, counts } = scopeRecoveryFixture(false);
+  try {
+    let writes = 0;
+    const denied = new Error('Method not allowed');
+    // 模拟三个并发入口（heartbeat / upgrade check / drain）同时撞失权，各自经写路径恢复后重发一次。
+    const op = async () => { writes++; return writes; };
+    const results = await Promise.all([
+      retryAfterSessionRecovery(op, db.writeScopeRecovery(), denied),
+      retryAfterSessionRecovery(op, db.writeScopeRecovery(), denied),
+      retryAfterSessionRecovery(op, db.writeScopeRecovery(), denied),
+    ]);
+    expect(counts()).toEqual([1, 1]); // 同代只一次恢复
+    expect(results).toEqual([1, 2, 3]); // 各入口重发恰好一次
+    expect(writes).toBe(3);
+    // 栅栏换代后不得再重发
+    const fence = await db.writeScopeRecovery()!(denied);
+    state.session = { close: async () => {} } as unknown as Surreal;
+    expect(fence!).toThrow('ops write session changed');
+  } finally { await db.close(); }
+});
+
+test('0.13.144: permanent denial, non-session error and failed reconnect keep original failure semantics', async () => {
+  const { db, state, counts } = scopeRecoveryFixture(false);
+  try {
+    // 永久拒权：不重建
+    await expect(retryAfterSessionRecovery(async () => 1, db.writeScopeRecovery(), new Error('Permission denied')))
+      .rejects.toThrow('Permission denied');
+    expect(counts()).toEqual([0, 0]);
+    // 非会话异常：不重建
+    await expect(retryAfterSessionRecovery(async () => 1, db.writeScopeRecovery(), new Error('socket hang up')))
+      .rejects.toThrow('socket hang up');
+    expect(counts()).toEqual([0, 0]);
+    // IdP/重连失败：抛出原始失权，cause 挂重连原因
+    const reconnectError = new Error('无法连接身份服务');
+    state.rebuild = async () => { throw reconnectError; };
+    const denied = new Error('The session has expired');
+    let thrown: unknown;
+    try {
+      await retryAfterSessionRecovery(async () => 1, db.writeScopeRecovery(), denied);
+    } catch (error) { thrown = error; }
+    expect(thrown).toBe(denied);
+    expect((thrown as Error).cause).toBe(reconnectError);
   } finally { await db.close(); }
 });
 

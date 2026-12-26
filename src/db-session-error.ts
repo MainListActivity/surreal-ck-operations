@@ -62,3 +62,24 @@ export async function retryAfterSessionRecovery<T>(
   }
   return await operation();
 }
+
+/**
+ * 加入共享单飞恢复，但不重放调用方的操作。
+ * 给带真实副作用的入口（stop / 派单 / 升级评估里的非幂等写）用：首次失权触发
+ * authenticate→use→probe，调用方有界等待共享结果；恢复成功后返回 true，由下一轮
+ * 计时器在已验证会话上重跑。非会话错误返回 false；恢复失败抛出原始失权（cause 挂重连原因）。
+ */
+export async function joinSessionRecovery(
+  recover: SessionRecovery | undefined,
+  error: unknown,
+): Promise<boolean> {
+  if (!dbSessionRejected(error)) return false;
+  const fence = await recoverSession(recover, error);
+  if (!fence) throw error;
+  try {
+    fence();
+  } catch (fenceError) {
+    throw withCause(fenceError, error);
+  }
+  return true;
+}

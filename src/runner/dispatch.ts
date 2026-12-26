@@ -1,6 +1,7 @@
 import { scopedTick } from './tick-scope.ts';
 import { DispatchHealth } from './dispatch-health.ts';
 import { dispatchCause, dispatchCategory, publishRunnerAlert, runnerScopeRejected, type DispatchPhase, type DispatchFault } from './health-alert.ts';
+import { joinSessionRecovery, retryAfterSessionRecovery } from '../db-session-error.ts';
 import { createHostSampler, writeHostTelemetry, writeRuntimeObservation, type DispatchTelemetry } from './telemetry.ts';
 import { writeAgentActivity, expireAgentActivity } from './activity-store.ts';
 import { paseoActivities } from './paseo-activity.ts';
@@ -24,24 +25,36 @@ import { hostResources } from "../dispatcher/host.ts";
  * 请求按员工记在 employee.stop_requested 上；只处理本执行端自己的员工，停完才清掉请求，停失败的下一轮再试。
  */
 export async function stopRequested(ctx: Pick<Company, "db" | "runtime" | "sidecar" | "runnerId">): Promise<void> {
-  const [rows] = await ctx.db.db.query<[Array<{ id: { id: unknown }; paseo_agent_id?: string; runner_id?: string; stop_requested?: { task?: string } }>]>(
+  // 读阶段可经受控恢复重读；真正的 stop / dropLease 是副作用，失权时只加入共享恢复、不重放。
+  const readStops = () => ctx.db.db.query<[Array<{ id: { id: unknown }; paseo_agent_id?: string; runner_id?: string; stop_requested?: { task?: string } }>]>(
     'SELECT id, paseo_agent_id, runner_id, stop_requested FROM employee WHERE stop_requested != NONE;');
+  const [rows] = await readStops().catch(error =>
+    retryAfterSessionRecovery(readStops, ctx.db.runnerScopeRecovery?.(), error));
   for (const row of rows ?? []) {
     if (ctx.runnerId && row.runner_id && row.runner_id !== ctx.runnerId) continue;
     const instId = String(row.id.id);
     try {
       // 请求记的是员工不是哪一轮：读到请求时这位员工已经领了新任务的话，正在跑的是新的一轮，不能停。
-      const [leases] = await ctx.db.db.query<[unknown[]]>('SELECT id FROM task WHERE current_employee = $employee LIMIT 1;', { employee: instId });
+      const readLease = () => ctx.db.db.query<[unknown[]]>('SELECT id FROM task WHERE current_employee = $employee LIMIT 1;', { employee: instId });
+      const [leases] = await readLease().catch(error =>
+        retryAfterSessionRecovery(readLease, ctx.db.runnerScopeRecovery?.(), error));
       if (leases?.length) {
-        await ctx.db.db.query('UPDATE $employee SET stop_requested = NONE;', { employee: row.id });
+        const clear = () => ctx.db.db.query('UPDATE $employee SET stop_requested = NONE;', { employee: row.id });
+        // 清请求是同主键覆盖的幂等写，可经写路径恢复重发一次。
+        await clear().catch(error => retryAfterSessionRecovery(clear, ctx.db.writeScopeRecovery?.(), error));
         console.log(`owner stop: ${instId} already holds a new lease, request dropped`);
         continue;
       }
+      // runtime.stop / dropLease 是真实副作用：会话失权时只加入共享恢复，等下一轮再停，绝不重放。
       if (row.paseo_agent_id) await ctx.runtime.stop(row.paseo_agent_id);
       ctx.sidecar.dropLease?.(instId, row.stop_requested?.task);
-      await ctx.db.db.query('UPDATE $employee SET stop_requested = NONE;', { employee: row.id });
+      const clear = () => ctx.db.db.query('UPDATE $employee SET stop_requested = NONE;', { employee: row.id });
+      await clear().catch(error => retryAfterSessionRecovery(clear, ctx.db.writeScopeRecovery?.(), error));
       console.log(`owner stop: stopped ${instId}${row.stop_requested?.task ? ` on ${row.stop_requested.task}` : ''}`);
     } catch (error) {
+      if (runnerScopeRejected(error)) {
+        await joinSessionRecovery(ctx.db.writeScopeRecovery?.(), error).catch(() => undefined);
+      }
       console.warn(`owner stop failed for ${instId}: ${(error as Error).message}`);
     }
   }
@@ -59,7 +72,17 @@ export function watchStops(run: () => Promise<void>, intervalMs = STOP_WATCH_MS)
   const timer = setInterval(() => {
     if (busy) return;
     busy = true;
-    void scopedTick(run, () => {}).catch(error => console.warn(`stop requests unread: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`)).finally(() => { busy = false; });
+    void scopedTick(run, () => {}).catch(async error => {
+      // 首次失权加入共享单飞恢复；不重放 stop 副作用，下一轮计时器在已验证会话上重跑。
+      if (runnerScopeRejected(error)) {
+        try {
+          const ctx = await company();
+          const joined = await joinSessionRecovery(ctx.db.writeScopeRecovery?.(), error);
+          if (joined) return;
+        } catch { /* 恢复失败：下面照旧告警 */ }
+      }
+      console.warn(`stop requests unread: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
+    }).finally(() => { busy = false; });
   }, Math.round(intervalMs));
   return () => clearInterval(timer);
 }
@@ -423,29 +446,42 @@ function beatRunner(): void {
   beatBusy = true;
   void company()
     .then(ctx => scopedTick(async () => {
-      await ctx.runtime.heartbeat?.();
-      const version = await ctx.runnerVersion().catch(() => "unknown");
-      await writeRunnerHeartbeat(ctx.db.db, { runner: ctx.runnerId ?? `plugin:${process.pid}`, host: hostname(), version });
-      await writeHostTelemetry(ctx.db.db, ctx.runnerId ?? `plugin:${process.pid}`, ctx.nodeId, sampleHost(), lastDispatchTelemetry.at > 0 ? lastDispatchTelemetry : undefined)
-        .catch(() => console.warn('host telemetry unavailable'));
-      const observedAt = Date.now();
-      try {
-        const agents = await ctx.runtime.list();
-        await Promise.all([...agents.values()].map(a => writeRuntimeObservation(ctx.db.db, a.id, a.status, observedAt, a.model)));
-      } catch { console.warn('agent telemetry unavailable'); }
-      try {
-        // 原生执行端自己收集动作流；Paseo 里运行的员工从 Paseo 的时间线投影。
-        const activities = ctx.runtime.activity?.() ?? (ctx.native ? [] : await paseoActivities(ctx.db.db, currentHost()));
-        const saved = await writeAgentActivity(ctx.db.db, ctx.runnerId ?? `plugin:${process.pid}`, activities);
-        for (const a of saved) ctx.runtime.acknowledgeActivity?.(a.agent, a.turn);
-        await expireAgentActivity(ctx.db.db);
-      } catch { console.warn('agent activity upload deferred'); }
-      // 节点记录：同一次心跳里登记本执行端的节点、主机与发行版本；失败只记 warn，与运行心跳一致。
-      await beatNodeRelease(ctx.db, { node: ctx.nodeId, host: hostname(), platform: process.platform, version, sha: ctx.runnerSha, at: Math.floor(Date.now() / 1000) })
-        .catch(error => console.warn(`node release heartbeat failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`));
-      lastBeatAt = Date.now();
+      // 心跳写全是 UPSERT / 条件 UPDATE：首次失权经共享单飞恢复后重发一次；非会话错误原样上抛。
+      const beat = async () => {
+        await ctx.runtime.heartbeat?.();
+        const version = await ctx.runnerVersion().catch(() => "unknown");
+        await writeRunnerHeartbeat(ctx.db.db, { runner: ctx.runnerId ?? `plugin:${process.pid}`, host: hostname(), version });
+        await writeHostTelemetry(ctx.db.db, ctx.runnerId ?? `plugin:${process.pid}`, ctx.nodeId, sampleHost(), lastDispatchTelemetry.at > 0 ? lastDispatchTelemetry : undefined)
+          .catch(() => console.warn('host telemetry unavailable'));
+        const observedAt = Date.now();
+        try {
+          const agents = await ctx.runtime.list();
+          await Promise.all([...agents.values()].map(a => writeRuntimeObservation(ctx.db.db, a.id, a.status, observedAt, a.model)));
+        } catch { console.warn('agent telemetry unavailable'); }
+        try {
+          // 原生执行端自己收集动作流；Paseo 里运行的员工从 Paseo 的时间线投影。
+          const activities = ctx.runtime.activity?.() ?? (ctx.native ? [] : await paseoActivities(ctx.db.db, currentHost()));
+          const saved = await writeAgentActivity(ctx.db.db, ctx.runnerId ?? `plugin:${process.pid}`, activities);
+          for (const a of saved) ctx.runtime.acknowledgeActivity?.(a.agent, a.turn);
+          await expireAgentActivity(ctx.db.db);
+        } catch { console.warn('agent activity upload deferred'); }
+        // 节点记录：同一次心跳里登记本执行端的节点、主机与发行版本；失败只记 warn，与运行心跳一致。
+        await beatNodeRelease(ctx.db, { node: ctx.nodeId, host: hostname(), platform: process.platform, version, sha: ctx.runnerSha, at: Math.floor(Date.now() / 1000) })
+          .catch(error => console.warn(`node release heartbeat failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`));
+        lastBeatAt = Date.now();
+      };
+      await beat().catch(error => retryAfterSessionRecovery(beat, ctx.db.writeScopeRecovery?.(), error));
     }, () => {}))
-    .catch(error => console.warn(`runner heartbeat failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`)).finally(() => { beatBusy = false; });
+    .catch(async error => {
+      if (runnerScopeRejected(error)) {
+        try {
+          const ctx = await company();
+          const joined = await joinSessionRecovery(ctx.db.writeScopeRecovery?.(), error);
+          if (joined) return;
+        } catch { /* 恢复失败：下面照旧告警 */ }
+      }
+      console.warn(`runner heartbeat failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
+    }).finally(() => { beatBusy = false; });
 }
 
 /** 云端周期 tick 的兜底间隔：LIVE 唤醒负责及时性，周期 tick 只防漏。 */
@@ -484,23 +520,33 @@ export function startDispatch(server: PluginServerContext): RunnerControl {
   let lastTickSignal: TickStallSignal = {};
   let skippedStreak = 0;
   let escalationBusy = false;
-  const evaluateIncidents = async (db: Company['db']['db'], tick: TickStallSignal) => {
+  const evaluateIncidents = async (ctx: Company, tick: TickStallSignal) => {
+    const recover = () => ctx.db.writeScopeRecovery?.();
     try {
-      await evaluateIncidentEscalations(db, { tick });
+      await evaluateIncidentEscalations(ctx.db.db, { tick });
     } catch (error) {
+      // 升级评估含条件写与去重审计：失权时加入共享恢复，不在本轮盲目重放整段评估。
+      if (runnerScopeRejected(error)) {
+        const joined = await joinSessionRecovery(recover(), error).catch(() => false);
+        if (joined) return;
+      }
       console.warn(`incident escalation evaluation failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
     }
     // 恢复待办的重放同样与派工 tick 无关：派工停滞时也要把恢复事实补记到原单。
     try {
-      await replayPendingIncidentRecoveries(db);
+      await replayPendingIncidentRecoveries(ctx.db.db);
     } catch (error) {
+      if (runnerScopeRejected(error)) {
+        const joined = await joinSessionRecovery(recover(), error).catch(() => false);
+        if (joined) return;
+      }
       console.warn(`incident recovery replay failed: ${dispatchCategory(error)} cause=${dispatchCause(error)} at=${new Date().toISOString()}`);
     }
   };
   const escalationTimer = setInterval(() => {
     if (stopped || escalationBusy) return;
     escalationBusy = true;
-    void company().then(ctx => scopedTick(() => evaluateIncidents(ctx.db.db, lastTickSignal), () => {})).catch(() => {})
+    void company().then(ctx => scopedTick(() => evaluateIncidents(ctx, lastTickSignal), () => {})).catch(() => {})
       .finally(() => { escalationBusy = false; });
   }, 30_000);
 
@@ -688,7 +734,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
         if (current) await current.db.ensureConnected().catch(() => {});
       } finally {
         lastTickSignal = passSignal;
-        if (current) await scopedTick(() => evaluateIncidents(current!.db.db, passSignal), () => {});
+        if (current) await scopedTick(() => evaluateIncidents(current!, passSignal), () => {});
         await scopedTick(() => health.observe(fault, async event => {
           if (!current) throw new Error('dispatch database unavailable');
           await publishRunnerAlert(current.db.db, { ...event, nodeId: JSON.stringify([current.nodeId, runner]) });
