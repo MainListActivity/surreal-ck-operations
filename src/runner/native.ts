@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentRuntime, SpawnInput, RuntimeWorkspace, TurnActivity, TurnEnded } from './contracts.ts';
 
-import { nativeArgs, type NativeProvider } from './native-args.ts';
+import { isLaneProvider, nativeArgs, type NativeProvider } from './native-args.ts';
 import { QUOTA_ERROR } from '../dispatcher/quota-failure.ts';
 import { unavailableProviderMessage } from '../dispatcher/provider-failover.ts';
 export { nativeArgs, type NativeProvider };
@@ -42,6 +42,9 @@ export interface NativeOptions {
   companyMcp?: { command: string };
 }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
+// ESRCH proves absence; EPERM, PID reuse and a surviving detached process group do not.
+const validPid = (pid: number | undefined): pid is number => Number.isSafeInteger(pid) && pid! > 1;
+const localTreeGone = (pid: number) => validPid(pid) && !alive(pid) && (process.platform === 'win32' || !alive(-pid));
 const supported = (provider: string): provider is NativeProvider => ['factory-droid', 'claude', 'codex', 'codex-cloud', 'devin-cloud','chatgpt-dot', 'jules', 'warp', 'grok-bot', 'muse-web', 'chatgpt-web', 'gemini-web'].includes(provider);
 
 const SECRET_REDACTION_PATTERNS: ReadonlyArray<[RegExp, string]> = [
@@ -147,11 +150,17 @@ const isPreStartError = (error: unknown): error is string =>
 
 /** 一台执行节点一个写者。持久化会话映射；每轮只持有一个原生 CLI 子进程。 */
 export class NativeRuntime implements AgentRuntime {
-  async heartbeat(): Promise<void> { await this.options.onHeartbeat?.(); }
+  async heartbeat(): Promise<void> {
+    // Persist interrupted ends first. A slow business mirror must not suppress node telemetry.
+    void this.recoverFinishedTurns().catch(() => console.warn('[native] interrupted turn delivery deferred'));
+    await this.options.onHeartbeat?.();
+  }
+  private readonly adoptedPids = new Set<string>();
+  private recovering?: Promise<void>;
   private readonly sessions = new Map<string, NativeSession>();
   private readonly workspaces = new Map<string, RuntimeWorkspace>();
   private readonly pending = new Map<string, string>();
-  private readonly processes = new Map<string, { child: ChildProcessWithoutNullStreams; done: Promise<void>; cancel: () => void; kill: (signal: NodeJS.Signals) => void }>();
+  private readonly processes = new Map<string, { child: ChildProcessWithoutNullStreams; done: Promise<void>; cancel: () => void; kill: (signal: NodeJS.Signals) => void; checkExit: () => void }>();
   private readonly launches = new Set<Promise<void>>();
   private readonly turns = new Set<Promise<void>>();
   private readonly settling = new Map<string, string>();
@@ -193,13 +202,20 @@ export class NativeRuntime implements AgentRuntime {
         if (state.version !== 1 || state.host !== options.host) throw new Error('会话存储版本或执行节点不匹配');
         for (const session of state.sessions) {
           if (session.status === 'running' || session.status === 'starting' || session.status === 'unknown') {
-            session.status = session.pid && alive(session.pid) ? 'unknown' : 'error';
+            if (session.host === options.host && !isLaneProvider(session.provider) && validPid(session.pid)) {
+              // An adopted process has no new 'close' listener in this runner. Recheck until proven gone.
+              this.adoptedPids.add(session.id);
+              session.status = 'unknown';
+            } else {
+              session.status = validPid(session.pid) && alive(session.pid) ? 'unknown' : 'error';
+            }
             session.error = '执行端中断；先核对原回合，不自动重发';
           } else if (session.status === 'error' && session.pid === undefined && session.nativeSessionId === undefined
             && isPreStartError(session.error)) session.notStarted = true;
           this.sessions.set(session.id, session);
         }
         for (const workspace of state.workspaces) this.workspaces.set(workspace.workspaceId, workspace);
+        this.reconcileExitedSessions();
       }
     } catch (error) { this.releaseWriter(); throw error; }
   }
@@ -216,8 +232,25 @@ export class NativeRuntime implements AgentRuntime {
     if (!session) throw new Error('原生会话不存在');
     return session;
   }
-  async list() { return new Map([...this.sessions.values()].filter(s => s.status !== 'archived').map(s => [s.id, { id: s.id, status: s.status === 'starting' || this.settling.has(s.id) ? 'running' : s.status, model: s.model }])); }
-  async status(id: string) { const s = this.sessions.get(id); return s && { status: s.status === 'starting' || this.settling.has(s.id) ? 'running' : s.status, pendingPermissions: 0 }; }
+  private reconcileExitedSessions(): void {
+    if (this.closed) return;
+    for (const active of this.processes.values()) active.checkExit();
+    let changed = false;
+    for (const id of this.adoptedPids) {
+      const s = this.sessions.get(id);
+      if (!s || s.status !== 'unknown') { this.adoptedPids.delete(id); continue; }
+      if (!validPid(s.pid) || !localTreeGone(s.pid)) continue;
+      // The actual local worker has exited; lack of a report is never completion.
+      s.status = 'error'; s.error = '已确认接管前的本机回合进程退出，原回合没有关闭回执'; s.pid = undefined;
+      if (s.turnId) s.pendingEnd ??= { agent: { id, title: s.title, provider: s.provider }, turnId: s.turnId,
+        outcome: { kind: 'failed', error: { code: 'native_process_exited', message: s.error } }, timeline: [] };
+      this.adoptedPids.delete(id); changed = true;
+      console.info('[native] reaped exited local session', id, s.turnId ?? '-');
+    }
+    if (changed) this.save();
+  }
+  async list() { this.reconcileExitedSessions(); return new Map([...this.sessions.values()].filter(s => s.status !== 'archived').map(s => [s.id, { id: s.id, status: s.status === 'starting' || this.settling.has(s.id) ? 'running' : s.status, model: s.model }])); }
+  async status(id: string) { this.reconcileExitedSessions(); const s = this.sessions.get(id); return s && { status: s.status === 'starting' || this.settling.has(s.id) ? 'running' : s.status, pendingPermissions: 0 }; }
   async lastError(id: string) { return this.get(id).error ?? ''; }
   activationRefused(id: string): boolean { const s = this.sessions.get(id); return !!s && s.status === 'error' && s.notStarted === true; }
   async logsTail(id: string, entries: number) { return (this.logs.get(id) ?? '').split('\n').slice(-Math.max(0, entries)).join('\n'); }
@@ -335,10 +368,21 @@ export class NativeRuntime implements AgentRuntime {
     const done = new Promise<void>(resolve => { resolveDone = resolve; });
     this.turns.add(done);
     void done.then(() => this.turns.delete(done));
-    this.processes.set(s.id, { child, done, cancel: () => { canceled = true; }, kill: terminate });
+    let exitedAt: number | undefined, closeSeen = false, detachedPipes = false;
+    child.once('exit', () => { exitedAt = this.clock(); });
+    this.processes.set(s.id, { child, done, cancel: () => { canceled = true; }, kill: terminate, checkExit: () => {
+      // A separate descendant can retain stdio after the original process and its group exit.
+      // Let ordinary output drain first. Never detach from a live group, cloud bridge, or closing turn.
+      if (closeSeen || detachedPipes || isLaneProvider(s.provider) || !validPid(child.pid) || !localTreeGone(child.pid)) return;
+      exitedAt ??= this.clock();
+      if (this.clock() - exitedAt < 30_000) return;
+      detachedPipes = true; processError = '原生进程已退出但输出管道未关闭，无法确认完整回合';
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+    } });
     child.once('error', error => { processError = error.message; });
     let started: Promise<void> = Promise.resolve();
     child.once('close', (code, signal) => {
+      closeSeen = true;
       void (async () => {
         await started;
         consume(lineBuffer); lineBuffer = '';
@@ -396,11 +440,21 @@ export class NativeRuntime implements AgentRuntime {
   }
   /** Replay recorded ends after binding recovery, without starting another model process. */
   async recoverFinishedTurns(): Promise<void> {
-    if (!this.options.onEnded) return;
+    this.reconcileExitedSessions();
+    if (!this.options.onEnded || this.closed) return;
+    this.recovering ??= this.deliverPendingEnds(this.options.onEnded).finally(() => { this.recovering = undefined; });
+    return this.recovering;
+  }
+  private async deliverPendingEnds(deliver: (event: TurnEnded) => Promise<void>): Promise<void> {
     for (const session of this.sessions.values()) {
-      if (!session.pendingEnd) continue;
-      await this.options.onEnded(session.pendingEnd);
-      session.pendingEnd = undefined; this.save();
+      const event = session.pendingEnd;
+      if (!event || this.settling.has(session.id)) continue;
+      const turn = event.turnId ?? '';
+      this.settling.set(session.id, turn);
+      try {
+        await deliver(event);
+        if (session.pendingEnd === event) { session.pendingEnd = undefined; this.save(); }
+      } finally { this.settling.delete(session.id); }
     }
   }
   async stop(id: string): Promise<void> {
@@ -439,6 +493,7 @@ export class NativeRuntime implements AgentRuntime {
       try { await active.done; } finally { clearTimeout(timer); }
     }));
     await Promise.all([...this.turns]);
+    await this.recovering?.catch(() => {});
     this.releaseWriter();
   }
 }

@@ -100,6 +100,59 @@ test('崩溃后仍存活的原进程标记 unknown，拒绝重载和重复发送
   } finally { await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test('接管时活着的原生 PID 后来退出：排空解除、原 turn 的失败可重放且不二次结算', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sck-adopted-exit-'));
+  const worker = Bun.spawn([process.execPath, '-e', 'setInterval(() => {}, 1000)'], { stdout: 'ignore', stderr: 'ignore' });
+  const id = 'native:test:adopted', turnId = 'original-turn';
+  const live = { id, host: 'test', provider: 'claude', title: 'SCK · fixture', status: 'running', turnId, pid: worker.pid, labels: {} };
+  writeFileSync(join(root, 'sessions.json'), JSON.stringify({ version: 1, host: 'test', workspaces: [], sessions: [
+    live, { ...live, id: 'bridge', provider: 'codex-cloud' }, { ...live, id: 'unrelated', pid: process.pid },
+  ] }));
+  const events: TurnEnded[] = [];
+  const options: NativeOptions = { root, host: 'test', command: () => { throw new Error('不得启动/重发'); },
+    environment: async () => ({}), onEnded: async event => { await Bun.sleep(5); events.push(event); } };
+  const runtime = new NativeRuntime(options);
+  let reopened: NativeRuntime | undefined;
+  try {
+    expect((await runtime.list()).get(id)?.status).toBe('unknown');
+    await runtime.recoverFinishedTurns(); expect(events).toHaveLength(0);
+    worker.kill(); await worker.exited;
+    expect((await runtime.list()).get(id)?.status).toBe('error');
+    expect((await runtime.status('unrelated'))?.status).toBe('unknown');
+    expect((await runtime.status('bridge'))?.status).toBe('unknown');
+    const saved = JSON.parse(readFileSync(join(root, 'sessions.json'), 'utf8')).sessions.find((s: NativeSession) => s.id === id);
+    expect(saved.pendingEnd).toMatchObject({ agent: { id }, turnId, outcome: { kind: 'failed', error: { code: 'native_process_exited' } } });
+    await runtime.close(); reopened = new NativeRuntime(options);
+    await Promise.all([reopened.recoverFinishedTurns(), reopened.recoverFinishedTurns()]);
+    await reopened.heartbeat();
+    expect(events.map(e => [e.agent.id, e.turnId, e.outcome.kind])).toEqual([[id, turnId, 'failed']]);
+    expect(reopened.describe(id)?.pendingEnd).toBeUndefined();
+  } finally { worker.kill(); await worker.exited; await reopened?.close(); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === 'win32')('父进程及其组退出但独立进程持有管道：宽限后收尾，不向持管道者发送信号', async () => {
+  let now = Date.now();
+  const f = fixture(`const fs = require('fs'), {spawn} = require('child_process'), root = process.env.FIXTURE_ROOT;
+    const holder = spawn(process.execPath, ['-e', "const fs=require('fs'),root=process.env.FIXTURE_ROOT; const t=setInterval(()=>{if(fs.existsSync(root+'/release')){clearInterval(t);fs.writeFileSync(root+'/released','yes');process.exit(0)}},20);setTimeout(()=>process.exit(0),6000)"],
+      { detached: true, stdio: ['ignore', 1, 2] });
+    fs.writeFileSync(root+'/worker-pids', process.pid+','+holder.pid); holder.unref();`, { activityClock: () => now });
+  try {
+    const id = await f.runtime.spawn(input()); await f.runtime.activate(id);
+    await until(() => existsSync(join(f.root, 'worker-pids')));
+    const [pid, holder] = readFileSync(join(f.root, 'worker-pids'), 'utf8').split(',').map(Number);
+    await until(() => { try { process.kill(pid!, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; } });
+    await f.runtime.list(); now += 31_000;
+    await until(async () => { await f.runtime.list(); return f.events.length === 1; });
+    expect(f.events[0]?.outcome.kind).toBe('failed');
+    expect((await f.runtime.status(id))?.status).toBe('error');
+    expect(() => process.kill(holder!, 0)).not.toThrow();
+  } finally {
+    writeFileSync(join(f.root, 'release'), 'yes');
+    try { if (existsSync(join(f.root, 'worker-pids'))) await until(() => existsSync(join(f.root, 'released'))); }
+    finally { await f.close(); }
+  }
+});
+
 test('输出超限杀掉进程并报错；关闭执行端不触发派工收尾', async () => {
   const f = fixture(`process.stdin.resume(); process.stdin.on('end', () => process.stdout.write('x'.repeat(2000)));`, { maxOutputBytes: 30 });
   try { const id = await f.runtime.spawn(input()); await f.runtime.activate(id); await until(() => f.events.length === 1);

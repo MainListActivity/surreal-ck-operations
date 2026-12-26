@@ -249,6 +249,23 @@ test('判读器计数跨投递与重启持久化，重复收尾不累加，第�
   } finally { f.close(); }
 });
 
+test('原生进程退出只收尾同一在跑的 agent/turn；旧回执不得打断新预留或别的回合', async () => {
+  const f = fixture();
+  const ended = (turn: string) => ({ ...f.event(turn), timeline: [],
+    outcome: { kind: 'failed', error: { code: 'native_process_exited', message: 'local process exited' } } });
+  try {
+    await f.claim();
+    expect((await f.pool.settleExecution(ended('old-turn')))?.status).toBe('no_claim');
+    expect(f.journal().rows()[0]?.state).toBe('reserved');
+    await f.pool.turnStarted('agent', 'current-turn');
+    expect((await f.pool.settleExecution(ended('old-turn')))?.status).toBe('no_claim');
+    expect(f.journal().rows()[0]?.state).toBe('running');
+    expect((await f.pool.settleExecution(ended('current-turn')))?.status).toBe('silent');
+    expect(f.journal().rows()[0]?.state).toBe('interrupted');
+    expect(f.calls).toHaveLength(0);
+  } finally { f.close(); }
+});
+
 test('执行 agent 不调用命令，最终答复自动送审；重复结束只提交一次', async () => {
   const f = fixture(); try {
     await f.claim(); await f.pool.turnStarted('agent', 'turn-a');
