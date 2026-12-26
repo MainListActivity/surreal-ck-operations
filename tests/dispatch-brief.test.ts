@@ -37,8 +37,11 @@ test('task.md carries only requirement and acceptance criteria, never company ru
   expect(md).not.toContain('## 发布与环境');
   expect(md).not.toContain('claim.json');
   expect(md).not.toContain('凭证');
+  // 0.13.142：冻结验收标准前先有一份工程与独立 QA 共用的验收矩阵；原文仍在“验收标准”一节逐字保留。
   const withAc = taskBrief({ task: { title: '导出', context: legacy, requirement: '导出 CSV', acceptanceText: '列头正确', state: 'doing' } as never });
-  expect(withAc).toBe('# 导出\n\n## 需求\n\n导出 CSV\n\n## 验收标准\n\n列头正确\n');
+  expect(withAc.startsWith('# 导出\n\n## 验收矩阵（工程与独立 QA 同一份）\n')).toBe(true);
+  expect(withAc).toContain('```text\nAC-T1 | 冻结原文条目 | 适用 本任务验收标准原文\n  列头正确\n```');
+  expect(withAc.endsWith('## 需求\n\n导出 CSV\n\n## 验收标准\n\n列头正确\n')).toBe(true);
 });
 
 const claim = (state: string, history: HistoryEntry[], intent: 'code' | 'read' = 'code') => ({

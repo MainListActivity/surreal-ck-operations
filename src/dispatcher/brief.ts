@@ -6,6 +6,7 @@
  * credentials, so restating them only buries the requirement. Pure: the sidecar writes the files.
  */
 import type { ClaimResult, HistoryEntry } from '../contracts.ts';
+import { acceptanceMatrix } from './acceptance-matrix.ts';
 
 /** Returns that send work back to its author: a reviewer's return and an owner's reject. */
 const RETURNS = new Set(['return', 'owner_reject']);
@@ -73,7 +74,11 @@ export function requirementOf(context: string): string {
 /** task.md includes the current submitted result for review; gathering it is the runner's job. */
 export function taskBrief(claim: Pick<ClaimResult, 'task' | 'project'> & Partial<Pick<ClaimResult, 'history'>> & { task: { requirement?: string; acceptanceText?: string; resources?: string } }): string {
   const task = claim.task as typeof claim.task & { requirement?: string; acceptance_text?: string; acceptanceText?: string; resources?: string };
-  const parts = [`# ${task.title ?? ''}`, '', '## 需求', '', task.requirement?.trim() || requirementOf(task.context ?? '')];
+  const parts = [`# ${task.title ?? ''}`, ''];
+  // 验收矩阵在前：工程执行与独立 QA 拿的是同一段、同一条目 ID、同一次序的冻结验收索引（验收矩阵.ts）。
+  const matrix = acceptanceMatrix(task);
+  if (matrix) parts.push(matrix.section, '');
+  parts.push('## 需求', '', task.requirement?.trim() || requirementOf(task.context ?? ''));
   // 云端与网页通道只读得到 task.md，“可以用什么”必须也在这里。
   if (task.resources?.trim()) parts.push('', '## 可以用', '', task.resources.trim());
   const acceptance = task.acceptanceText?.trim() || task.acceptance_text?.trim();

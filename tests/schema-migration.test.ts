@@ -163,7 +163,7 @@ test('077/078 固定证书覆盖真实 126/127 个有序条目，不是动态自
   const unconfigured = buildCompanySchemaPlan(false, {});
   expect(configured).toHaveLength(127);
   for (const plan of [configured, unconfigured]) {
-    for (const release of ['0.13.104', '0.13.105', '0.13.106', '0.13.107', '0.13.108', '0.13.109', '0.13.110', '0.13.111', '0.13.112', '0.13.113', '0.13.114', '0.13.115', '0.13.116', '0.13.117', '0.13.118', '0.13.119', '0.13.120', '0.13.121', '0.13.122', '0.13.123', '0.13.124', '0.13.125', '0.13.126', '0.13.127', '0.13.128', '0.13.129', '0.13.130', '0.13.131', '0.13.132', '0.13.133', '0.13.134', '0.13.135', '0.13.136', '0.13.137', '0.13.138', '0.13.139', '0.13.140', '0.13.141']) {
+    for (const release of ['0.13.104', '0.13.105', '0.13.106', '0.13.107', '0.13.108', '0.13.109', '0.13.110', '0.13.111', '0.13.112', '0.13.113', '0.13.114', '0.13.115', '0.13.116', '0.13.117', '0.13.118', '0.13.119', '0.13.120', '0.13.121', '0.13.122', '0.13.123', '0.13.124', '0.13.125', '0.13.126', '0.13.127', '0.13.128', '0.13.129', '0.13.130', '0.13.131', '0.13.132', '0.13.133', '0.13.134', '0.13.135', '0.13.136', '0.13.137', '0.13.138', '0.13.139', '0.13.140', '0.13.141', '0.13.142']) {
       expect(() => assertCertifiedCurrentPlan(plan, release, 78, 78)).not.toThrow();
       expect(() => assertCertifiedCurrentPlan(plan.slice(0, -1), release, 78, 78)).toThrow('current_schema_plan_not_certified');
     }
@@ -183,7 +183,7 @@ test('077/078 固定证书覆盖真实 126/127 个有序条目，不是动态自
     expect(() => assertCertifiedCurrentPlan(modified, '0.13.103', 77,77)).toThrow('current_schema_plan_not_certified');
     expect(() => assertCertifiedCurrentPlan(modified, '0.13.102', 77, 77)).toThrow('current_schema_plan_not_certified');
   }
-  for (const [version, installed, target] of [['0.13.96',76,76],['0.13.97',76,76],['0.13.97',76,77],['0.13.97',77,76],['0.13.136',77,78],['0.13.142',78,78],['toString',78,78],['0.14.0',77,77]] as const) {
+  for (const [version, installed, target] of [['0.13.96',76,76],['0.13.97',76,76],['0.13.97',76,77],['0.13.97',77,76],['0.13.136',77,78],['0.13.143',78,78],['toString',78,78],['0.14.0',77,77]] as const) {
     expect(() => assertCertifiedCurrentPlan(configured,version,installed,target)).toThrow('current_schema_release_not_certified');
   }
 });
