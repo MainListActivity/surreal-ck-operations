@@ -8,7 +8,7 @@
   ],
   "impact": [
     "不改 Magpie 全局组/供应商与员工密钥；不新增 MCP 工具或表；沿用 schema 078。",
-    "低价路由失败时本仓不改派其他模型；Magpie 路由内 Flash 同伴轮换仍可能发生，不宣称单上游形式保证。"
+    "本仓只保证请求侧 pin 与别名钉死；Magpie 单上游零回退合同延期未通过；Flash 同伴轮换属既有路由，生产 served 由协调者对照小单验收。"
   ],
   "migration": "沿用 schema 078，无表结构迁移；task.model 为 SCHEMALESS 可选字段。",
   "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.144；已 pin 任务的 model 字段保留但旧版忽略。"
