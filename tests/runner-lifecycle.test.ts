@@ -198,7 +198,7 @@ function fixture(readTurnResult?: (agent: string, turn: string) => Promise<strin
     retireAfterCommit() { goneAfterCommit = true; },
     accepted: () => accepted, committed: () => committed, mirror: () => mirror,
     async claim(review = false) { phase = review ? 'review' : 'doing'; pool.env(inst); inst.paseoAgentId = 'agent'; pool.bindAgent(inst.id, 'agent'); await pool.claim(inst, { id: 'task' } as never); },
-    async restart() { pool.close(); pool = new SidecarPool(options); await pool.adopt([inst]); },
+    async restart(adopt = true) { pool.close(); pool = new SidecarPool(options); if (adopt) await pool.adopt([inst]); },
     async retry() { for (const row of journal().rows()) { row.nextRetry = 0; journal().save(row); } await pool.retryExecutions(); },
     nextVersion() { version++; }, nextDelivery(id = 'delivery-b') { delivery = id; submitted = false; },
     close() { pool.close(); rmSync(root, { recursive: true, force: true }); } };
@@ -246,6 +246,36 @@ test('判读器计数跨投递与重启持久化，重复收尾不累加，第�
     }
     expect(seen).toEqual([0, 1, 2]);
     expect(f.calls.map(call => call.action)).toEqual(['submit', 'submit', 'submit', 'block']);
+  } finally { f.close(); }
+});
+
+test('原生进程退出只收尾同一在跑的 agent/turn；旧回执不得打断新预留或别的回合', async () => {
+  const f = fixture();
+  const ended = (turn: string) => ({ ...f.event(turn), timeline: [],
+    outcome: { kind: 'failed', error: { code: 'native_process_exited', message: 'local process exited' } } });
+  try {
+    await f.claim();
+    expect((await f.pool.settleExecution(ended('old-turn')))?.status).toBe('no_claim');
+    expect(f.journal().rows()[0]?.state).toBe('reserved');
+    await f.pool.turnStarted('agent', 'current-turn');
+    expect((await f.pool.settleExecution(ended('old-turn')))?.status).toBe('no_claim');
+    expect(f.journal().rows()[0]?.state).toBe('running');
+    expect((await f.pool.settleExecution(ended('current-turn')))?.status).toBe('silent');
+    expect(f.journal().rows()[0]?.state).toBe('interrupted');
+    expect(f.calls).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test('重启尚未接管内存绑定时重放退出：仍投影原投递的 interrupted，不制造领取或批准', async () => {
+  const f = fixture();
+  try {
+    await f.claim(); await f.pool.turnStarted('agent', 'old-turn'); await f.restart(false);
+    const event = { ...f.event('old-turn'), timeline: [],
+      outcome: { kind: 'failed', error: { code: 'native_process_exited', message: 'local process exited' } } };
+    await f.pool.settleExecution(event); await f.pool.settleExecution(event);
+    expect(f.journal().rows()[0]?.state).toBe('interrupted');
+    expect(f.mirror().filter(r => r.state === 'interrupted')).toHaveLength(1);
+    expect(f.calls).toEqual([]);
   } finally { f.close(); }
 });
 
