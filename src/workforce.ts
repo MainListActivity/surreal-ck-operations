@@ -581,9 +581,10 @@ export class Workforce {
     type Row = { id: RecordId; role: Role; def?: RecordId; principal?: RecordId; provider?: string; model?: string; thinking?: string;
       paseo_agent_id?: string; active_task?: RecordId; last_wake_at?: number; idle_since?: number; runtime_sleep_requested_at?: number;
       v3_onboarded?: boolean; workspace_cwd?: string; workspace_repo?: string; workspace_scope?: string; paseo_workspace?: string; wake_count?: number; lane?: string; last_task?: RecordId; last_phase?: 'execute' | 'review'; session_task?: string; session_domain?: string; session_project?: string };
-    const [rows] = await this.db.query<[Row[]]>(
-      `SELECT * OMIT session_handoff FROM employee WHERE revoked != true AND retired != true AND (def != NONE OR paseo_agent_id != NONE)${this.runner ? ' AND (runner_id = $runner OR ($legacy AND runner_id = NONE))' : ''} ORDER BY id;`,
-      this.runner ? { runner: this.runner.id, legacy: this.runner.adoptLegacy === true } : {});
+    const [rows] = await this.readWithRunnerScopeRecovery(() =>
+      this.db.query<[Row[]]>(
+        `SELECT * OMIT session_handoff FROM employee WHERE revoked != true AND retired != true AND (def != NONE OR paseo_agent_id != NONE)${this.runner ? ' AND (runner_id = $runner OR ($legacy AND runner_id = NONE))' : ''} ORDER BY id;`,
+        this.runner ? { runner: this.runner.id, legacy: this.runner.adoptLegacy === true } : {}).retry(false));
     return rows.map(r => ({ id: asId(r.id), role: r.role, def: r.def ? asId(r.def) : undefined, provider: r.provider,
       model: r.model, thinking: r.thinking, paseoAgentId: r.paseo_agent_id ?? undefined,
       activeTask: r.active_task ? asId(r.active_task) : undefined, lastWakeAt: r.last_wake_at, idleSince: r.idle_since, runtimeSleepRequestedAt: r.runtime_sleep_requested_at,

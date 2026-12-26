@@ -8,6 +8,8 @@ import type { DatabaseConfig } from '../src/config.ts';
 import { CompanyDatabase, type CompanyDatabaseOptions } from '../src/database.ts';
 import { connectDb, type DbTarget } from '../src/db-connection.ts';
 import { subscribeWake, WAKE_TABLES } from '../src/cloud/wake.ts';
+import { OpsJobRunner } from '../src/cloud/ops-jobs.ts';
+import { writeDrainProjection } from '../src/runner/drain-projection.ts';
 
 // 云端会话（续期、断线重连、关闭、绑定）的真实 fork 测试（门控 RUN_SCK_CLOUD_RUNNER_TESTS=1）。
 // 在 mkdtemp 目录里起本地 fork（~/.surrealdb/surreal，rocksdb）。身份服务用本地 Bun.serve 充当：/token 发 client_credentials 令牌。
@@ -333,5 +335,118 @@ run('bindSession 在已有会话时立即绑定；取消函数拆除绑定，之
     expect(binds).toBe(1);
   } finally {
     await db.close();
+  }
+});
+
+// ---- 0.13.141：真实服务端会话过期下的两个入口（ops_job 写回与 drain 投影） ----
+// 会话到期是服务端行为：访问方式的 DURATION FOR SESSION 到点后，服务端拒绝该会话的请求，
+// 错误形态与生产的 "Method not allowed" 同族（NotAllowedError: The session has expired）。
+// 这里把 runner 访问方式的会话时长改成 5 秒，让 fork 真的作废会话，再走真实的
+// CompanyDatabase.writeScopeRecovery()（单飞重连：authenticate → use → 作用域核对）。
+
+/** 以 root 把 runner 访问方式的会话时长改成指定秒数（生产是 15m）。 */
+async function setRunnerSessionDuration(seconds: string): Promise<void> {
+  const admin = new Surreal();
+  try {
+    await connectDb(admin, rootTarget());
+    await admin.use({ namespace: NS, database: DATABASE });
+    await admin.query(`DEFINE ACCESS OVERWRITE runner ON DATABASE TYPE JWT ALGORITHM HS512 KEY '${HS_STAND_IN_SECRET}' DURATION FOR SESSION ${seconds};`);
+  } finally {
+    await admin.close();
+  }
+}
+
+/** 以 root 建表并播种一个 queued 运维作业。 */
+async function seedOpsJob(key: string): Promise<void> {
+  const admin = new Surreal();
+  try {
+    await connectDb(admin, rootTarget());
+    await admin.use({ namespace: NS, database: DATABASE });
+    await admin.query('DEFINE TABLE IF NOT EXISTS ops_job SCHEMALESS PERMISSIONS FULL;');
+    await admin.query('DEFINE TABLE IF NOT EXISTS company_meta SCHEMALESS PERMISSIONS FULL;');
+    await admin.query(`CREATE ops_job:${key} CONTENT { command: 'ops_info', input: '{}', actor: 'agent-fixture', task: 'task-fixture', state: 'queued', created_at: time::now() };`);
+  } finally {
+    await admin.close();
+  }
+}
+
+run('真实会话过期：ops_job 写回经 writeScopeRecovery 重发，副作用不重放，作业落 done', async () => {
+  lifetimeSec = 600; // 令牌寿命照旧：到点作废的是数据库会话，不是令牌
+  await setRunnerSessionDuration('5s');
+  try {
+    await seedOpsJob('expiry_writeback');
+    const db = newDb();
+    let opsRuns = 0;
+    try {
+      await db.connect();
+      await db.useDatabase();
+      const runner = new OpsJobRunner({
+        db: db.db,
+        runner: 'native:expiry-fixture',
+        runnerOnlyCommands: new Set<string>(),
+        // 副作用期间会话过期：认领在 t=0 成功，副作用跑 7 秒，写回落在 t=7s（会话 5s 已作废）。
+        opsCall: async () => { opsRuns++; await delay(7000); return { ran: opsRuns }; },
+        runnerOnly: async () => ({}),
+        hostExec: async () => ({ exitCode: 0 }),
+        scopeRecovery: () => db.writeScopeRecovery(),
+      });
+      expect(await runner.drain()).toBe(1);
+      expect(opsRuns).toBe(1); // 真实运维副作用绝不重放
+      const [rows] = await db.db.query<[Array<{ state: string; result?: string }>]>(
+        'SELECT state, result FROM ops_job:expiry_writeback;');
+      expect(rows?.[0]?.state).toBe('done');
+      expect(JSON.parse(String(rows?.[0]?.result))).toEqual({ ran: 1 });
+    } finally {
+      await db.close();
+    }
+  } finally {
+    await setRunnerSessionDuration('15m');
+  }
+});
+
+run('真实会话过期：drain 投影经受控恢复重发，company_meta 落一行且重复写幂等', async () => {
+  lifetimeSec = 600;
+  await setRunnerSessionDuration('5s');
+  try {
+    const admin = new Surreal();
+    await connectDb(admin, rootTarget());
+    await admin.use({ namespace: NS, database: DATABASE });
+    await admin.query('DEFINE TABLE IF NOT EXISTS company_meta SCHEMALESS PERMISSIONS FULL;');
+    await admin.close();
+
+    const db = newDb();
+    try {
+      await db.connect();
+      await db.useDatabase();
+      // 让刚建的会话先过期（5 秒），再写投影：第一发必然撞失权。
+      await delay(6500);
+      const state = {
+        drain: true, reason: 'pending_update', blockedSessions: ['native:mac-native:abc'],
+        blockedTasks: ['task:⟨11111111-1111-1111-1111-111111111111⟩'],
+        version: '0.13.141', sha: 'fixture-sha',
+      };
+      await writeDrainProjection({
+        db: db.db, nodeId: 'expiry-node', runner: 'native:expiry-fixture',
+        scopeRecovery: db.writeScopeRecovery(),
+      }, state);
+      const [rows] = await db.db.query<[Array<{ kind: string; drain: boolean; reason: string; version: string }>]>(
+        "SELECT kind, drain, reason, version FROM type::record('company_meta', 'drain:expiry-node');");
+      expect(rows?.length).toBe(1);
+      expect(rows?.[0]).toMatchObject({ kind: 'runner_drain', drain: true, reason: 'pending_update', version: '0.13.141' });
+
+      // 幂等：再写一次仍是同一行（内容按最后一次写），不产生第二行。
+      await writeDrainProjection({
+        db: db.db, nodeId: 'expiry-node', runner: 'native:expiry-fixture',
+        scopeRecovery: db.writeScopeRecovery(),
+      }, { ...state, drain: false, reason: 'none' });
+      const [again] = await db.db.query<[Array<{ drain: boolean; reason: string }>]>(
+        "SELECT drain, reason FROM type::record('company_meta', 'drain:expiry-node');");
+      expect(again?.length).toBe(1);
+      expect(again?.[0]).toMatchObject({ drain: false, reason: 'none' });
+    } finally {
+      await db.close();
+    }
+  } finally {
+    await setRunnerSessionDuration('15m');
   }
 });

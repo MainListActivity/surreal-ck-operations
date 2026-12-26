@@ -424,3 +424,149 @@ describe('多执行端的认领归属', () => {
     expect(find(rows, 'dash').state).toBe('done');
   });
 });
+
+// ---- 会话失权恢复（0.13.141）：认领/写回遇 Method not allowed 时经受控恢复重发幂等写 ----
+// fakeDb 扩展：注入 `failWith`（按语句片段与次数抛会话失权错误），模拟生产 dbd9adb9 的
+// 「认领成功、写回丢失、作业永久卡 running」路径。
+type FailSpec = { match: string; times: number; error: Error };
+/** 假库：按语句片段注入指定次数的会话失权错误，其余转发给 fakeDb。 */
+function fakeDbWithFailure(rows: Row[], fail: FailSpec) {
+  let remaining = fail.times;
+  const base = (() => {
+    const inner = fakeDb(rows);
+    return inner.db;
+  })();
+  const db = {
+    async query(sql: string, vars: Record<string, unknown> = {}) {
+      if (remaining > 0 && sql.includes(fail.match)) {
+        remaining--;
+        throw fail.error;
+      }
+      return (base as { query(sql: string, vars?: Record<string, unknown>): Promise<unknown> }).query(sql, vars);
+    },
+  };
+  return { db: db as unknown as Surreal };
+}
+
+/** 受控恢复假实现：每次失权「重建会话」（换代），返回栅栏；错误只认会话失权。onRecover 在每次重建时回调。 */
+function fixtureRecovery(calls: string[], onRecover?: () => void) {
+  let generation = 0;
+  return () => async (error: unknown) => {
+    if (!(error instanceof Error) || error.message !== 'Method not allowed') return;
+    calls.push('reconnect');
+    onRecover?.();
+    generation++;
+    const gen = generation;
+    return () => {
+      if (generation !== gen) throw new Error('ops write session changed');
+    };
+  };
+}
+
+describe('会话失权恢复（0.13.141）', () => {
+  test('写回失权：恢复后重发幂等写，作业落到 done，真实运维调用只执行一次', async () => {
+    let opsRuns = 0;
+    const rows = [job('lost-write', 'ops_info')];
+    const recoveryCalls: string[] = [];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDbWithFailure(rows, { match: "SET state = 'done'", times: 1, error: new Error('Method not allowed') }).db,
+      opsCall: async () => { opsRuns++; return { ran: true }; },
+      scopeRecovery: fixtureRecovery(recoveryCalls),
+    }));
+    expect(await runner.drain()).toBe(1);
+    expect(opsRuns).toBe(1); // 副作用绝不重放
+    expect(recoveryCalls).toEqual(['reconnect']);
+    expect(find(rows, 'lost-write').state).toBe('done');
+    expect(parsedResult(rows, 'lost-write')).toEqual({ ran: true });
+  });
+
+  test('error 写回失权：恢复后重发，错误消息原样保留', async () => {
+    const rows = [job('lost-error', 'ops_info')];
+    const recoveryCalls: string[] = [];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDbWithFailure(rows, { match: "SET state = 'error'", times: 1, error: new Error('Method not allowed') }).db,
+      opsCall: async () => { throw Object.assign(new Error('真实上游失败'), { code: 'upstream_error' }); },
+      scopeRecovery: fixtureRecovery(recoveryCalls),
+    }));
+    expect(await runner.drain()).toBe(1);
+    expect(recoveryCalls).toEqual(['reconnect']);
+    expect(find(rows, 'lost-error').state).toBe('error');
+    expect(find(rows, 'lost-error').error).toBe('upstream_error: 真实上游失败');
+  });
+
+  test('认领失权：恢复后重发认领，作业照常执行并写回', async () => {
+    let opsRuns = 0;
+    const rows = [job('lost-claim', 'ops_info')];
+    const recoveryCalls: string[] = [];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDbWithFailure(rows, { match: "SET state = 'running'", times: 1, error: new Error('Method not allowed') }).db,
+      opsCall: async () => { opsRuns++; return {}; },
+      scopeRecovery: fixtureRecovery(recoveryCalls),
+    }));
+    expect(await runner.drain()).toBe(1);
+    expect(opsRuns).toBe(1);
+    expect(recoveryCalls).toEqual(['reconnect']);
+    expect(find(rows, 'lost-claim').state).toBe('done');
+  });
+
+  test('写回失权恢复后的重发成功，同轮后续作业照常执行', async () => {
+    const rows = [job('a', 'ops_info'), job('b', 'ops_info')];
+    const recoveryCalls: string[] = [];
+    const budget = { left: 1 }; // 只有第一次 done 写失败；恢复清空预算，重发与后续作业 b 的写都成功。
+    const runner = new OpsJobRunner(deps({
+      db: fakeDbWithFailure(rows, {
+        match: "SET state = 'done'", get times() { return budget.left; }, error: new Error('Method not allowed'),
+      }).db,
+      scopeRecovery: fixtureRecovery(recoveryCalls, () => { budget.left = 0; }),
+    }));
+    expect(await runner.drain()).toBe(2);
+    expect(recoveryCalls).toEqual(['reconnect']);
+    expect(find(rows, 'a').state).toBe('done');
+    expect(find(rows, 'b').state).toBe('done');
+  });
+
+  test('非会话失权错误（写回失败等）不触发恢复，作业异常仅记日志', async () => {
+    const logs: string[] = [];
+    const rows = [job('plain', 'ops_info')];
+    const recoveryCalls: string[] = [];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDb(rows, { failCompleteFor: 'ops_job:plain' }).db,
+      scopeRecovery: fixtureRecovery(recoveryCalls),
+      log: (message) => logs.push(message),
+    }));
+    expect(await runner.drain()).toBe(0);
+    expect(recoveryCalls).toEqual([]); // 写回失败不是会话失权，不走恢复
+    expect(logs.some(line => line.includes('ops_job:plain'))).toBe(true);
+  });
+
+  test('未注入恢复钩子（本机模式/旧版）时失权仍按异常记日志，不重试', async () => {
+    const logs: string[] = [];
+    const rows = [job('norecov', 'ops_info')];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDbWithFailure(rows, { match: "SET state = 'done'", times: 1, error: new Error('Method not allowed') }).db,
+      log: (message) => logs.push(message),
+    }));
+    expect(await runner.drain()).toBe(0);
+    expect(find(rows, 'norecov').state).toBe('running'); // 保持认领态，等待下一轮条件写回
+    expect(logs.some(line => line.includes('Method not allowed'))).toBe(true);
+  });
+
+  test('栅栏校验失败（换代竞态）时按原错误抛出，不产生半写', async () => {
+    const rows = [job('fenced', 'ops_info')];
+    let generation = 0;
+    const recover = () => async (error: unknown) => {
+      if (!(error instanceof Error) || error.message !== 'Method not allowed') return;
+      generation++;
+      return () => { throw new Error('ops write session changed'); };
+    };
+    const logs: string[] = [];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDbWithFailure(rows, { match: "SET state = 'done'", times: 1, error: new Error('Method not allowed') }).db,
+      scopeRecovery: recover,
+      log: (message) => logs.push(message),
+    }));
+    expect(await runner.drain()).toBe(0);
+    expect(find(rows, 'fenced').state).toBe('running');
+    expect(logs.some(line => line.includes('ops write session changed'))).toBe(true);
+  });
+});

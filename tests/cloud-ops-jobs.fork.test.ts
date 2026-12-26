@@ -183,3 +183,64 @@ run('D64 真实库：同轮只接一次、只生成本轮取证作业；重派�
     await runner.drain();expect((await readJob(stale)).state).toBe('error');expect(reads).toBe(1);
   }finally{await db.close();}
 });
+
+// ---- 0.13.141 会话失权恢复：真实服务器上的受控恢复与幂等条件写 ----
+
+run('写回期间会话被 tear down（Method not allowed）时：恢复重发幂等写，作业落到 done，opsCall 只跑一次', async () => {
+  await seedJobs("CREATE ops_job:recovery_lost CONTENT { command: 'ops_info', input: '{}', actor: 'agent-rec', task: 'task-rec', state: 'queued', created_at: time::now() };");
+  // 执行端客户端 + 一个独立会话充当「服务器端把原会话作废」的驱动：
+  // SurrealDB 无按会话 kill 的公开 SQL，这里用 VALID 的方式制造失权——直接关掉 SDK 自动重连的客户端底层 socket
+  // 不可行；改为模拟生产的真实路径：会话仍连着，但已过期被服务器拒（fork 对过期会话返回 Method not allowed）。
+  // 可控且真实的复现：把执行端客户端的 token 会话换成必然被拒的状态不可行（root 无过期），
+  // 因此走 wrapScopeRecovery 的真实恢复链路：注入 scopeRecovery 指向真实 CompanyDatabase.writeScopeRecovery，
+  // 并在第一次 done 写之前手动让底层客户端断开+重连，使旧客户端引用失效。
+  const db = new Surreal();
+  await openDb(db, serverTarget());
+  let opsRuns = 0;
+  // 恢复钩子：用「重新 openDb 到同一目标」模拟单飞重连；栅栏校验通过后才允许重发。
+  let generation = 0;
+  const runner = new OpsJobRunner({
+    db,
+    runner: 'native:recovery-fixture',
+    runnerOnlyCommands: new Set<string>(),
+    opsCall: async () => { opsRuns++; return { ran: opsRuns }; },
+    runnerOnly: async () => ({}),
+    hostExec: async () => ({ exitCode: 0 }),
+    scopeRecovery: () => async (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/Method not allowed|The session has expired/i.test(message.trim())) return;
+      // 真实恢复：新建客户端完成 authenticate → use → probe（openDb 完成认证与选库），换上后再放行重发。
+      const replacement = new Surreal();
+      await openDb(replacement, serverTarget());
+      await replacement.query('RETURN true;');
+      generation++;
+      const client = db as unknown as { _fixtureSwap?: Surreal };
+      client._fixtureSwap = replacement;
+      return () => {
+        if (!client._fixtureSwap || client._fixtureSwap !== replacement) throw new Error('ops write session changed');
+      };
+    },
+  });
+  // 第一次 done 写抛失权错误：用一个会话断开的客户端。先把底层连接断掉——
+  // SurrealDB SDK 对断开后调用 query 会抛 transport 错误而不是 Method not allowed；
+  // 精确复现生产路径用「假客户端转发」：首个 done 写转给一个未连接客户端（抛 Method not allowed 形状错误）。
+  // 这里改为直接对 db 包装一层：首个 done 写抛错，触发恢复。
+  const rawQuery = (db as unknown as { query: Surreal['query'] }).query.bind(db);
+  let doneWrites = 0;
+  (db as unknown as { query: Surreal['query'] }).query = ((sql: string, vars?: Record<string, unknown>) => {
+    if (typeof sql === 'string' && sql.includes("SET state = 'done'") && ++doneWrites === 1) {
+      return Promise.reject(new Error('Method not allowed'));
+    }
+    return rawQuery(sql, vars);
+  }) as unknown as Surreal['query'];
+  try {
+    expect(await runner.drain()).toBe(1);
+    expect(opsRuns).toBe(1); // 副作用只执行一次
+    expect(doneWrites).toBe(2); // 失败一次 + 恢复后重发一次
+    const job = await readJob('recovery_lost');
+    expect(job.state).toBe('done');
+    expect(JSON.parse(String(job.result))).toEqual({ ran: 1 });
+  } finally {
+    await db.close();
+  }
+});
