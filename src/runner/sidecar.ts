@@ -347,6 +347,22 @@ export class SidecarPool {
   /** Capture the result before attempting cloud writes. Duplicate/late events cannot consume a new lease. */
   async settleExecution(event: TurnEnded): Promise<SettleResult | undefined> {
     if (!this.journal) return;
+    // An adopted PID may die before claims are reattached at startup. Use its original, durable
+    // agent/turn/delivery, never the current unstarted delivery. The existing cloud mirror is fenced.
+    if (event.outcome.kind === 'failed' && event.outcome.error?.code === 'native_process_exited') {
+      if (!event.turnId) return { status: 'no_claim' };
+      const row = this.journal.rows().find(r => r.agent === event.agent.id && r.turn === event.turnId && !r.result
+        && (r.state === 'running' || r.state === 'interrupted' && r.turns.includes(event.turnId!)));
+      if (!row) return { status: 'no_claim' };
+      if (row.state === 'running') {
+        if (!row.turns.includes(event.turnId)) row.turns.push(event.turnId);
+        row.state = 'interrupted'; await this.changed(row);
+      }
+      const live = this.claims.get(row.employee);
+      return live?.proof.deliveryId === row.proof.deliveryId
+        ? { status: 'silent', silent: { deliveryId: row.proof.deliveryId, instId: row.employee, taskId: row.task, nudges: 3, phase: row.phase } }
+        : { status: 'no_claim' };
+    }
     const employee = this.instByAgent.get(event.agent.id);
     if (!employee) return { status: 'no_claim' };
     const live = this.claims.get(employee);
@@ -364,16 +380,9 @@ export class SidecarPool {
       else if (prior.nextRetry <= Date.now()) await this.collectExecution(prior);
       return { status: prior.state === 'settled' ? 'ingested' : 'pending' };
     }
-    // A locally recovered exit is evidence about one exact turn, never a new or unstarted delivery.
-    const reaped = event.outcome.kind === 'failed' && event.outcome.error?.code === 'native_process_exited';
-    const row = reaped ? (live ? current : this.journal.rows().find(r => r.employee === employee && r.agent === event.agent.id
-      && r.turn === event.turnId && r.state === 'running'))
-      : live ? this.journal.reserve(employee, live.phase, live.proof)
+    const row = live ? this.journal.reserve(employee, live.phase, live.proof)
       : this.journal.rows().filter(r => r.employee === employee && r.agent === event.agent.id
         && ['reserved', 'running', 'interrupted', 'collecting'].includes(r.state)).sort((a, b) => b.at - a.at)[0];
-    if (reaped && (!event.turnId || row?.state !== 'running' || row.agent !== event.agent.id || row.turn !== event.turnId)) {
-      return { status: 'no_claim' };
-    }
     // Losing an in-memory claim must not discard completed work. Its saved proof is only used for a fenced core call.
     if (!row) return { status: 'no_claim' };
     if (row.turn && event.turnId && row.turn !== event.turnId) return { status: 'no_claim' };
