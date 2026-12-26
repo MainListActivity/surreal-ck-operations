@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { employeeEnv, readMagpieKey, restoreLegacyRoutingSettings, writeEmployeeSettings } from "../model-routing/employee-env.ts";
-import { sessionKey } from "../model-routing/magpie-contract.ts";
+import { isCoordinationPinnedModel, sessionKey, SCK_PINNED_MODEL_ENV } from "../model-routing/magpie-contract.ts";
 
 /** The sidecar's registry: which company employee a Paseo agent is, and the task its model session serves. */
 export interface SessionLookup {
@@ -27,9 +27,13 @@ export function employeeModelEnv(request: ModelEnvRequest, sidecar: SessionLooku
   if (session) restoreLegacyRoutingSettings(session.comm);
   if (session?.role === "story-author" && request.runtime !== 'native') return {};
   if (!session) throw new Error("员工会话尚未在插件中登记，拒绝启动");
+  // Spawn may pass SCK_PINNED_MODEL for a coordination-pinned route; only allowlisted values affect aliases.
+  const pinnedModel = isCoordinationPinnedModel(request.env?.[SCK_PINNED_MODEL_ENV])
+    ? request.env![SCK_PINNED_MODEL_ENV] : undefined;
   // One magpie session per (task, employee). A session without a task keys on the empty task and matches no task's usage.
   const env: Record<string, string> = session.role === 'story-author' ? {} :
-    employeeEnv({ key: readMagpieKey(serviceHome), session: sessionKey(session.task ?? "", session.employee) });
+    employeeEnv({ key: readMagpieKey(serviceHome), session: sessionKey(session.task ?? "", session.employee), pinnedModel });
+  if (pinnedModel) env[SCK_PINNED_MODEL_ENV] = pinnedModel;
   if (request.runtime === 'native') {
     // Custom group model IDs do not receive task tools by default in Claude Code >= 2.1.268.
     // The activity collector consumes successful TodoWrite snapshots, not incremental Task* events.

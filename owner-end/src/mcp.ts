@@ -529,8 +529,10 @@ function buildServer(ctx: ToolContext): McpServer {
       context: z.string().min(1).max(20000), executorRole: coordinationKey, reviewerRole: coordinationKey,
       requirement: z.string().min(1).max(20000).optional(), acceptanceText: z.string().min(1).max(20000).optional(),
       tag: coordinationKey.optional(), experimentTag: coordinationKey.optional(), baselineTaskId: coordinationKey.optional(), code: z.boolean().optional(),
+      /** Optional Magpie route pin; only allowlisted low-cost routes (currently auto/deepseek-v4.1-flash). Omit = legacy group/sck-* behavior. */
+      model: z.enum(['auto/deepseek-v4.1-flash']).optional(),
       requestKey: coordinationKey }).strict(),
-      description: '在授权项目内建普通工单。默认只读；code=true 仅在老板显式授权的 codeProjects 项目内可建工程写权工单，须独立 QA、改动范围与自测标准。不建发布/部署或老板复核工单。' },
+      description: '在授权项目内建普通工单。默认只读；code=true 仅在老板显式授权的 codeProjects 项目内可建工程写权工单，须独立 QA、改动范围与自测标准。可选 model 仅允许已放行低价路由（auto/deepseek-v4.1-flash），按任务透传工程/独立 QA，失败不回退默认组。不建发布/部署或老板复核工单。' },
     { name: 'coordination_dispatch', input: z.object({ taskId: coordinationKey, expectedVersion: z.number().int().nonnegative(),
       reason: z.string().min(2).max(2000), requestKey: coordinationKey }).strict(),
       description: '对授权内、ready、无有效员工租约的工单派工：版本相符才推进版本并留痕，不碰员工租约。' },

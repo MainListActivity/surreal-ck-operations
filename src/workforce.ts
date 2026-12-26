@@ -1118,7 +1118,7 @@ export class Workforce {
       `SELECT id, title, state, version, executor_role, reviewer_role, discipline, kind, type,
               current_employee, submitted_by, previous_employee, dispatch_blocked_phase, dispatch_blocked_since,
               lease_expires_at, progress_at, blocked_to, resume_state, resume_role, quota_resets_at, owner_rerouted,
-              code_repo_path, project, delivery_id, fence, provider_failures, model_tier, worktree, created_at,
+              code_repo_path, project, delivery_id, fence, provider_failures, model_tier, model, worktree, created_at,
               incident_escalation_level, incident_priority_boost, incident_substitute,
               code_repo_path ?? project.repo_path ?? goal.project.repo_path AS repo_path, goal.project AS goal_project
        FROM task WHERE state IN ['ready', 'doing', 'review', 'blocked']${this.runner ? ' AND (current_employee = NONE OR current_employee IN (SELECT VALUE record::id(id) FROM employee WHERE runner_id = $runner OR ($legacy AND runner_id = NONE)))' : ''} ORDER BY created_at, id;`,
