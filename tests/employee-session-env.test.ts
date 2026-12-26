@@ -2,7 +2,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {expect, test} from 'bun:test';
-import {employeeModelEnv} from '../src/runner/model-env.ts';
+import {employeeModelEnv, resolvePinnedModel} from '../src/runner/model-env.ts';
 import {
   employeeEnv, readMagpieKey, restoreLegacyRoutingSettings, writeEmployeeSettings,
 } from '../src/model-routing/employee-env.ts';
@@ -143,7 +143,7 @@ test('a registered employee session gets its magpie environment, settings file a
   } finally {rmSync(comm,{recursive:true,force:true});rmSync(home,{recursive:true,force:true});}
 });
 
-test('SCK_PINNED_MODEL from spawn env pins aliases and is retained in the session env', () => {
+test('production native path: session.model pin locks aliases when channel has no SCK_PINNED_MODEL', () => {
   const comm=mkdtempSync(join(tmpdir(),'sck-model-env-pin-'));
   const home=mkdtempSync(join(tmpdir(),'sck-model-env-pin-home-'));
   const pin='auto/deepseek-v4.1-flash';
@@ -151,9 +151,11 @@ test('SCK_PINNED_MODEL from spawn env pins aliases and is retained in the sessio
     mkdirSync(join(home,'private'),{recursive:true});
     writeFileSync(join(home,'private','magpie-remote.key'),'employee-key\n');
     const sidecar={sessionOf:()=>({employee:'eng-1',comm,role:'engineering',task:'task-pin'})};
+    // Native spawn discards spawnEnv; run.ts only passes sidecar channel + session.model.
+    const channel={ SCK_COMM_DIR: join(comm) };
+    expect(resolvePinnedModel({ env: channel, model: pin })).toBe(pin);
     const env=employeeModelEnv({
-      agentId:'agent-pin', provider:'claude', runtime:'native',
-      env:{ SCK_COMM_DIR: join(comm), [SCK_PINNED_MODEL_ENV]: pin },
+      agentId:'agent-pin', provider:'claude', runtime:'native', env: channel, model: pin,
     }, sidecar, home);
     expect(env).toMatchObject({
       [SCK_PINNED_MODEL_ENV]: pin,
@@ -164,6 +166,12 @@ test('SCK_PINNED_MODEL from spawn env pins aliases and is retained in the sessio
     expect(JSON.parse(readFileSync(env.SCK_CLAUDE_SETTINGS!,'utf8')).env).toMatchObject({
       ANTHROPIC_DEFAULT_HAIKU_MODEL: pin,
     });
+    // Explicit env marker still works for non-native/test callers.
+    const viaEnv=employeeModelEnv({
+      agentId:'agent-pin', provider:'claude', runtime:'native',
+      env:{ ...channel, [SCK_PINNED_MODEL_ENV]: pin },
+    }, sidecar, home);
+    expect(viaEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(pin);
   } finally {rmSync(comm,{recursive:true,force:true});rmSync(home,{recursive:true,force:true});}
 });
 

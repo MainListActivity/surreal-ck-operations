@@ -12,6 +12,21 @@ export interface ModelEnvRequest {
   env?: Record<string, string>;
   provider?: string;
   runtime?: 'native';
+  /**
+   * The model bound on the live native/paseo session (persisted at spawn). Production native launch rebuilds
+   * env from sidecar channel only — spawnEnv is discarded — so the session model is the durable pin source.
+   */
+  model?: string;
+}
+
+/**
+ * Resolve an allowlisted coordination pin for alias locking. Prefer an explicit spawn-env marker when present
+ * (tests / non-native paths); otherwise use the session-bound model that native launch always has.
+ */
+export function resolvePinnedModel(input: { env?: Record<string, string>; model?: string }): string | undefined {
+  if (isCoordinationPinnedModel(input.env?.[SCK_PINNED_MODEL_ENV])) return input.env![SCK_PINNED_MODEL_ENV];
+  if (isCoordinationPinnedModel(input.model)) return input.model;
+  return undefined;
 }
 
 /**
@@ -27,9 +42,8 @@ export function employeeModelEnv(request: ModelEnvRequest, sidecar: SessionLooku
   if (session) restoreLegacyRoutingSettings(session.comm);
   if (session?.role === "story-author" && request.runtime !== 'native') return {};
   if (!session) throw new Error("员工会话尚未在插件中登记，拒绝启动");
-  // Spawn may pass SCK_PINNED_MODEL for a coordination-pinned route; only allowlisted values affect aliases.
-  const pinnedModel = isCoordinationPinnedModel(request.env?.[SCK_PINNED_MODEL_ENV])
-    ? request.env![SCK_PINNED_MODEL_ENV] : undefined;
+  // Production native: spawnEnv is not persisted; the session model (set at spawn from task.model pin) is.
+  const pinnedModel = resolvePinnedModel({ env: request.env, model: request.model });
   // One magpie session per (task, employee). A session without a task keys on the empty task and matches no task's usage.
   const env: Record<string, string> = session.role === 'story-author' ? {} :
     employeeEnv({ key: readMagpieKey(serviceHome), session: sessionKey(session.task ?? "", session.employee), pinnedModel });

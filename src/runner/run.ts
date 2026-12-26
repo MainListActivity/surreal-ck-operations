@@ -129,7 +129,10 @@ const runtime = new NativeRuntime({ root: join(serviceHome(), 'native', hostId),
     const inst = (await ctx.workforce.insts()).find(i => i.id === session.labels.employee_id);
     if (!inst || !ctx.sidecar.canReuse(inst)) throw new Error('员工身份或 sidecar 通道不可用');
     const channel = ctx.sidecar.env(inst);
-    const modelEnv = employeeModelEnv({ agentId: session.id, provider: session.provider, env: channel, runtime: 'native' }, ctx.sidecar, serviceHome());
+    // Native spawn discards spawnEnv; the durable pin is session.model (set at spawn from task.model).
+    const modelEnv = employeeModelEnv({
+      agentId: session.id, provider: session.provider, env: channel, runtime: 'native', model: session.model,
+    }, ctx.sidecar, serviceHome());
     const lane = isLaneProvider(session.provider) ? {
       SCK_LANE_CONFIG: JSON.stringify(config.lanes?.[session.provider as LaneProvider] ?? {}),
       SCK_LANE_STATE_ROOT: laneStateRoot,

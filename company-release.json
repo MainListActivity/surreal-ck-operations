@@ -4,7 +4,7 @@
   "changes": [
     "coordination_create 新增可选 model；仅允许已放行低价路由 auto/deepseek-v4.1-flash，写入 task.model 并纳入幂等摘要与回执。",
     "managed 工程/独立 QA 的 resolveModel 优先使用任务 pin；派工/复用要求会话模型与 pin 一致，禁止静默降级到 group/sck-*。",
-    "启动环境经 SCK_PINNED_MODEL 钉死 Claude 别名，子代理不能改走默认组；未指定 model 时行为与 0.13.144 一致。"
+    "原生 launch 用持久化 session.model（spawn 时写入）钉死 Claude 三档别名；不依赖会被 native 丢弃的 spawnEnv；未指定 model 时行为与 0.13.144 一致。"
   ],
   "impact": [
     "不改 Magpie 全局组/供应商与员工密钥；不新增 MCP 工具或表；沿用 schema 078。",
