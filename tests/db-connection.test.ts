@@ -209,6 +209,54 @@ test('a real denial is not retried when the current scope still passes its own p
   } finally { await db.close(); }
 });
 
+// ---- 写路径受控恢复（0.13.141）：运维作业写回与 drain 投影共用 CompanyDatabase.writeScopeRecovery ----
+
+test('write recovery: the first scope rejection triggers one shared rebuild and returns a fence', async () => {
+  const { db, state, counts } = scopeRecoveryFixture(false);
+  try {
+    const recover = db.writeScopeRecovery()!;
+    const fence = await recover(new Error('Method not allowed'));
+    expect(counts()).toEqual([1, 1]); // 一次探测 + 一次重建
+    expect(typeof fence).toBe('function');
+    fence!(); // 栅栏落在同一个已验证会话上：放行
+    state.session = { close: async () => {} } as unknown as Surreal;
+    expect(fence!).toThrow('ops write session changed'); // 换代竞态：重发不得进行
+  } finally { await db.close(); }
+});
+
+test('write recovery: a non-scope error never rebuilds and leaves the denial to the caller', async () => {
+  const { db, counts } = scopeRecoveryFixture(false);
+  try {
+    const recover = db.writeScopeRecovery()!;
+    expect(await recover(new Error('Permission denied'))).toBeUndefined();
+    expect(await recover(new Error('Syntax: Method not allowed'))).toBeUndefined();
+    expect(counts()).toEqual([0, 0]);
+  } finally { await db.close(); }
+});
+
+test('write recovery: a denial that survives the probe is not treated as recoverable', async () => {
+  const { db, counts } = scopeRecoveryFixture(true);
+  try {
+    const recover = db.writeScopeRecovery()!;
+    expect(await recover(new Error('Method not allowed'))).toBeUndefined();
+    expect(counts()).toEqual([1, 0]); // 探测通过 → 旧作用域仍然有效，不重建
+  } finally { await db.close(); }
+});
+
+test('write recovery: a failing reconnect keeps the original scope denial as the thrown error', async () => {
+  const { db, state } = scopeRecoveryFixture(false);
+  try {
+    const reconnectError = new Error('database reconnect failed: transport');
+    state.rebuild = async () => { throw reconnectError; };
+    const recover = db.writeScopeRecovery()!;
+    const denied = new Error('Method not allowed');
+    let thrown: unknown;
+    try { await recover(denied); } catch (error) { thrown = error; }
+    expect(thrown).toBe(denied); // 抛出的仍是原始失权
+    expect((thrown as Error).cause).toBe(reconnectError); // 重连失败挂在 cause 上
+  } finally { await db.close(); }
+});
+
 // ---- Real server: an isolated fork on a private RocksDB store, like the other fork tests ----
 const run = process.env.RUN_SCK_DB_CONNECTION_TESTS === '1' ? test : test.skip;
 const ROOT_PASSWORD = 'fixture-only';

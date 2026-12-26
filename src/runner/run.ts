@@ -21,6 +21,7 @@ import { startPreviewHost, type PreviewHost } from './preview-host.ts';
 import { createOwnerHttp } from './owner-http.ts';
 import { createCoordHttp } from './coord-http.ts';
 import { remapLegacyRuntimePaths } from './legacy-layout.ts';
+import { drainProjectionFingerprint, readDrainProjection, writeDrainProjection } from './drain-projection.ts';
 
 installNodeHost();
 loadServiceEnv();
@@ -196,8 +197,7 @@ const runtimeIdle = async () => {
 try {
   ctx = await company();
   // 运维作业执行器与 drain 投影共用同一受控恢复：首次会话失权触发单飞重连（authenticate → use → probe），
-  // 之后只重发幂等写（条件认领/写回、指纹门控的 drain UPSERT），绝不重放真实运维作业。
-  const scopeRecovery = ctx.db.writeScopeRecovery?.bind(ctx.db);
+  // 之后只重发幂等读与幂等写（固定 SELECT、条件认领/写回、同主键覆盖的 drain UPSERT），绝不重放真实运维作业。
   persistDrainState = async () => {
     const agents = await runtime.list();
     const blockedSessions = [...agents.entries()]
@@ -206,28 +206,25 @@ try {
       .sort();
     const insts = await ctx!.workforce.insts();
     const ids = insts.map(i => i.id);
-    const [held] = await ctx!.db.db.query<[Array<{ id?: unknown; current_employee?: unknown }>]>(
-      'SELECT id, current_employee FROM task WHERE current_employee IN $ids AND lease_expires_at > time::unix(time::now());',
-      { ids });
+    // 读阶段同样经受控恢复：固定 SELECT 重读一次是安全的，会话失权之外的错误原样上抛。
+    const [held] = await readDrainProjection(
+      () => ctx!.db.db.query<[Array<{ id?: unknown; current_employee?: unknown }>]>(
+        'SELECT id, current_employee FROM task WHERE current_employee IN $ids AND lease_expires_at > time::unix(time::now());',
+        { ids }),
+      { readRecovery: ctx!.db.runnerScopeRecovery?.() });
     const blockedTasks = (held ?? []).map(row => String(row.id ?? '')).filter(Boolean).sort();
     const drainReason = localDrainReason();
     const draining = drainReason !== 'none';
-    const fingerprint = JSON.stringify({ drain: draining, reason: drainReason, blockedSessions, blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
+    const state = {
+      drain: draining, reason: drainReason, blockedSessions, blockedTasks,
+      version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown',
+    };
+    const fingerprint = drainProjectionFingerprint(state);
     if (fingerprint === drainFingerprint) return;
-    const upsert = () => ctx!.db.db.query(
-      'UPSERT type::record("company_meta", $id) CONTENT { kind: "runner_drain", node: $node, runner: $runner, drain: $drain, reason: $reason, blocked_sessions: $sessions, blocked_tasks: $tasks, version: $version, sha: $sha, at: time::now() };',
-      { id: `drain:${ctx!.nodeId}`, node: ctx!.nodeId, runner: `native:${hostId}`, drain: draining, reason: drainReason,
-        sessions: blockedSessions, tasks: blockedTasks, version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown' });
-    // UPSERT 以同一主键整行覆盖，幂等；失权时经受控恢复在同一验证会话上重发一次。
-    await upsert().catch(error => {
-      const recover = scopeRecovery?.();
-      if (!recover) throw error;
-      return recover(error).then(assertReady => {
-        if (!assertReady) throw error;
-        assertReady();
-        return upsert();
-      });
-    });
+    await writeDrainProjection({
+      db: ctx!.db.db, nodeId: ctx!.nodeId, runner: `native:${hostId}`,
+      scopeRecovery: ctx!.db.writeScopeRecovery?.(),
+    }, state);
     drainFingerprint = fingerprint;
     console.log(`[drain] drain=${draining} reason=${drainReason} blocked_sessions=${blockedSessions.join(',') || '-'} blocked_tasks=${blockedTasks.join(',') || '-'}`);
   };

@@ -1,5 +1,5 @@
 import { dispatchCategory, dispatchCause, runnerScopeRejected } from './runner/health-alert.ts';
-import { dbSessionRejected } from './db-session-error.ts';
+import { dbSessionRejected, withCause, type SessionRecovery } from './db-session-error.ts';
 import { inTick, RPC_MS, takeQueueRecovery } from './runner/tick-scope.ts';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -574,14 +574,19 @@ export class CompanyDatabase {
 
   /** Capture a generation for a fixed, read-only runner query. The caller can retry its read
    * once only after a replacement has authenticated, selected and proved the configured scope. */
-  runnerScopeRecovery() {
+  runnerScopeRecovery(): SessionRecovery | undefined {
     if (!this.config.cloud || this.role !== 'runner' || this.closing) return;
     const original = this.session;
-    return async (error: unknown): Promise<(() => void) | undefined> => {
+    return async (error: unknown) => {
       if (!runnerScopeRejected(error) || this.closing) return;
       // The keepalive and all concurrent callers share this proof/reconnect. If the old scope
       // still works, surface the original denial instead of treating it as recoverable.
-      if (this.session === original) await this.ensureConnected();
+      // A failing reconnect must not replace the original denial: keep it as the thrown error.
+      try {
+        if (this.session === original) await this.ensureConnected();
+      } catch (recoveryError) {
+        throw withCause(error, recoveryError);
+      }
       const ready = this.session;
       if (ready === original || this.closing || this.current?.broken) return;
       return () => {
@@ -599,13 +604,18 @@ export class CompanyDatabase {
    * never replayed — a job whose side effect ran but whose write was lost stays untouched.
    * Returns a fence; the rerun must land on the same proven session or abort.
    */
-  writeScopeRecovery(): ((error: unknown) => Promise<(() => void) | undefined>) | undefined {
+  writeScopeRecovery(): SessionRecovery | undefined {
     if (!this.config.cloud || this.role !== 'runner' || this.closing) return;
     const original = this.session;
     return async (error: unknown) => {
       if (!dbSessionRejected(error) || this.closing) return;
       // Same single-flight as the read path and the keepalive probe.
-      if (this.session === original) await this.ensureConnected();
+      try {
+        if (this.session === original) await this.ensureConnected();
+      } catch (recoveryError) {
+        // 重连失败不顶掉原始失权：抛出仍是会话失权，重连原因挂在 cause 上。
+        throw withCause(error, recoveryError);
+      }
       const ready = this.session;
       if (ready === original || this.closing || this.current?.broken) return;
       return () => {

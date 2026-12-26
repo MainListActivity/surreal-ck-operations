@@ -5,7 +5,7 @@
 import { DOT_ROUTE_OPEN_SQL } from '../dot-lane.ts';
 import { RecordId, type Surreal } from 'surrealdb';
 import { redactJson, redactText } from '../ops/redact.ts';
-import { dbSessionRejected } from '../db-session-error.ts';
+import { retryAfterSessionRecovery, type SessionRecovery } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
 
 export type OpsJobState = 'queued' | 'running' | 'done' | 'error';
@@ -16,7 +16,7 @@ export type OpsJobState = 'queued' | 'running' | 'done' | 'error';
  * 可安全重发的只有幂等的条件状态写（`WHERE state = 'running' AND runner = $runner`）；
  * 真实的运维副作用（opsCall/hostExec/runnerOnly）绝不重放——副作用已发生而写回丢失的作业保持 running 原样。
  */
-export type OpsJobScopeRecovery = () => ((error: unknown) => Promise<(() => void) | undefined>) | undefined;
+export type OpsJobScopeRecovery = () => SessionRecovery | undefined;
 
 export interface OpsJobDeps {
   db: Surreal;
@@ -240,13 +240,9 @@ export class OpsJobRunner {
     return written;
   }
 
-  /** 在注入的恢复下重发一个幂等状态写；返回栅栏校验后的写回结果，不可恢复时按原样抛出。 */
+  /** 在注入的恢复下重发一个幂等状态写；不可恢复时按原样抛出（恢复失败的原因挂在 cause 上）。 */
   private async writeWithScopeRecovery<T>(write: () => Promise<T>, error: unknown): Promise<T> {
-    const recover = this.deps.scopeRecovery?.();
-    const assertReady = await recover?.(error);
-    if (!assertReady) throw error;
-    assertReady();
-    return await write();
+    return await retryAfterSessionRecovery(write, this.deps.scopeRecovery?.(), error);
   }
 
   /**
