@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { employeeEnv, readMagpieKey, restoreLegacyRoutingSettings, writeEmployeeSettings } from "../model-routing/employee-env.ts";
-import { sessionKey } from "../model-routing/magpie-contract.ts";
+import { isCoordinationPinnedModel, sessionKey, SCK_PINNED_MODEL_ENV } from "../model-routing/magpie-contract.ts";
 
 /** The sidecar's registry: which company employee a Paseo agent is, and the task its model session serves. */
 export interface SessionLookup {
@@ -12,6 +12,21 @@ export interface ModelEnvRequest {
   env?: Record<string, string>;
   provider?: string;
   runtime?: 'native';
+  /**
+   * The model bound on the live native/paseo session (persisted at spawn). Production native launch rebuilds
+   * env from sidecar channel only — spawnEnv is discarded — so the session model is the durable pin source.
+   */
+  model?: string;
+}
+
+/**
+ * Resolve an allowlisted coordination pin for alias locking. Prefer an explicit spawn-env marker when present
+ * (tests / non-native paths); otherwise use the session-bound model that native launch always has.
+ */
+export function resolvePinnedModel(input: { env?: Record<string, string>; model?: string }): string | undefined {
+  if (isCoordinationPinnedModel(input.env?.[SCK_PINNED_MODEL_ENV])) return input.env![SCK_PINNED_MODEL_ENV];
+  if (isCoordinationPinnedModel(input.model)) return input.model;
+  return undefined;
 }
 
 /**
@@ -27,9 +42,12 @@ export function employeeModelEnv(request: ModelEnvRequest, sidecar: SessionLooku
   if (session) restoreLegacyRoutingSettings(session.comm);
   if (session?.role === "story-author" && request.runtime !== 'native') return {};
   if (!session) throw new Error("员工会话尚未在插件中登记，拒绝启动");
+  // Production native: spawnEnv is not persisted; the session model (set at spawn from task.model pin) is.
+  const pinnedModel = resolvePinnedModel({ env: request.env, model: request.model });
   // One magpie session per (task, employee). A session without a task keys on the empty task and matches no task's usage.
   const env: Record<string, string> = session.role === 'story-author' ? {} :
-    employeeEnv({ key: readMagpieKey(serviceHome), session: sessionKey(session.task ?? "", session.employee) });
+    employeeEnv({ key: readMagpieKey(serviceHome), session: sessionKey(session.task ?? "", session.employee), pinnedModel });
+  if (pinnedModel) env[SCK_PINNED_MODEL_ENV] = pinnedModel;
   if (request.runtime === 'native') {
     // Custom group model IDs do not receive task tools by default in Claude Code >= 2.1.268.
     // The activity collector consumes successful TodoWrite snapshots, not incremental Task* events.

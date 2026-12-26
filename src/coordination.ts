@@ -5,9 +5,14 @@ import { CompanyError } from './core-errors.ts';
 import { ACCEPTANCE_CRITERIA_VERSION, baselineAcceptanceCriteria } from './acceptance.ts';
 import { isoDateTimeOf } from './iso-time.ts';
 import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
+import {
+  COORDINATION_PINNED_MODELS, isCoordinationPinnedModel, type CoordinationPinnedModel,
+} from './model-routing/magpie-contract.ts';
 import { redactText } from './ops/redact.ts';
 import { version as targetReleaseVersion } from '../package.json';
 
+export { COORDINATION_PINNED_MODELS, isCoordinationPinnedModel };
+export type { CoordinationPinnedModel };
 /** #2357 的身份适配层只传已验签 subject；作用域和撤销始终从公司库重读，不信请求参数。 */
 export interface CoordinationGrant {
   subject: string;
@@ -38,6 +43,8 @@ export interface CoordinationTask {
   contextPackBaselineHash?: string;
   contextPackBaselineTaskId?: string;
   experimentTag?: string;
+  /** Optional Magpie route pin from coordination_create.model (allowlisted only). */
+  model?: string;
 }
 /** 运行时活动的机器观测：只含状态与计数，不含推理内容、工具输出或待办文字。 */
 export interface CoordinationObservation {
@@ -189,7 +196,7 @@ const ACCEPT_ACTIONS = ['accept', 'owner_approve'];
 const LIVE_ACTION = 'agent_activity';
 const EVENT_ACTIONS = [...PROGRESS_ACTIONS, ...ACCEPT_ACTIONS];
 /** SQL 读取的字段清单：SQL 快照与测试的完整重放共用，保证两条路径取到同样的事实。 */
-export const COORDINATION_TASK_FIELDS = 'id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by, context, context_pack_hash, context_pack_baseline_hash, context_pack_baseline_task, experiment_tag';
+export const COORDINATION_TASK_FIELDS = 'id, title, state, version, project, executor_role, current_employee, lease_expires_at, progress_at, submitted_by, accepted_by, context, context_pack_hash, context_pack_baseline_hash, context_pack_baseline_task, experiment_tag, model';
 export const COORDINATION_LIVE_FIELDS = 'id, employee, activity.lastActivityAt AS last_at, activity.state AS state, '
   + 'activity.toolsCompleted AS tools, activity.tool AS tool, activity.checklist AS checklist';
 
@@ -449,7 +456,24 @@ export function coordinationTaskOf(row: Record<string, unknown>): CoordinationTa
     contextPackBaselineHash: typeof row.context_pack_baseline_hash === 'string' ? row.context_pack_baseline_hash : undefined,
     contextPackBaselineTaskId: keyOf(row.context_pack_baseline_task),
     experimentTag: typeof row.experiment_tag === 'string' ? row.experiment_tag : undefined,
+    model: typeof row.model === 'string' ? row.model : undefined,
   };
+}
+
+/**
+ * Optional coordination_create.model: omit/undefined keeps legacy Magpie group routing.
+ * Empty string, unknown routes, groups, and overlong values are refused (fail closed).
+ */
+export function parseCoordinationModel(value: unknown): CoordinationPinnedModel | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new CompanyError('invalid', 'model 无效');
+  const model = value.trim();
+  if (!model) throw new CompanyError('invalid', 'model 无效');
+  if (model.length > 64) throw new CompanyError('invalid', 'model 无效');
+  if (!isCoordinationPinnedModel(model)) {
+    throw new CompanyError('invalid', `model 不在允许的低价路由内（仅 ${COORDINATION_PINNED_MODELS.join(', ')}）`);
+  }
+  return model;
 }
 /** 审计行 → 事实。 */
 export function coordinationFactOf(task: string, row: Record<string, unknown>): CoordinationFact {
@@ -791,6 +815,7 @@ export class CoordinationDesk {
       : key(String(input.baselineTaskId).replace(/^task:/, ''), 'baselineTaskId');
     const baselineTaskId = explicitBaselineTaskId ?? tagBaselineTaskId;
     const experimentTag = explicitExperimentTag ?? (tagBaselineTaskId === undefined ? tag : undefined);
+    const model = parseCoordinationModel(input.model);
     const contextPackHash = createHash('sha256').update(context).digest('hex');
     let contextPackBaselineHash = contextPackHash;
     if (baselineTaskId !== undefined) {
@@ -802,7 +827,7 @@ export class CoordinationDesk {
     }
     const requestKey = key(input.requestKey, 'requestKey');
     const digest = hash({ project, title, context, executorRole, reviewerRole, requirement, acceptanceText, tag,
-      experimentTag, baselineTaskId, contextPackBaselineHash, ...(code ? { code } : {}) });
+      experimentTag, baselineTaskId, contextPackBaselineHash, ...(model ? { model } : {}), ...(code ? { code } : {}) });
     const receipt = coordinationRecord('create', hash([this.subject, requestKey]));
     const task = new RecordId('task', randomUUID());
     const result = await this.run(`BEGIN;
@@ -828,7 +853,7 @@ export class CoordinationDesk {
         CREATE ONLY $task CONTENT {
           title: $title, context: $context, executor_role: $executor_role, reviewer_role: $reviewer_role,
           project: $project_record, tag: $tag, experiment_tag: $experiment_tag,
-          requirement: $requirement, acceptance_text: $acceptance_text,
+          requirement: $requirement, acceptance_text: $acceptance_text, model: $model,
           work_intent: $work_intent, code_repo_path: IF $code THEN $p.repo_path ELSE NONE END,
           state: 'ready', version: 1, fence: 0, kind: 'task', created_at: time::now(),
           context_pack_hash: $context_pack_hash, context_pack_baseline_hash: $context_pack_baseline_hash,
@@ -846,20 +871,24 @@ export class CoordinationDesk {
             reviewerRole: $reviewer_role, code: $code, state: 'ready', version: 1, context_pack_hash: $context_pack_hash,
             context_pack_baseline_hash: $context_pack_baseline_hash,
             context_pack_match: $context_pack_hash = $context_pack_baseline_hash,
-            experimentTag: $experiment_tag,
+            experimentTag: $experiment_tag, model: $model,
           } } RETURN AFTER;
         RETURN $created;
       };
       COMMIT;`, {
       task, project_record: new RecordId('project', project), project_id: project,
       executor_role: executorRole, reviewer_role: reviewerRole, title, context, requirement, acceptance_text: acceptanceText,
+      model: model ?? null,
       code, work_intent: code ? { kind: 'code' } : undefined, criteria: code ? baselineAcceptanceCriteria('implement') : undefined,
       criteria_version: code ? ACCEPTANCE_CRITERIA_VERSION : undefined,
       tag, experiment_tag: experimentTag, baseline_task_record: baselineTaskId ? new RecordId('task', baselineTaskId) : null,
       digest, receipt, context_pack_hash: contextPackHash, context_pack_baseline_hash: contextPackBaselineHash,
       evidence: `协调席 ${this.subject} 在 ${project} 新建${code ? '代码工单（工程执行 / 独立 QA）' : '工单'}：${title}`,
     });
-    return (result.result ?? {}) as Record<string, unknown>;
+    const created = { ...(result.result ?? {}) } as Record<string, unknown>;
+    // Unpinned creates store model as NONE/null — omit so callers see the legacy shape.
+    if (created.model == null) delete created.model;
+    return created;
   }
 
   /**
@@ -997,6 +1026,7 @@ export class CoordinationDesk {
         leaseExpiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null,
         submittedBy: keyOf(row.submitted_by) ?? null, acceptedBy: keyOf(row.accepted_by) ?? null,
         experimentTag: typeof row.experiment_tag === 'string' ? row.experiment_tag : null,
+        model: typeof row.model === 'string' ? row.model : null,
         context_pack_baseline_task_id: keyOf(row.context_pack_baseline_task) ?? null,
         task_cost: costRows?.[0]?.cost && typeof costRows[0].cost === 'object' ? costRows[0].cost : null,
         elapsed_seconds: costRows?.[0]?.cost && typeof costRows[0].cost === 'object'

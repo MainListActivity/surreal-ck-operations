@@ -169,6 +169,8 @@ export interface TaskRow {
   /** Explicit code-repo binding (schema 017); workspace/dispatch routing only, never business project resolution. */
   code_repo_path?: string;
   model_tier?: 'fable' | 'opus' | 'sonnet' | 'haiku' | 'high' | 'medium' | 'low';
+  /** Optional Magpie route pin from coordination_create.model (allowlisted low-cost routes only). */
+  model?: string;
   handover?: boolean;
   previous_employee?: string;
   /** Open dispatch-blocked episode (schemaless): the phase it blocks and when it began, unix seconds. */

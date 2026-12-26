@@ -524,3 +524,31 @@ test('D64: same-role fallback cannot spawn or reuse another provider; both gates
     ['reuse','chatgpt-dot',true],['spawn','chatgpt-dot',true],
   ]);
 });
+
+test('coordination pin: reuse only a matching Flash seat; refuse group/sck onto a pinned task and refuse Flash leftovers on unpinned tasks', () => {
+  const d = def('d1', { provider: 'claude', model: 'group/sck-haiku', quotaLimited: false });
+  const states = new Map([['eng-haiku', 'idle' as const], ['eng-flash', 'idle' as const]]);
+  const pinnedTask = { id: 't-pin', state: 'ready', executorRole: 'engineering', reviewerRole: 'qa',
+    row: { model: 'auto/deepseek-v4.1-flash' } } as unknown as SupervisedTask;
+  const plainTask = { id: 't-plain', state: 'ready', executorRole: 'engineering', reviewerRole: 'qa',
+    row: {} } as unknown as SupervisedTask;
+  const haikuOnPin = inst('eng-haiku', { provider: 'claude', model: 'group/sck-haiku', sessionTask: 't-pin' });
+  const flashOnPin = inst('eng-flash', { provider: 'claude', model: 'auto/deepseek-v4.1-flash', sessionTask: 't-pin' });
+  const pinned = staffingPool(base({ defs: [d], insts: [haikuOnPin, flashOnPin], states, task: pinnedTask }));
+  const byPin = new Map(pinned.filter(e => e.kind === 'reuse').map(e => [e.ref, e]));
+  expect(byPin.get('eng-flash')!.eligible).toBe(true);
+  expect(byPin.get('eng-haiku')!.eligible).toBe(false);
+  expect(byPin.get('eng-haiku')!.code).toBe('model_slot');
+  const haikuOnPlain = inst('eng-haiku', { provider: 'claude', model: 'group/sck-haiku', sessionTask: 't-plain' });
+  const flashOnPlain = inst('eng-flash', { provider: 'claude', model: 'auto/deepseek-v4.1-flash', sessionTask: 't-plain' });
+  const plain = staffingPool(base({ defs: [d], insts: [haikuOnPlain, flashOnPlain], states, task: plainTask }));
+  const byPlain = new Map(plain.filter(e => e.kind === 'reuse').map(e => [e.ref, e]));
+  expect(byPlain.get('eng-haiku')!.eligible).toBe(true);
+  expect(byPlain.get('eng-flash')!.eligible).toBe(false);
+  expect(byPlain.get('eng-flash')!.code).toBe('model_slot');
+  const poisoned = staffingPool(base({
+    defs: [d], insts: [haikuOnPin, flashOnPin], states,
+    task: { ...pinnedTask, row: { model: 'group/sck-haiku' } } as unknown as SupervisedTask,
+  }));
+  expect(poisoned.filter(e => e.kind === 'reuse').every(e => !e.eligible && e.code === 'model_slot')).toBe(true);
+});

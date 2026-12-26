@@ -1,15 +1,15 @@
 {
-  "version": "0.13.144",
-  "title": "会话到期前续签与首次失权单飞恢复，消除多子系统掉线窗口",
+  "version": "0.13.145",
+  "title": "coordination_create 可选低价 Magpie 路由 pin，任务级透传且失败不回退默认组",
   "changes": [
-    "heartbeat、stop 检查、upgrade check、incident 评估与既有 drain/ops_job 共用同一 write/readScopeRecovery 单飞：首次 runner_scope_rejected 即 authenticate→use→probe，有界等待共享结果。",
-    "只对幂等读与已证实安全的状态写（心跳 UPSERT、检查时间 MERGE、drain 投影、条件认领/写回）自动重发一次；stop/运维副作用只 join 恢复、不重放。",
-    "保留永久拒权、非会话异常、IdP/重连失败与栅栏换代的原有失败语义；沿用 13m 作用域续签与 schema 078。"
+    "coordination_create 新增可选 model；仅允许已放行低价路由 auto/deepseek-v4.1-flash，写入 task.model 并纳入幂等摘要与回执。",
+    "managed 工程/独立 QA 的 resolveModel 优先使用任务 pin；派工/复用要求会话模型与 pin 一致，禁止静默降级到 group/sck-*。",
+    "原生 launch 用持久化 session.model（spawn 时写入）钉死 Claude 三档别名；不依赖会被 native 丢弃的 spawnEnv；未指定 model 时行为与 0.13.144 一致。"
   ],
   "impact": [
-    "不新增 MCP 工具、表或全局模型配置；不改变鉴权与派单规则。",
-    "掉线窗口内多入口不再各自重建与连锁报错；真实网络/IdP 故障仍按原语义失败。"
+    "不改 Magpie 全局组/供应商与员工密钥；不新增 MCP 工具或表；沿用 schema 078。",
+    "本仓只保证请求侧 pin 与别名钉死；Magpie 单上游零回退合同延期未通过；Flash 同伴轮换属既有路由，生产 served 由协调者对照小单验收。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.143；现有任务事实保持不变。"
+  "migration": "沿用 schema 078，无表结构迁移；task.model 为 SCHEMALESS 可选字段。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.144；已 pin 任务的 model 字段保留但旧版忽略。"
 }

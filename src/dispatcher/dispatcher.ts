@@ -8,7 +8,9 @@ import { orderWork, schedulingDecision, type SchedulingFact } from './scheduling
 import { createHash, randomUUID } from 'node:crypto';
 import { FACTORY_PROVIDER, FACTORY_WAIT_LIMIT, factoryFirst, factoryQueue, leaveFactoryQueue, preferredWaitText } from './provider-order.ts';
 import { employeeTier, managedModel, taskTier } from "../model-routing/policy.ts";
-import { groupModel, isGroupModel } from "../model-routing/magpie-contract.ts";
+import {
+  groupModel, isCoordinationPinnedModel, isGroupModel, SCK_PINNED_MODEL_ENV, taskPinnedModel,
+} from "../model-routing/magpie-contract.ts";
 import type { OwnerDesk } from '../owner.ts';
 import { LaneNoteStore } from '../lane-notes.ts';
 import { OutboundMessageStore, renderDispatchBody, renderMessage, type MessageStep, type OutboundMessage } from '../outbound-messages.ts';
@@ -314,12 +316,24 @@ export function staffingPool(p: StaffingInput): StaffingEntry[] {
   };
   const currentModel = (inst: EmployeeInst): boolean => {
     const def = p.defs.find(d => d.id === inst.def);
-    if(managedModel(def))return true; // request routing is task-scoped at the company gateway
+    const served = p.runtimeModels?.get(inst.id) ?? inst.model;
+    // Managed + coordination pin: the live session must already be on that allowlisted route (never reuse
+    // group/sck-* onto a pinned task). Unpinned tasks keep the legacy "ignore Magpie-internal drift" rule,
+    // but refuse a leftover pinned Flash seat so default group behavior is not contaminated.
+    if (managedModel(def)) {
+      if (!p.task) return true;
+      const raw = p.task.row?.model;
+      if (typeof raw === 'string' && raw.trim()) {
+        const pinned = taskPinnedModel(p.task.row);
+        // Poisoned / unknown pin: refuse every seat rather than falling back to group/sck-*.
+        return !!pinned && !!served && served === pinned;
+      }
+      return !isCoordinationPinnedModel(served);
+    }
     const target = def && resolveSlot(def);
     // What the provider serves wins over what the spawn asked for: a subscription can switch the
     // model under a live session, and dispatching into it would run work on a model nobody chose.
     // Unknown is unknown — neither "fine" nor "drifted" without evidence.
-    const served = p.runtimeModels?.get(inst.id) ?? inst.model;
     return !target || !served || served === target;
   };
   const cap = (provider: string, exempt = false) => providerCapacity(provider, p.providerMax, p.health, p.busyBy, p.now, p.quotaBlocked, exempt);
@@ -1989,9 +2003,17 @@ export class Dispatcher {
   /**
    * `auto:<family>` resolves through the plugin-maintained slot map; literal model ids pin. A managed (claude) def runs on
    * the magpie group of the task's tier, so the task decides its model; without a task the employee's own tier does.
+   * When `task.model` is an allowlisted coordination pin, that route is used instead — never silently replaced by
+   * group/sck-*. A non-empty but non-allowlisted pin refuses the seat (undefined) rather than falling back.
    */
   private resolveModel(def: EmployeeDef, slots: Map<string, string>, task?: SupervisedTask): string | undefined {
-    if (managedModel(def)) return groupModel(task ? taskTier(task.row) : employeeTier(def.role), def.role);
+    if (managedModel(def)) {
+      const raw = task?.row?.model;
+      if (typeof raw === 'string' && raw.trim()) {
+        return taskPinnedModel(task?.row); // undefined if poisoned → fail closed (no group fallback)
+      }
+      return groupModel(task ? taskTier(task.row) : employeeTier(def.role), def.role);
+    }
     const model = def.model ?? '';
     return model.startsWith('auto:') ? slots.get(`${def.provider}:${model.slice(5)}`) : model || undefined;
   }
@@ -2231,6 +2253,9 @@ export class Dispatcher {
       try {
         await hooks?.beforeClaim?.(inst);
         spawnEnv = sidecar.env(inst);
+        // Propagate an allowlisted coordination pin into the launch env so Magpie aliases cannot
+        // silently fall back to group/sck-* for subagents on this session.
+        if (isCoordinationPinnedModel(model)) spawnEnv = { ...spawnEnv, [SCK_PINNED_MODEL_ENV]: model };
         claim = task ? await tickStep('lease', () => sidecar.claim(inst, task)) : undefined;
         if (!task) workspace = await sidecar.readWorkspace?.(inst, anchor?.task?.id, anchor?.project);
       }
@@ -2297,8 +2322,9 @@ export class Dispatcher {
           delivery: claim?.deliveryId, fence: claim?.fence });
         attemptId = attempt;
         agentId = await tickStep('spawn', () => paseo.spawn({
-          // A managed group name is not a Claude model id the thinking flag can address: the level is left unset and says so in the PR.
-          title: `SCK · ${def.role} · ${inst.id}`, provider: def.provider, model, thinking: isGroupModel(model) ? undefined : def.thinking,
+          // Magpie group ids and coordination-pinned Flash routes are not Claude thinking targets.
+          title: `SCK · ${def.role} · ${inst.id}`, provider: def.provider, model,
+          thinking: isGroupModel(model) || isCoordinationPinnedModel(model) ? undefined : def.thinking,
           mode: UNATTENDED_MODE[def.provider], cwd: spawnCwd,
           ...container,
           repoHome,

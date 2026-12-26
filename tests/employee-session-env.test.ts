@@ -2,12 +2,16 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {expect, test} from 'bun:test';
-import {employeeModelEnv} from '../src/runner/model-env.ts';
+import {employeeModelEnv, resolvePinnedModel} from '../src/runner/model-env.ts';
 import {
   employeeEnv, readMagpieKey, restoreLegacyRoutingSettings, writeEmployeeSettings,
 } from '../src/model-routing/employee-env.ts';
-import { MAGPIE_BASE, groupModel, isGroupModel, sessionKey } from '../src/model-routing/magpie-contract.ts';
+import {
+  MAGPIE_BASE, COORDINATION_PINNED_MODELS, groupModel, isCoordinationPinnedModel, isGroupModel,
+  sessionKey, SCK_PINNED_MODEL_ENV, taskPinnedModel,
+} from '../src/model-routing/magpie-contract.ts';
 import {managedModel} from '../src/model-routing/policy.ts';
+import { parseCoordinationModel } from '../src/coordination.ts';
 
 test('each tier maps to its magpie group; owner-only fable clamps to the role tier', () => {
   expect(groupModel('opus', 'owner')).toBe('group/sck-opus');
@@ -17,6 +21,37 @@ test('each tier maps to its magpie group; owner-only fable clamps to the role ti
   expect(groupModel('fable', 'qa')).toBe('group/sck-haiku');
   expect(isGroupModel('group/sck-sonnet')).toBe(true);
   expect(isGroupModel('claude-haiku-5-5')).toBe(false);
+});
+
+test('coordination_create.model allowlist: only auto/deepseek-v4.1-flash; empty/unknown/group refused', () => {
+  expect(COORDINATION_PINNED_MODELS).toEqual(['auto/deepseek-v4.1-flash']);
+  expect(parseCoordinationModel(undefined)).toBeUndefined();
+  expect(parseCoordinationModel('auto/deepseek-v4.1-flash')).toBe('auto/deepseek-v4.1-flash');
+  expect(parseCoordinationModel(' auto/deepseek-v4.1-flash ')).toBe('auto/deepseek-v4.1-flash');
+  expect(() => parseCoordinationModel('')).toThrow();
+  expect(() => parseCoordinationModel('group/sck-haiku')).toThrow();
+  expect(() => parseCoordinationModel('auto/zai_glm-5.3-flash')).toThrow();
+  expect(() => parseCoordinationModel('grok-4.5')).toThrow();
+  expect(taskPinnedModel({ model: 'auto/deepseek-v4.1-flash' })).toBe('auto/deepseek-v4.1-flash');
+  expect(taskPinnedModel({ model: 'group/sck-haiku' })).toBeUndefined();
+  expect(taskPinnedModel({})).toBeUndefined();
+  expect(isCoordinationPinnedModel('auto/deepseek-v4.1-flash')).toBe(true);
+  expect(isCoordinationPinnedModel('group/sck-haiku')).toBe(false);
+});
+
+test('a pinned Magpie route forces every Claude alias onto that route (no group/sck-* downgrade)', () => {
+  const pin = 'auto/deepseek-v4.1-flash';
+  expect(employeeEnv({ key: 'employee-key', session: 'sck-1', pinnedModel: pin })).toMatchObject({
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: pin,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: pin,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: pin,
+  });
+  // Unknown pins must not rewrite aliases (spawn refuses them first).
+  expect(employeeEnv({ key: 'employee-key', session: 'sck-1', pinnedModel: 'group/sck-haiku' })).toMatchObject({
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'group/sck-haiku',
+    ANTHROPIC_DEFAULT_SONNET_MODEL: 'group/sck-sonnet',
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'group/sck-opus',
+  });
 });
 
 test('native Claude employees stay managed; Factory and story-author remain exceptions', () => {
@@ -105,6 +140,38 @@ test('a registered employee session gets its magpie environment, settings file a
     // The launcher loads this file with --settings, so the same values win over a user's global settings.env.
     expect(env.SCK_CLAUDE_SETTINGS).toBe(join(comm,'.claude','settings.local.json'));
     expect(JSON.parse(readFileSync(env.SCK_CLAUDE_SETTINGS!,'utf8')).env).toMatchObject({ANTHROPIC_AUTH_TOKEN:'employee-key'});
+  } finally {rmSync(comm,{recursive:true,force:true});rmSync(home,{recursive:true,force:true});}
+});
+
+test('production native path: session.model pin locks aliases when channel has no SCK_PINNED_MODEL', () => {
+  const comm=mkdtempSync(join(tmpdir(),'sck-model-env-pin-'));
+  const home=mkdtempSync(join(tmpdir(),'sck-model-env-pin-home-'));
+  const pin='auto/deepseek-v4.1-flash';
+  try {
+    mkdirSync(join(home,'private'),{recursive:true});
+    writeFileSync(join(home,'private','magpie-remote.key'),'employee-key\n');
+    const sidecar={sessionOf:()=>({employee:'eng-1',comm,role:'engineering',task:'task-pin'})};
+    // Native spawn discards spawnEnv; run.ts only passes sidecar channel + session.model.
+    const channel={ SCK_COMM_DIR: join(comm) };
+    expect(resolvePinnedModel({ env: channel, model: pin })).toBe(pin);
+    const env=employeeModelEnv({
+      agentId:'agent-pin', provider:'claude', runtime:'native', env: channel, model: pin,
+    }, sidecar, home);
+    expect(env).toMatchObject({
+      [SCK_PINNED_MODEL_ENV]: pin,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: pin,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: pin,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: pin,
+    });
+    expect(JSON.parse(readFileSync(env.SCK_CLAUDE_SETTINGS!,'utf8')).env).toMatchObject({
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: pin,
+    });
+    // Explicit env marker still works for non-native/test callers.
+    const viaEnv=employeeModelEnv({
+      agentId:'agent-pin', provider:'claude', runtime:'native',
+      env:{ ...channel, [SCK_PINNED_MODEL_ENV]: pin },
+    }, sidecar, home);
+    expect(viaEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(pin);
   } finally {rmSync(comm,{recursive:true,force:true});rmSync(home,{recursive:true,force:true});}
 });
 

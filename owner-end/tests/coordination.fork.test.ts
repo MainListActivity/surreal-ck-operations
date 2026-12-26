@@ -409,6 +409,7 @@ run('协调席可控新建：授权项目与显式岗位内建就绪普通工单
     executorRole: 'engineering', reviewerRole: 'qa', requirement: '只读检查', acceptanceText: '有审计记录', requestKey };
   const created = await make.create(input);
   expect(created).toMatchObject({ project: 'coordination_test', executorRole: 'engineering', reviewerRole: 'qa', state: 'ready', version: 1 });
+  expect(created.model).toBeUndefined();
   const taskId = String(created.taskId).replace(/^task:/, '');
   expect(await make.create(input)).toEqual(created);
   const [same] = await company.db.query<[Array<Record<string, unknown>>]>(
@@ -425,6 +426,48 @@ run('协调席可控新建：授权项目与显式岗位内建就绪普通工单
   const [still] = await company.db.query<[Array<Record<string, unknown>>]>(
     "SELECT id FROM task WHERE title = '合成新建工单';");
   expect(still).toHaveLength(1);
+});
+
+run('coordination_create.model：允许 auto/deepseek-v4.1-flash 落库与回执；非法/未批准 route 拒绝；同键不同 model 冲突；无参数旧行为不变', async () => {
+  const creator = 'synthetic-model-pin';
+  await mcpPrincipalUpsert(company.db, { sub: creator, providers: ['company-coordinator'], enabled: true, label: '模型 pin 验证' },
+    { subject: creator, enabled: true, projects: ['coordination_test'], tasks: [], roles: ['engineering', 'qa'] });
+  const make = new CoordinationDesk(company.db, creator);
+  const pin = 'auto/deepseek-v4.1-flash';
+  const requestKey = crypto.randomUUID();
+  const input = { project: 'coordination_test', title: '合成低价路由工单', context: '验证 model 落库与幂等',
+    executorRole: 'engineering', reviewerRole: 'qa', requestKey, model: pin };
+  const created = await make.create(input);
+  expect(created).toMatchObject({ project: 'coordination_test', state: 'ready', version: 1, model: pin });
+  const taskId = String(created.taskId).replace(/^task:/, '');
+  const row = await company.db.select<Record<string, unknown>>(new RecordId('task', taskId));
+  expect(row).toMatchObject({ model: pin });
+  expect(await make.create(input)).toEqual(created);
+  await expect(make.create({ ...input, model: undefined })).rejects.toMatchObject({ code: 'conflict' });
+  await expect(make.create({ ...input, model: 'group/sck-haiku', requestKey: crypto.randomUUID() }))
+    .rejects.toMatchObject({ code: 'invalid' });
+  await expect(make.create({ ...input, model: '', requestKey: crypto.randomUUID() }))
+    .rejects.toMatchObject({ code: 'invalid' });
+  await expect(make.create({ ...input, model: 'grok-4.5', requestKey: crypto.randomUUID() }))
+    .rejects.toMatchObject({ code: 'invalid' });
+  const plain = await make.create({
+    project: 'coordination_test', title: '合成无 model 工单', context: '默认不传 model',
+    executorRole: 'engineering', reviewerRole: 'qa', requestKey: crypto.randomUUID(),
+  });
+  expect(plain.model ?? null).toBeNull();
+  const plainRow = await company.db.select<Record<string, unknown>>(new RecordId('task', String(plain.taskId).replace(/^task:/, '')));
+  expect(plainRow?.model ?? null).toBeNull();
+  const mcpOk = await mcp('coordination_create', {
+    project: 'coordination_test', title: 'MCP 低价路由工单', context: '正式 MCP 入口',
+    executorRole: 'engineering', reviewerRole: 'qa', model: pin, requestKey: crypto.randomUUID(),
+  }, creator);
+  expect(mcpOk.body.result.isError).toBeUndefined();
+  expect(mcpOk.body.result.structuredContent).toMatchObject({ model: pin, state: 'ready' });
+  const mcpBad = await mcp('coordination_create', {
+    project: 'coordination_test', title: 'MCP 非法路由', context: '应被 schema 拒绝',
+    executorRole: 'engineering', reviewerRole: 'qa', model: 'group/sck-haiku', requestKey: crypto.randomUUID(),
+  }, creator);
+  expect(mcpBad.body.result.isError).toBe(true);
 });
 
 run('正式 MCP 的 code=true 仅授权项目可写，固定仓库并保留验收基线；撤权即时生效', async () => {

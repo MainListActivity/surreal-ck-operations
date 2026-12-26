@@ -1,6 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { GROUP_CONTEXT_TOKENS, MAGPIE_BASE } from "./magpie-contract.ts";
+import {
+  GROUP_CONTEXT_TOKENS, MAGPIE_BASE, isCoordinationPinnedModel,
+} from "./magpie-contract.ts";
 
 /** Relative to the service home. Only the path is used here; the key itself never reaches logs, evidence or outputs. */
 export const MAGPIE_KEY_RELATIVE = join("private", "magpie-remote.key");
@@ -43,17 +45,20 @@ export function magpieQuotaAuthorization(serviceHome: string): Record<string, st
  * because a user's global settings.env wins over the process env (verified against Claude Code 2.1.319).
  * The alias pins keep Claude Code's own aliases (haiku/sonnet/opus) on the groups: without them a subagent or a
  * background call would send a native model id such as claude-haiku-5-5 to magpie.
+ * When `pinnedModel` is an allowlisted coordination route, every alias is forced to that route so a subagent cannot
+ * silently downgrade to group/sck-* (which may serve Grok). Unknown pins are ignored here; spawn refuses them first.
  */
-export function employeeEnv(input: { key: string; session: string }): Record<string, string> {
+export function employeeEnv(input: { key: string; session: string; pinnedModel?: string }): Record<string, string> {
+  const pin = isCoordinationPinnedModel(input.pinnedModel) ? input.pinnedModel : undefined;
   return {
     ANTHROPIC_BASE_URL: MAGPIE_BASE,
     ANTHROPIC_AUTH_TOKEN: input.key,
     ANTHROPIC_API_KEY: "",
     ANTHROPIC_CUSTOM_HEADERS: `x-magpie-session: ${input.session}`,
     CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(GROUP_CONTEXT_TOKENS),
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: "group/sck-haiku",
-    ANTHROPIC_DEFAULT_SONNET_MODEL: "group/sck-sonnet",
-    ANTHROPIC_DEFAULT_OPUS_MODEL: "group/sck-opus",
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: pin ?? "group/sck-haiku",
+    ANTHROPIC_DEFAULT_SONNET_MODEL: pin ?? "group/sck-sonnet",
+    ANTHROPIC_DEFAULT_OPUS_MODEL: pin ?? "group/sck-opus",
   };
 }
 
