@@ -31,7 +31,10 @@ test('report_blocker entries route only to owner', () => {
 
 test('task.md contains only title, requirement and acceptance criteria', () => {
   const md = taskBrief({ task: { title: '导出', context: '旧背景与规则', requirement: '导出 CSV', acceptanceText: '列头正确', state: 'doing' } as never });
-  expect(md).toBe('# 导出\n\n## 需求\n\n导出 CSV\n\n## 验收标准\n\n列头正确\n');
+  // 0.13.142：冻结验收矩阵只索引验收本身，不带来公司规则或旧背景。
+  expect(md.startsWith('# 导出\n\n## 验收矩阵（工程与独立 QA 同一份）\n')).toBe(true);
+  expect(md).not.toContain('旧背景与规则');
+  expect(md.endsWith('## 需求\n\n导出 CSV\n\n## 验收标准\n\n列头正确\n')).toBe(true);
   expect(md).not.toContain('旧背景与规则');
   expect(md).not.toContain('## 本环节');
 });

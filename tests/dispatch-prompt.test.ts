@@ -85,7 +85,10 @@ test('老板文字里的路径、任务号和命令渲染后逐字不变，改�
 
 test('task.md 带上“可以用”一节，云端与网页通道也读得到', () => {
   const md = taskBrief({ task: { title: '导出订单', context: '', requirement: card.requirement, resources: card.resources, acceptanceText: card.acceptance, state: 'doing' } as never });
-  expect(md).toBe(`# 导出订单\n\n## 需求\n\n${card.requirement}\n\n## 可以用\n\n${card.resources}\n\n## 验收标准\n\n${card.acceptance}\n`);
+  // 0.13.142：验收矩阵在前（同一冻结验收的索引），之后的需求、可以用与验收标准三节保持原样。
+  expect(md).toContain(`## 需求\n\n${card.requirement}\n\n## 可以用\n\n${card.resources}\n\n## 验收标准\n\n${card.acceptance}\n`);
+  expect(md.startsWith('# 导出订单\n\n## 验收矩阵（工程与独立 QA 同一份）\n')).toBe(true);
+  expect(md.indexOf('## 验收矩阵')).toBeLessThan(md.indexOf('## 需求'));
 });
 
 test('退回意见按通信目录里的文件取，不看派工消息怎么写；复核轮不带', () => {
