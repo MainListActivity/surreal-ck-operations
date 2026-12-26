@@ -1,4 +1,4 @@
-import { dispatchCategory, dispatchCause, runnerScopeRejected } from './runner/health-alert.ts';
+import { dispatchCategory, dispatchCause } from './runner/health-alert.ts';
 import { dbSessionRejected, withCause, type SessionRecovery } from './db-session-error.ts';
 import { inTick, RPC_MS, takeQueueRecovery } from './runner/tick-scope.ts';
 import { readFileSync } from 'node:fs';
@@ -572,56 +572,50 @@ export class CompanyDatabase {
     };
   }
 
-  /** Capture a generation for a fixed, read-only runner query. The caller can retry its read
-   * once only after a replacement has authenticated, selected and proved the configured scope. */
-  runnerScopeRecovery(): SessionRecovery | undefined {
-    if (!this.config.cloud || this.role !== 'runner' || this.closing) return;
-    const original = this.session;
-    return async (error: unknown) => {
-      if (!runnerScopeRejected(error) || this.closing) return;
-      // The keepalive and all concurrent callers share this proof/reconnect. If the old scope
-      // still works, surface the original denial instead of treating it as recoverable.
-      // A failing reconnect must not replace the original denial: keep it as the thrown error.
-      try {
-        if (this.session === original) await this.ensureConnected();
-      } catch (recoveryError) {
-        throw withCause(error, recoveryError);
-      }
-      const ready = this.session;
-      if (ready === original || this.closing || this.current?.broken) return;
-      return () => {
-        if (this.closing || this.session !== ready || this.current?.broken) throw new Error('runner read session changed');
-      };
-    };
-  }
-
   /**
-   * Controlled recovery for the ops-job executor and the drain projection: the first
-   * runner-scope rejection triggers the shared single-flight rebuild (authenticate → use →
-   * probe verified), and the caller may rerun ONLY its state write afterwards. The caller owns
-   * what may be rerun: ops-job writes are conditional updates (`WHERE state='running' AND
-   * runner=$runner`) so a lost write is safe to re-issue, while the actual ops side effect is
-   * never replayed — a job whose side effect ran but whose write was lost stays untouched.
-   * Returns a fence; the rerun must land on the same proven session or abort.
+   * 读/写两条恢复钩子共用的单飞恢复：首次确属会话失权时，所有入口（heartbeat、
+   * stop、upgrade check、incident、drain、ops_job、workforce 固定读）都走
+   * ensureConnected → authenticate → use → probe，有界等待同一趟重建。
+   * 探测仍通过则旧作用域有效，返回 undefined，原始拒绝原样上抛。
    */
-  writeScopeRecovery(): SessionRecovery | undefined {
+  private scopeRecoveryFence(kind: 'read' | 'write'): SessionRecovery | undefined {
     if (!this.config.cloud || this.role !== 'runner' || this.closing) return;
     const original = this.session;
     return async (error: unknown) => {
       if (!dbSessionRejected(error) || this.closing) return;
-      // Same single-flight as the read path and the keepalive probe.
+      // keepalive / renew / 各入口共用 ensureConnected 的 reconnecting 单飞。
+      // 旧作用域若仍通过探测，不重建——把原始拒绝留给调用方。
+      // 重连失败不顶掉原始失权：抛出仍是会话失权，重连原因挂在 cause 上。
       try {
         if (this.session === original) await this.ensureConnected();
       } catch (recoveryError) {
-        // 重连失败不顶掉原始失权：抛出仍是会话失权，重连原因挂在 cause 上。
         throw withCause(error, recoveryError);
       }
       const ready = this.session;
       if (ready === original || this.closing || this.current?.broken) return;
+      const label = kind === 'read' ? 'runner read session changed' : 'ops write session changed';
       return () => {
-        if (this.closing || this.session !== ready || this.current?.broken) throw new Error('ops write session changed');
+        if (this.closing || this.session !== ready || this.current?.broken) throw new Error(label);
       };
     };
+  }
+
+  /** Capture a generation for a fixed, read-only runner query. The caller can retry its read
+   * once only after a replacement has authenticated, selected and proved the configured scope. */
+  runnerScopeRecovery(): SessionRecovery | undefined {
+    return this.scopeRecoveryFence('read');
+  }
+
+  /**
+   * Controlled recovery for the ops-job executor, drain projection, heartbeat and upgrade
+   * check writes: the first runner-scope rejection triggers the shared single-flight rebuild
+   * (authenticate → use → probe verified), and the caller may rerun ONLY its idempotent state
+   * write afterwards. Real side effects (opsCall/hostExec/runnerOnly/stop/dispatch) are never
+   * replayed through this hook — those paths only join the shared recovery and wait for the
+   * next timer cycle. Returns a fence; the rerun must land on the same proven session or abort.
+   */
+  writeScopeRecovery(): SessionRecovery | undefined {
+    return this.scopeRecoveryFence('write');
   }
 
   /** 建立新会话并换上：先在新会话上完成全部绑定，成功后才替换旧会话，旧会话延后关闭。同一时间只有一次重建在跑。 */
