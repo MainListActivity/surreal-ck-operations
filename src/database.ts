@@ -1,4 +1,5 @@
 import { dispatchCategory, dispatchCause, runnerScopeRejected } from './runner/health-alert.ts';
+import { dbSessionRejected } from './db-session-error.ts';
 import { inTick, RPC_MS, takeQueueRecovery } from './runner/tick-scope.ts';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -283,8 +284,10 @@ const BUILD_REUSE_PROBE_MS = 2_000;
 /** 云端会话的令牌到期前多久换新会话（续期即重连）。 */
 const RENEW_BEFORE_MS = 60_000;
 // The runner ACCESS in schema/055 caps the database session at 15 minutes independently
-// of JWT exp. Leave time to authenticate, select scope and rebind before that cap.
-const RUNNER_SCOPE_REFRESH_MS = 14 * 60_000;
+// of JWT exp, and the production fork tears sessions down at ~13m48s (measured 2026-12-25:
+// twelve consecutive deaths at 13m47-49s intervals). Rotate well before the observed floor,
+// not at the nominal cap: 13m keeps >=47s of headroom for authenticate, use and rebind.
+const RUNNER_SCOPE_REFRESH_MS = 13 * 60_000;
 /** 续期定时器的最短延迟，防止令牌寿命过短时空转。 */
 const MIN_RENEW_MS = 1_000;
 /** 断线重连的指数退避起点与上限。 */
@@ -583,6 +586,30 @@ export class CompanyDatabase {
       if (ready === original || this.closing || this.current?.broken) return;
       return () => {
         if (this.closing || this.session !== ready || this.current?.broken) throw new Error('runner read session changed');
+      };
+    };
+  }
+
+  /**
+   * Controlled recovery for the ops-job executor and the drain projection: the first
+   * runner-scope rejection triggers the shared single-flight rebuild (authenticate → use →
+   * probe verified), and the caller may rerun ONLY its state write afterwards. The caller owns
+   * what may be rerun: ops-job writes are conditional updates (`WHERE state='running' AND
+   * runner=$runner`) so a lost write is safe to re-issue, while the actual ops side effect is
+   * never replayed — a job whose side effect ran but whose write was lost stays untouched.
+   * Returns a fence; the rerun must land on the same proven session or abort.
+   */
+  writeScopeRecovery(): ((error: unknown) => Promise<(() => void) | undefined>) | undefined {
+    if (!this.config.cloud || this.role !== 'runner' || this.closing) return;
+    const original = this.session;
+    return async (error: unknown) => {
+      if (!dbSessionRejected(error) || this.closing) return;
+      // Same single-flight as the read path and the keepalive probe.
+      if (this.session === original) await this.ensureConnected();
+      const ready = this.session;
+      if (ready === original || this.closing || this.current?.broken) return;
+      return () => {
+        if (this.closing || this.session !== ready || this.current?.broken) throw new Error('ops write session changed');
       };
     };
   }

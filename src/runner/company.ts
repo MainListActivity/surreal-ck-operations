@@ -406,6 +406,8 @@ export function company(): Promise<Company> {
       db: db.db,
       runner: runtimeOptions?.runner?.id ?? `plugin:${process.pid}`,
       runnerOnlyCommands: RUNNER_ONLY_COMMANDS,
+      // 会话失权时的受控恢复：单飞重连后只重发幂等状态写，不重放真实运维作业。
+      scopeRecovery: () => db.writeScopeRecovery(),
       // 只认领本机持有租约的 ops_* 作业（多执行端时其余作业留给持有者）；映射失败视为不持有。
       holds: async job => {
         try { return sidecar.holdsLease(await employeeOf(job.actor), job.task); } catch { return false; }

@@ -5,9 +5,18 @@
 import { DOT_ROUTE_OPEN_SQL } from '../dot-lane.ts';
 import { RecordId, type Surreal } from 'surrealdb';
 import { redactJson, redactText } from '../ops/redact.ts';
+import { dbSessionRejected } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
 
 export type OpsJobState = 'queued' | 'running' | 'done' | 'error';
+
+/**
+ * 云端会话失权时的受控恢复钩子（由 runner/company.ts 注入 CompanyDatabase.writeScopeRecovery）：
+ * 首次失权触发共享的单飞重连（authenticate → use → probe 通过），返回的栅栏保证重写落在同一个已验证会话上。
+ * 可安全重发的只有幂等的条件状态写（`WHERE state = 'running' AND runner = $runner`）；
+ * 真实的运维副作用（opsCall/hostExec/runnerOnly）绝不重放——副作用已发生而写回丢失的作业保持 running 原样。
+ */
+export type OpsJobScopeRecovery = () => ((error: unknown) => Promise<(() => void) | undefined>) | undefined;
 
 export interface OpsJobDeps {
   db: Surreal;
@@ -16,6 +25,8 @@ export interface OpsJobDeps {
   opsCall(job: { actor: string; task: string; tool: string; args: Record<string, unknown> }): Promise<unknown>;
   runnerOnly(job: { command: string; input: Record<string, unknown> }): Promise<unknown>;
   hostExec(input: { host: string; command: string; timeoutSec?: number }): Promise<unknown>;
+  /** 注入的会话失权恢复；未注入（本机模式或旧版）时不做任何恢复，行为与既往一致。 */
+  scopeRecovery?: OpsJobScopeRecovery;
   /**
    * 本执行端是否持有该作业执行者在该任务上的租约。ops_* 作业只由持有者认领，避免备用执行端把作业以 no_lease 写回失败。
    * 缺省视为持有（单执行端部署）。
@@ -229,6 +240,15 @@ export class OpsJobRunner {
     return written;
   }
 
+  /** 在注入的恢复下重发一个幂等状态写；返回栅栏校验后的写回结果，不可恢复时按原样抛出。 */
+  private async writeWithScopeRecovery<T>(write: () => Promise<T>, error: unknown): Promise<T> {
+    const recover = this.deps.scopeRecovery?.();
+    const assertReady = await recover?.(error);
+    if (!assertReady) throw error;
+    assertReady();
+    return await write();
+  }
+
   /**
    * ops_* 作业只由持有该员工租约的执行端认领：本机不持有且入队不久的作业留给持有者。
    * 入队超过 HOLDER_WINDOW_MS 仍无人认领时，任何执行端都可认领，由 opsCall 以 no_lease 写回错误，不会一直停在 queued。
@@ -246,7 +266,10 @@ export class OpsJobRunner {
   /** 认领、执行并写回一个作业；返回是否写入了 done/error。 */
   private async handle(row: OpsJobRow): Promise<boolean> {
     const { db, runner } = this.deps;
-    const [claimed] = await db.query<[unknown[]]>(CLAIM_SQL, { job: row.id, runner });
+    // 认领也是幂等的条件写：失权时经受控恢复在同一会话上重发一次；拿不到认领（已被别的执行端认领）不算错误。
+    const [claimed] = await db.query<[unknown[]]>(CLAIM_SQL, { job: row.id, runner })
+      .catch((error: unknown) => this.writeWithScopeRecovery(
+        () => db.query<[unknown[]]>(CLAIM_SQL, { job: row.id, runner }), error));
     if (!claimed || claimed.length === 0) return false; // 已被其他执行端认领
 
     let outcome: Outcome;
@@ -256,9 +279,15 @@ export class OpsJobRunner {
       outcome = { state: 'error', error: failure(err) };
     }
 
+    // 写回按原条件重发：`WHERE state = 'running' AND runner = $runner` 保证幂等——
+    // 若副作用已执行而写回丢失（生产 dbd9adb9 等卡在 running 的根因），恢复后只补写状态，不重跑真实作业。
     const [written] = outcome.state === 'done'
       ? await db.query<[unknown[]]>(DONE_SQL, { id: row.id, runner, result: outcome.result })
-      : await db.query<[unknown[]]>(ERROR_SQL, { id: row.id, runner, error: outcome.error });
+          .catch((error: unknown) => this.writeWithScopeRecovery(
+            () => db.query<[unknown[]]>(DONE_SQL, { id: row.id, runner, result: outcome.result }), error))
+      : await db.query<[unknown[]]>(ERROR_SQL, { id: row.id, runner, error: outcome.error })
+          .catch((error: unknown) => this.writeWithScopeRecovery(
+            () => db.query<[unknown[]]>(ERROR_SQL, { id: row.id, runner, error: outcome.error }), error));
     if (!written || written.length === 0) {
       this.deps.log?.(`运维作业 ${String(row.id)} 状态已变化，未写回结果`);
       return false;

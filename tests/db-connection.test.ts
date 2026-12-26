@@ -132,9 +132,9 @@ test('cloud runner scope probe accepts only one true and never retries a failed 
 
 test('runner rotation honors the database scope deadline as well as JWT expiry', () => {
   const start = 1_000_000;
-  expect(cloudSessionRenewAt('runner', start, start + 60 * 60_000, 60_000)).toBe(start + 14 * 60_000);
+  expect(cloudSessionRenewAt('runner', start, start + 60 * 60_000, 60_000)).toBe(start + 13 * 60_000);
   expect(cloudSessionRenewAt('runner', start, start + 120_000, 60_000)).toBe(start + 60_000);
-  expect(cloudSessionRenewAt('runner', start, undefined, 60_000)).toBe(start + 14 * 60_000);
+  expect(cloudSessionRenewAt('runner', start, undefined, 60_000)).toBe(start + 13 * 60_000);
   expect(cloudSessionRenewAt('migrator', start, start + 60 * 60_000, 60_000)).toBe(start + 59 * 60_000);
   expect(cloudSessionRenewAt('migrator', start, undefined, 60_000)).toBeUndefined();
 });

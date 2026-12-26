@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 import { RecordId, type Surreal } from 'surrealdb';
+import { dbSessionRejected } from '../db-session-error.ts';
+
+// Back-compat alias: every existing caller keeps the established runner naming;
+// the predicate itself lives in the shared zero-dependency leaf module.
+export const runnerScopeRejected = dbSessionRejected;
 
 const phases = ['init', 'config', 'recovery', 'tick', 'heartbeat'] as const;
 const categories = ['schema', 'conflict', 'timeout', 'transport', 'authorization', 'unknown'] as const;
@@ -10,10 +15,8 @@ export type RunnerAlert = { nodeId: string; openedAt: number; recoveredAt?: numb
   DispatchFault | { phase: 'update'; category: 'deferred' } | { phase: 'tick'; category: 'synthetic' }
 );
 
-/** Exact runner RPC session errors; an arbitrary authorization or SQL error is not a reconnect signal. */
-export function runnerScopeRejected(error: unknown): boolean {
-  return error instanceof Error && /^(?:Method not allowed\.?|The session has expired(?:[.:].*)?)$/i.test(error.message.trim());
-}
+// Back-compat alias: every existing caller keeps the established runner naming;
+// the predicate itself lives in the shared zero-dependency leaf module.
 
 export function dispatchCause(error: unknown) {
   if (runnerScopeRejected(error)) return 'runner_scope_rejected';
