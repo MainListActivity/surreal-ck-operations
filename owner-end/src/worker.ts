@@ -182,6 +182,36 @@ app.all('/api/mcp', async (c) => {
   }
 });
 
+/**
+ * 老板签发的独立授权接入：`/api/mcp/g/<code>`。
+ * 与 /api/mcp 共享同一 MCP 实现；鉴权靠路径随机码实时核验（见 src/mcp-grants.ts），不走 OAuth。
+ * 必须注册在 catch-all `/api/*` 之前；空段/畸形码由 handleCompanyMcp 统一 401，不重定向、不回显。
+ */
+app.all('/api/mcp/g', async (c) => {
+  try {
+    const cfg = readConfig(c.env);
+    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+  } catch (error) {
+    return failed(error);
+  }
+});
+app.all('/api/mcp/g/:code', async (c) => {
+  try {
+    const cfg = readConfig(c.env);
+    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+  } catch (error) {
+    return failed(error);
+  }
+});
+app.all('/api/mcp/g/:code/*', async (c) => {
+  try {
+    const cfg = readConfig(c.env);
+    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+  } catch (error) {
+    return failed(error);
+  }
+});
+
 /** 一次授权回执后端合同：可信签名回执登记主体与范围；无回执 pending；不新增权限工具。 */
 app.post('/api/mcp/authorization', async (c) => {
   try {

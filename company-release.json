@@ -1,18 +1,17 @@
 {
-  "version": "0.13.148",
-  "title": "MCP 三别名 OAuth resource discovery 与可信授权回执后端合同",
+  "version": "0.13.149",
+  "title": "老板签发独立场景 MCP 授权接入地址",
   "changes": [
-    "三个 MCP 路径别名各自宣告独立受保护资源与 RFC 9728 metadata（/.well-known/oauth-protected-resource/api/mcp/<alias>），scopes_supported 为对应场景 scope 精确单值；未鉴权 401 的 resource_metadata 指向各自可访问 metadata。",
-    "令牌 audience 精确校验：规范端点仍只接受单值 <origin>/api/mcp，别名只接受单值 <origin>/api/mcp/<alias>；不接受多受众或跨资源令牌，旧 company.work 令牌不能借别名扩权。",
-    "新增 POST /api/mcp/authorization：校验现有访问令牌与同一可信发行方签名的项目授权回执（绑定 iss/aud/sub/client_id/scope/exp/nbf/jti/approved_by/approval_ref 与显式范围），原子登记主体与协调 grant；无回执返回 pending 不写入。",
-    "硬锁优先：已停用/撤销主体或 grant 不被新回执登记、覆盖或复活；既有启用登记不重复授权、不扩大范围；回执重放/并发/跨主体/跨 client/过期/假签名/自报项目/范围扩大一律拒绝；不自动赋 owner/admin/codeProjects 或额外运维写权。",
-    "规范 /api/mcp 既有 metadata、company.work 工具清单与存量令牌/授权保持原样；沿用 schema 078，无新增表、迁移或工具；补充外部 ma_hono 最小配置与待确认合同文档。"
+    "新增老板端命令 mcp.grant.issue / list / revoke：指定 label、单一场景 scope、明确项目与可选岗位/代码项目/有效期，签发独立主体接入地址。",
+    "接入路径固定前缀 /api/mcp/g/<code>；≥256 位密码学安全随机授权码只在签发成功的老板直接回执显示完整 URL 一次，库只存 SHA-256 哈希与短脱敏前缀。",
+    "每次 MCP 请求实时核对授权状态与有效期；撤销/过期后旧会话与新连接均 401，不挑战 OAuth、不缓存旧权限、不冒充老板或员工。",
+    "沿用 schema 078（company_meta:mcp_grants），三场景工具发现与 work_next 只读、原 company.work OAuth 与别名 discovery 保持兼容。"
   ],
   "impact": [
-    "三个别名由共享规范 aud 改为各自独立精确 aud；别名客户端需按 alias discovery 的 resource 申请令牌，规范端点与旧 company.work 连接不受影响。",
-    "一次授权回执只能在全新主体且无既有 grant 时自动登记；既有登记、停用/撤权记录与有限 grant 原范围保持不变；无回执 pending，不返回有效授权。",
-    "外部 ma_hono 多资源配置、scope allowlist、项目选择来源与回执签发尚未实施，真实新 scope/回执签发与生产部署后 alias metadata/401 明确待验。"
+    "云端 Agent 可用老板签发的独立 URL 接入单场景 MCP，无需 OAuth 跳转或手工登记主体；范围仍受项目/岗位/代码项目与既有租约/独立 QA 守卫约束。",
+    "列表与后续回执只含脱敏 ID/前缀与非秘密元数据；完整地址不得进入审计明文、日志或二次响应。",
+    "CDN/边缘平台访问日志对完整授权路径的脱敏能力待生产核验；第三方客户端本地保存敏感 URL 的风险需老板按密码保护并可随时撤销。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；不改写既有 principal、grant、令牌或 OAuth 客户端配置。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.147；新 alias 独立 aud、discovery metadata 与 /api/mcp/authorization 在旧版不可用，既有主体/授权事实不变。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；授权元数据写入既有 company_meta。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.148；新授权路径在旧版不可用，既有 OAuth 主体/授权事实不变。"
 }

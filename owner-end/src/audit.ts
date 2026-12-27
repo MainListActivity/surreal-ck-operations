@@ -22,6 +22,9 @@ const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: st
   ['task.stop', [['任务', 'taskId']]],
   ['task.interject', [['任务', 'taskId']]],
   ['fault.grant', [['任务', 'taskId'], ['阶段', 'phase'], ['事件', 'incident']]],
+  ['mcp.grant.issue', [['标签', 'label'], ['场景', 'scope'], ['项目', 'projects'], ['岗位', 'roles']]],
+  ['mcp.grant.list', []],
+  ['mcp.grant.revoke', [['授权', 'id']]],
   ['decide', [['任务', 'taskId'], ['决定', 'decision']]],
   ['approve', [['任务', 'taskId']]],
   ['reject', [['任务', 'taskId']]],
@@ -61,7 +64,7 @@ const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: st
 ]);
 
 /** 参数名含这些字样的一律不进摘要。 */
-const SECRET_NAME = /token|secret|password|passwd|authorization|verifier/i;
+const SECRET_NAME = /token|secret|password|passwd|authorization|verifier|^url$|^code$|endpoint|grantUrl/i;
 const SUMMARY_VALUE_MAX = 80;
 
 /** 取前 max 个字符（码点），超出加省略号。 */
