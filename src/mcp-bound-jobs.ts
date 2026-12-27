@@ -7,6 +7,7 @@
  */
 import { CompanyError } from './core-errors.ts';
 import { CLOUD_DIAGNOSE_ACTIONS, cloudDiagnoseAuditSafe, type CloudDiagnoseAction } from './mcp-cloud-diagnose.ts';
+import { mcpTicketDeliverySealOf, type McpTicketDeliverySeal } from './mcp-ticket-seal.ts';
 import { SYNTHETIC_ALIAS_PREFIX, verifyAuthTicketAuditSafe } from './mcp-verify-auth-ticket.ts';
 import { ROLES, type Role } from './contracts.ts';
 
@@ -49,6 +50,8 @@ export interface McpVerifyAuthJobInput extends McpBoundAuth {
   project: string;
   alias: string;
   env?: string;
+  /** VPS 短效密封公钥；缺省则执行端拒绝落库明文票据。 */
+  deliverySeal: McpTicketDeliverySeal;
 }
 
 export interface McpCloudDiagnoseJobInput extends McpBoundAuth {
@@ -113,7 +116,7 @@ function boundAuthOf(raw: Record<string, unknown>): McpBoundAuth {
 export function parseMcpVerifyAuthJobInput(raw: unknown): McpVerifyAuthJobInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('invalid', 'input 必须是对象');
   const row = raw as Record<string, unknown>;
-  const allowed = new Set(['subject', 'projects', 'roles', 'expiresAt', 'project', 'alias', 'env']);
+  const allowed = new Set(['subject', 'projects', 'roles', 'expiresAt', 'project', 'alias', 'env', 'deliverySeal']);
   for (const key of Object.keys(row)) {
     if (!allowed.has(key)) fail('invalid', `禁止参数 ${key}`);
   }
@@ -126,7 +129,9 @@ export function parseMcpVerifyAuthJobInput(raw: unknown): McpVerifyAuthJobInput 
   const alias = row.alias.trim().toUpperCase().replaceAll('-', '_');
   if (!/^[A-Z0-9][A-Z0-9_]{0,39}$/.test(alias)) fail('invalid', 'alias 形态不合法');
   const env = row.env === undefined ? undefined : projectIdOf(row.env, 'env');
-  return { ...auth, project, alias, ...(env ? { env } : {}) };
+  const deliverySeal = mcpTicketDeliverySealOf(row.deliverySeal);
+  if (!deliverySeal) fail('invalid', 'deliverySeal 必须是短效 ECDH 公钥密封描述');
+  return { ...auth, project, alias, deliverySeal, ...(env ? { env } : {}) };
 }
 
 /** 解析并收紧 cloud_diagnose 作业 input；拒绝未知键与任意命令。 */

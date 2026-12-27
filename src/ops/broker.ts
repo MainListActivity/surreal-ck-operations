@@ -509,7 +509,11 @@ export class OpsBroker {
       project: input.project,
       leaseFence: 0,
     };
-    const ctx = await this.context(scope, input.env);
+    // 诊断类工具：基础设施项目（如 sck_company）可仅有 url/healthUrl、无完整 product broker；
+    // 登录/ensure 仍要求完整 broker。MCP 授权已在 executeMcpBoundJob 核过。
+    const ctx = input.tool === 'ops_health'
+      ? await this.diagnoseHealthContext(scope, input.env)
+      : await this.context(scope, input.env);
     // 合成账号登录：ensure（可选）+ passwordLogin，票据=accessToken，不进 SessionStore。
     if (input.tool === 'ops_login') {
       const alias = canonicalAlias(input.args.alias);
@@ -673,6 +677,38 @@ export class OpsBroker {
     if (!row) throw new CompanyError('not_configured', `project ${scope.project} has no ops broker environment${requested ? ` named ${requested}` : ''}`);
     const cfg = parseBrokerConfig(row.broker);
     if (!cfg.roles.includes(scope.actor.role)) throw new CompanyError('forbidden', `role ${scope.actor.role} may not use ops tools on ${scope.project}/${row.name}`);
+    return { scope, env: row.name, cfg, row };
+  }
+
+  /**
+   * ops_health 专用：优先完整 broker；若项目仅配置了 url/healthUrl（公司基础设施常见），
+   * 用最小 product.url 桩探测公开健康面，不放宽登录/写操作，不接受任意 URL。
+   */
+  private async diagnoseHealthContext(scope: OpsScope, requested: unknown): Promise<Ctx> {
+    try {
+      return await this.context(scope, requested);
+    } catch (error) {
+      if (!(error instanceof CompanyError) || error.code !== 'not_configured') throw error;
+    }
+    if (requested !== undefined && typeof requested !== 'string') throw invalid('env must be a string');
+    const rows = await this.deps.projects.brokerEnvs(scope.project);
+    const row = requested ? rows.find(r => r.name === requested)
+      : rows.length === 1 ? rows[0] : rows.find(r => r.name === 'production');
+    const base = row?.healthUrl || row?.url;
+    if (!row || !base) {
+      throw new CompanyError('not_configured', `project ${scope.project} has no ops broker environment${requested ? ` named ${requested}` : ''}`, false, {
+        need: ['project_env.broker 或 project_env.url/health_url'],
+        project: scope.project,
+      });
+    }
+    // 最小桩：只满足 health() 读取 product.url / healthUrl；roles 放行当前已核过的 MCP 岗位。
+    const cfg = {
+      roles: [scope.actor.role],
+      idp: { issuer: 'https://invalid.local', clientId: 'mcp-diagnose', redirectUri: 'https://invalid.local/cb', scope: 'openid' },
+      product: { url: row.url ?? base },
+      accounts: { prefix: 'mcp-', emailDomain: 'invalid.local', workspacePrefix: 'mcp-' },
+      limits: { workspacesPerDay: 0, accountsPerDay: 0 },
+    } as BrokerConfig;
     return { scope, env: row.name, cfg, row };
   }
 

@@ -19,6 +19,7 @@ import {
 } from './mcp-bound-jobs.ts';
 import { MCP_GRANT_SUBJECT_PREFIX, mcpGrantStatusOf, mcpGrantsOf } from './mcp-grants.ts';
 import { mcpPrincipalsOf } from './mcp-principals.ts';
+import { sealMcpTicket } from './mcp-ticket-seal.ts';
 import { verifyAuthConfigOf } from './mcp-verify-auth-ticket.ts';
 import type { OpsBroker } from './ops/broker.ts';
 import { clip, redactText } from './ops/redact.ts';
@@ -109,7 +110,16 @@ export async function executeMcpBoundJob(
     });
     // 交付前再核一次：只读 ensure/login 已发生时，撤销后仍不得交付票据。
     await assertMcpBoundStillAuthorized(deps.db, job, job.project, deps.now?.() ?? Date.now());
-    return issued;
+    if (!issued || typeof issued !== 'object' || Array.isArray(issued)) {
+      fail('upstream_error', '签发结果形态异常');
+    }
+    const row = issued as Record<string, unknown>;
+    const ticket = row.ticket;
+    if (typeof ticket !== 'string' || !ticket) fail('forbidden', '签发结果缺少合法票据，拒绝交付');
+    // 密封后落库：普通 ops_job.result 永不含明文 ticket。
+    const sealedTicket = sealMcpTicket(ticket, job.deliverySeal);
+    const { ticket: _drop, ...rest } = row;
+    return { ...rest, sealedTicket };
   }
   if (command === MCP_CLOUD_DIAGNOSE_JOB) {
     const job = parseMcpCloudDiagnoseJobInput(input);

@@ -1,17 +1,17 @@
 {
-  "version": "0.13.153",
-  "title": "验证票据与云诊断接通生产执行器",
+  "version": "0.13.154",
+  "title": "云诊断端到端认领与验证票据密封加固",
   "changes": [
-    "VPS Bun 入口注入 job 通道执行器：verify_auth_ticket / cloud_diagnose 经 ops_job 交 Mac OpsBroker。",
-    "复用 ops_account_ensure/ops_login 与六项只读诊断；无员工租约，交付前重核主体/grant/映射。",
-    "票据仅同步回执可见，作业详情与落库随即脱敏；Worker 未注入仍 fail-closed。",
-    "区分缺配置与未接线：生产已注入适配器，缺合成映射/broker 能力时返回精确 need。"
+    "运维作业独立短周期排空并在 ops_job LIVE 时立即 drain，修复 cloud_diagnose 25s 窗内未认领。",
+    "sck_company 等仅有 url/healthUrl 的基础设施项目允许 ops_health 脱敏探测，不再误报无 broker。",
+    "verify_auth_ticket 经 ECDH 短效密封交付：作业库/审计无明文 ticket，私钥仅 VPS 内存。",
+    "保留既有 scope/项目/撤销/六动作白名单；不新增 MCP 工具。"
   ],
   "impact": [
-    "已授权独立主体可在真实 broker/origin 能力就绪时取得合成登录票据与只读云诊断。",
-    "跨项目、任意命令、撤销/过期、缺映射仍明确拒绝；不扩大员工/老板权限。",
-    "合并后随 .152→.153 自然排空零手工切换；缺合法合成物料时列为待配而非未接线。"
+    "合法 cloud_diagnose health 在常规时限内真实返回脱敏健康数据；不再因长 tick 超时。",
+    "验证票据全生命周期普通持久层明文命中为 0；缺合成映射仍 not_configured。",
+    "合并后随 .153→.154 自然排空；不提前实施设备验证或报告仓。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；合成账号映射仍写 company_meta。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.152；旧版无真实执行器注入，工具回 not_configured。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；密封为进程内密钥交换，不改 company_meta。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.153；旧版仍有明文短窗口且 drain 绑派工 tick。"
 }
