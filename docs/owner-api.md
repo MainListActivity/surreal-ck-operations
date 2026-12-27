@@ -177,7 +177,7 @@
 - 仅新增模型 MCP 工具 `verify_auth_ticket` 与 `cloud_diagnose`；三场景均可发现并直调；旧 `company.work` 不可见且直调拒绝。两工具**不要求**员工任务租约，也不伪造员工身份；每次调用仍核主体启用/未撤销与 grant 的 projects/roles。
 - `verify_auth_ticket`：入参仅 `project`（可选 `env`）。合成账号别名来自 `company_meta:mcp_verify_auth`（老板 `mcp.verify_auth.set`，须 `MCP_SYNTH_` 前缀）；禁止调用方自报邮箱/密码/用户名/真实身份。实际登录经注入的 runner 复用 `ops_account_ensure`/`ops_login`；未注入或未配置 → `not_configured`。`ticket` 仅本次回执可见，审计经 `verifyAuthTicketAuditSafe` 剥离。
 - `cloud_diagnose`：入参 `project` + 固定 `action`（`origin_status|origin_health|origin_logs|origin_backup_summary|release_diagnose|health`）与有限只读参数。映射既有 origin/health/release 只读 ops；目标由服务端项目绑定解析，禁止 host/IP/命令/shell/路径/密钥。未注入诊断宿主 → `not_configured`。
-- 生产开通：老板先 `mcp.verify_auth.set` 配合成别名；VPS Bun 入口需注入具备 broker/origin 能力的 runner（CF Worker 不注入，依赖图保持无 `node:fs`/`child_process`）。缺配时工具返回脱敏 `need`。验证：`cd owner-end && bun test tests/mcp-verify-diagnose.test.ts tests/mcp-scopes.test.ts`。
+- 生产开通（v0.13.153）：VPS Bun `server.ts` 启动时注入 job 通道执行器（`installMcpRunners(createMcpJobRunners…)`），经 `ops_job` 命令 `mcp.verify_auth.issue` / `mcp.cloud_diagnose.run` 交 Mac 原生执行端 `OpsBroker.mcpBoundCall`（复用 ensure/login 与六项只读诊断；无员工租约；交付前重核主体/grant）。CF Worker 不注入，依赖图保持无 `node:fs`/`child_process`。老板仍须先 `mcp.verify_auth.set` 配 `MCP_SYNTH_` 别名；缺映射/broker/origin 时返回脱敏 `need`（已接线≠已配齐）。票据仅同步工具回执可见，作业详情与落库随即脱敏。验证：`cd owner-end && bun test tests/mcp-verify-diagnose.test.ts tests/mcp-scopes.test.ts tests/mcp-bound-jobs.test.ts`；根 `bun test tests/mcp-bound-exec.test.ts tests/mcp-verify-auth-ticket.test.ts tests/mcp-cloud-diagnose.test.ts`。
 
 ## MCP OAuth resource discovery 与一次授权回执（v0.13.148）
 

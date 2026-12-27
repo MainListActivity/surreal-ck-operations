@@ -119,6 +119,21 @@ export async function waitForJob(db: Surreal, id: string, waitMs = JOB_WAIT_MS):
   }
 }
 
+/**
+ * 覆写作业 result 为脱敏后的摘要（用于 MCP verify_auth：同步取回票据后立即剥除明文）。
+ * 仅在仍为 done 时写入；失败忽略（不回滚调用方已拿到的回执）。
+ */
+export async function scrubJobResult(db: Surreal, id: string, safeResult: unknown): Promise<void> {
+  try {
+    await db.query(
+      "UPDATE $job SET result = $result WHERE state = 'done';",
+      { job: new RecordId('ops_job', id), result: JSON.stringify(safeResult ?? null) },
+    );
+  } catch {
+    /* 剥除失败不抬高为调用失败：票据已在合法调用方回执中。 */
+  }
+}
+
 export const JOB_STATES: readonly JobState[] = ['queued', 'running', 'done', 'error'];
 
 /** 页面看到的作业（字段名与页面一致）。列表不带 input 与 result，详情带。 */
@@ -140,9 +155,10 @@ export interface JobView {
 const textOrNull = (value: unknown): string | null => typeof value === 'string' && value ? value : null;
 
 function viewOf(row: Row, detail: boolean): JobView {
+  const command = String(row.command ?? '');
   const view: JobView = {
     id: keyOf(row.id),
-    command: String(row.command ?? ''),
+    command,
     state: String(row.state) as JobState,
     actorKind: textOrNull(row.actor_kind),
     actor: textOrNull(row.actor),
@@ -154,9 +170,23 @@ function viewOf(row: Row, detail: boolean): JobView {
   };
   if (detail) {
     view.input = parsedJson(row.input) ?? null;
-    view.result = parsedJson(row.result) ?? null;
+    const rawResult = parsedJson(row.result) ?? null;
+    // MCP 验证票据作业：对外详情永不回显 ticket 明文（同步 waitForJob 走 readJob 原样，由适配器读后覆写）。
+    view.result = command === 'mcp.verify_auth.issue'
+      ? (awaitableVerifyAuthAuditSafe(rawResult))
+      : rawResult;
   }
   return view;
+}
+
+/** 避免 jobs.ts 静态依赖 mcp-verify 模块进部分图；运行时动态剥除。 */
+function awaitableVerifyAuthAuditSafe(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
+  const row = { ...(value as Record<string, unknown>) };
+  for (const key of ['ticket', 'token', 'accessToken', 'password', 'secret', 'session', 'refreshToken']) {
+    delete row[key];
+  }
+  return row;
 }
 
 /** 作业列表，新的在前；state 可选筛选。 */

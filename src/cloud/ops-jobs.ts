@@ -25,6 +25,11 @@ export interface OpsJobDeps {
   opsCall(job: { actor: string; task: string; tool: string; args: Record<string, unknown> }): Promise<unknown>;
   runnerOnly(job: { command: string; input: Record<string, unknown> }): Promise<unknown>;
   hostExec(input: { host: string; command: string; timeoutSec?: number }): Promise<unknown>;
+  /**
+   * v0.13.153：MCP 绑定作业（mcp.verify_auth.issue / mcp.cloud_diagnose.run）。
+   * 无员工租约；未注入时此类命令写回 invalid。
+   */
+  mcpBound?(job: { command: string; input: Record<string, unknown>; actor: string }): Promise<unknown>;
   /** 注入的会话失权恢复；未注入（本机模式或旧版）时不做任何恢复，行为与既往一致。 */
   scopeRecovery?: OpsJobScopeRecovery;
   /**
@@ -186,6 +191,22 @@ export function storeResult(value: unknown): string {
   }
 }
 
+/**
+ * verify_auth 作业：其余字段照常脱敏，但保留 ticket 明文供 VPS 同步 waitForJob 取回；
+ * 取回后由 scrubJobResult 立即覆写。对外 jobDetail 亦剥除 ticket。
+ * 注意：不能先走 storeResult 的 scrub(JSON 文本) 路径——其中对 token 键的替换会破坏 JSON。
+ */
+export function storeMcpVerifyAuthResult(value: unknown): string {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return storeResult(value);
+  const row = value as Record<string, unknown>;
+  const ticket = typeof row.ticket === 'string' ? row.ticket : undefined;
+  const redacted = redactJson({ ...row, ticket: undefined }) as Record<string, unknown>;
+  if (ticket) redacted.ticket = ticket;
+  const text = JSON.stringify(redacted);
+  if (Buffer.byteLength(text, 'utf8') <= RESULT_LIMIT_BYTES) return text;
+  return storeResult(value);
+}
+
 export class OpsJobRunner {
   private inflight: Promise<number> | undefined;
   // 执行中又有人请求 drain：本轮结束后补跑一轮，免得漏掉轮次开始之后才入队的作业。
@@ -270,7 +291,12 @@ export class OpsJobRunner {
 
     let outcome: Outcome;
     try {
-      outcome = { state: 'done', result: storeResult(await this.route(row)) };
+      const value = await this.route(row);
+      const command = typeof row.command === 'string' ? row.command : '';
+      outcome = {
+        state: 'done',
+        result: command === 'mcp.verify_auth.issue' ? storeMcpVerifyAuthResult(value) : storeResult(value),
+      };
     } catch (err) {
       outcome = { state: 'error', error: failure(err) };
     }
@@ -324,6 +350,15 @@ export class OpsJobRunner {
         return this.deps.opsCall({actor,task,tool:command,args:{limit:args.limit}});
       }
       return this.deps.opsCall({ actor, task, tool: command, args });
+    }
+    // MCP 绑定作业：无 task/租约；执行器内再次核验主体与 grant。
+    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run') {
+      if (!this.deps.mcpBound) throw invalid('当前执行端未注入 MCP 绑定执行器');
+      return this.deps.mcpBound({
+        command,
+        input: plainObject(input, 'input 必须是对象'),
+        actor,
+      });
     }
     if (this.deps.runnerOnlyCommands.has(command)) {
       return this.deps.runnerOnly({ command, input: plainObject(input, 'input 必须是对象') });

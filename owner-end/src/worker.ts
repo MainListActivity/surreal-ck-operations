@@ -15,15 +15,28 @@ import { sessionsOf, withSession } from './db.ts';
 import { readConfig, type Env } from './env.ts';
 import { failureOf } from './errors.ts';
 import { runScheduled } from './cron.ts';
-import { handleCompanyMcp, mcpResourceOf } from './mcp.ts';
+import { handleCompanyMcp, mcpResourceOf, type McpDeps } from './mcp.ts';
 import { handleMcpAuthorization } from './mcp-authorization.ts';
 import { MCP_CANONICAL_PATH, MCP_PATH_ALIASES, mcpResourceForPath } from '../../src/mcp-scopes.ts';
 import { docsRuntimeOf } from './knowledge/docs-runtime.ts';
+import { mcpRunnersOf } from './mcp-runner-host.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
 const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+
+/** Bun 入口经 installMcpRunners 注入；Worker 未注入时 verify_auth/cloud_diagnose fail-closed。 */
+function mcpDepsOf(cfg: ReturnType<typeof readConfig>): McpDeps {
+  const runners = mcpRunnersOf();
+  return {
+    cfg,
+    sessions: sessionsOf(cfg),
+    docs: docsRuntimeOf(cfg),
+    ...(runners.verifyAuthTicket ? { verifyAuthTicket: runners.verifyAuthTicket } : {}),
+    ...(runners.cloudDiagnose ? { cloudDiagnose: runners.cloudDiagnose } : {}),
+  };
+}
 
 function failed(error: unknown): Response {
   const { status, body } = failureOf(error);
@@ -176,7 +189,7 @@ for (const alias of Object.keys(MCP_PATH_ALIASES)) {
 app.all('/api/mcp', async (c) => {
   try {
     const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
   } catch (error) {
     return failed(error);
   }
@@ -190,7 +203,7 @@ app.all('/api/mcp', async (c) => {
 app.all('/api/mcp/g', async (c) => {
   try {
     const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
   } catch (error) {
     return failed(error);
   }
@@ -198,7 +211,7 @@ app.all('/api/mcp/g', async (c) => {
 app.all('/api/mcp/g/:code', async (c) => {
   try {
     const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
   } catch (error) {
     return failed(error);
   }
@@ -206,7 +219,7 @@ app.all('/api/mcp/g/:code', async (c) => {
 app.all('/api/mcp/g/:code/*', async (c) => {
   try {
     const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
   } catch (error) {
     return failed(error);
   }
@@ -227,7 +240,7 @@ for (const alias of Object.keys(MCP_PATH_ALIASES)) {
   app.all(alias, async (c) => {
     try {
       const cfg = readConfig(c.env);
-      return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+      return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
     } catch (error) {
       return failed(error);
     }

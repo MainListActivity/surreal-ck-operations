@@ -5,6 +5,9 @@ import { isIP } from 'node:net';
 import { version } from '../../package.json';
 import { readConfig, type Env } from './env.ts';
 import { readServerEnvironment, type ServerEnvironment } from './server-env.ts';
+import { createMcpJobRunners } from './mcp-job-runners.ts';
+import { installMcpRunners } from './mcp-runner-host.ts';
+import { sessionsOf } from './db.ts';
 import worker from './worker.ts';
 
 export { readServerEnvironment } from './server-env.ts';
@@ -107,8 +110,15 @@ if (import.meta.main) {
   installNodeHost();
   installPrivateLandscapeReader();
   try {
+    const env = readServerEnvironment(process.env);
+    const cfg = readConfig(env);
+    // v0.13.153：经 ops_job 把 verify_auth_ticket / cloud_diagnose 交给 Mac 原生执行端；
+    // Worker 不走此分支，未注入时两工具 fail-closed（not_configured）。
+    installMcpRunners(createMcpJobRunners({
+      db: () => sessionsOf(cfg).gateway(),
+    }));
     const backend = createOwnerServer({
-      env: readServerEnvironment(process.env),
+      env,
       publicOrigin: process.env.OWNER_PUBLIC_ORIGIN ?? 'https://company.maplayer.top',
       proxyKey: process.env.OWNER_PROXY_KEY ?? '',
     });
@@ -120,7 +130,7 @@ if (import.meta.main) {
     };
     process.once('SIGTERM', stop);
     process.once('SIGINT', stop);
-    console.log(JSON.stringify({ service: 'owner-api', version, ready: true }));
+    console.log(JSON.stringify({ service: 'owner-api', version, ready: true, mcpRunners: ['verify_auth_ticket', 'cloud_diagnose'] }));
   } catch {
     console.error('owner API 启动失败：请检查业务环境与代理配置');
     process.exitCode = 1;
