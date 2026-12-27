@@ -1,17 +1,12 @@
 {
-  "version": "0.13.150",
-  "title": "项目限定 GitHub App repo_access 短期仓访问",
+  "version": "0.13.151",
+  "title": "恢复完工分析写入和失败退避",
   "changes": [
-    "MCP 仅新增 repo_access：company.self_upgrade/product.iterate 可发现并调用，product.ops 隐藏且直调拒绝；旧 company.work 工具集不扩大。",
-    "项目→仓从 landscape 绑定读取，缺口用老板命令 github.repo_map.* 追加确切 owner/repo；禁止通配/组织级/调用者自报。",
-    "老板命令 github.app.configure/status/clear：App ID、Installation ID、私钥绝对路径（600）；按官方 API 签发最小权限安装凭据并核对响应。",
-    "记录供应商实际 expires_at（通常约 1h）；两小时窗口再次调用重新签发；审计/日志剥离 token，沿用 schema 078。"
+    "成功和失败均只写现有分析表支持的字段，保留失败阶段、耗时和重试计数。",
+    "取候选前排除已完成、冷却中及耗尽次数的记录，让窗口内较早的积压继续处理。",
+    "诊断写入失败时记录脱敏阶段并向上报告。"
   ],
-  "impact": [
-    "已授权且具备 codeProjects 的独立主体可获短期安装凭据（contents/pull_requests/actions/checks/workflows:write + metadata:read），范围仅限批准仓。",
-    "缺 App 配置、仓映射、代码写权或供应商返回更宽权限/仓库时 fail-closed，并回传脱敏待配置项。",
-    "生产只做授权读取核验与撤销说明；私钥与真实凭据不进工单/源码/审计明文；专用报告仓仍靠老板明示映射，不为此新建 .152 仓。"
-  ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；App 配置与仓映射写入既有 company_meta。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.149；新工具与老板命令在旧版不可用，既有 OAuth/授权事实不变。"
+  "impact": ["保持每轮至多两条、失败后十分钟再试、三次封顶。任务流转与派工权限不变。"],
+  "migration": "沿用 schema 078，无表结构或数据迁移。",
+  "rollback": "必要时按既有流程回退到 v0.13.150，旧版的分析写入问题会复现。"
 }

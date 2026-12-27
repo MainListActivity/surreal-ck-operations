@@ -653,3 +653,36 @@ run('第 5 步：中止收回租约并请执行端停会话；暂停再把下一
   await db.db.query("UPDATE $t SET state = 'done';", { t: new RecordId('task', t.id) });
   await expect(api({ command: 'task.interject', taskId: t.id, text: '再改一下' })).rejects.toThrow('任务已结束');
 });
+
+run('完工分析：越过首批 60 条、失败冷却与三次封顶，不重复消费成功结果', async () => {
+  const { analyzeTurns } = await import('../src/turn-analysis.ts');
+  const t = await task('分析队列合成积压');
+  const ref = new RecordId('task', t.id);
+  const ok = { status: 'completed', summary: '合成', confidence: 'high', fallbackUsed: true };
+  const seen = new Set<string>();
+  let failures = 0, calls = 0;
+  const model = async ({ result }: { result: string }) => {
+    if (result === 'analysis-retry') { failures++; throw new Error('synthetic'); }
+    if (result.startsWith('analysis-item-')) {
+      calls++;
+      seen.add(result);
+    }
+    return ok;
+  };
+  await db.db.query(`FOR $i IN 0..62 {
+    CREATE audit SET task=$task, action='submit', evidence='analysis-item-' + <string>$i, at=time::now();
+  }; CREATE audit SET task=$task, action='submit', evidence='analysis-retry', at=time::now();`, { task: ref });
+  for (let i=0; i<50; i++) {
+    const r = await analyzeTurns(db.db, model);
+    expect(r.failed + r.analyzed).toBeLessThanOrEqual(2);
+    if (!r.failed && !r.analyzed) break;
+  }
+  expect(seen.size).toBe(62);
+  expect(calls).toBe(62);
+  expect(failures).toBe(1);
+  for (let i=0; i<4; i++) await analyzeTurns(db.db, model, Date.now()+11*60_000);
+  expect(failures).toBe(3);
+  const [rows] = await db.db.query<[Array<{ attempts: number; error: string }>]>(
+    'SELECT attempts, error FROM turn_analysis WHERE task=$task AND summary=NONE;', { task: ref });
+  expect(rows).toEqual([{ attempts: 3, error: 'model: error' }]);
+});

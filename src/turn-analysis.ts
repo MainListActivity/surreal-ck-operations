@@ -78,7 +78,10 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
   // 每分钟都跑：先只取编号，选出本轮要分析的再读正文（一条结果最长近三万字）。【通道回滚】是执行端自己的记录，不是员工的工作结果。
   const [candidates] = await db.query<[Array<{ id: RecordId; at: unknown }>]>(
     `SELECT id, at FROM audit WHERE at > time::now() - ${WINDOW_DAYS}d AND action IN $actions
-      AND type::is_string(evidence) AND evidence != '' AND !string::starts_with(evidence, '【通道回滚】') ORDER BY at DESC LIMIT 60;`, { actions: [...ANALYSIS_ACTIONS] });
+      AND type::is_string(evidence) AND evidence != '' AND !string::starts_with(evidence, '【通道回滚】')
+      AND id NOT IN (SELECT VALUE source FROM turn_analysis WHERE at > time::now() - ${WINDOW_DAYS}d
+        AND (summary != NONE OR attempts >= $max OR failed_at >= <datetime>$cutoff))
+      ORDER BY at DESC LIMIT 60;`, { actions: [...ANALYSIS_ACTIONS], max: MAX_ATTEMPTS, cutoff: new Date(now - RETRY_MS).toISOString() });
   if (!candidates?.length) return result;
   const [done] = await db.query<[Array<{ source: RecordId; summary?: string; attempts?: number; failed_at?: unknown }>]>(
     'SELECT source, summary, attempts, failed_at FROM turn_analysis WHERE source IN $ids;', { ids: candidates.map(row => row.id) });
@@ -94,7 +97,6 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
     const rid = new RecordId('turn_analysis', String(row.id.id));
     const hash = sha256Hex(row.evidence);
     let stage = 'load';
-    let fallbackUsed = false;
     const started = Date.now();
     try {
       const [tasks] = await db.query<[Array<{ title?: string; context?: string; requirement?: string; resources?: string; acceptance_text?: string; state?: string }>]>(
@@ -120,23 +122,25 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
           ...(task.resources ? { resources: task.resources } : {}), ...(task.acceptance_text ? { acceptance: clip(task.acceptance_text).text } : {}) },
         result: shown.text, ...(submitted ? { submitted: submitted.text } : {}),
       });
-      fallbackUsed = Boolean((answerRaw as { fallbackUsed?: unknown } | null)?.fallbackUsed);
       stage = 'validate';
       const parsed = turnAnalysis(answerRaw);
       stage = 'persist';
       // 把握不只听模型自评：它没看全的结果，一律按把握不足。
       const lowReason = shown.cut || submitted?.cut ? '结果原文过长，模型只看了前一部分' : undefined;
       await db.query(`UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, status = $status, summary = $summary,
-        needs = $needs, next = $next, confidence = $confidence, low_reason = $low_reason, failed_at = NONE, error = NONE, elapsed_ms = $elapsed, fallback = $fallback, at = time::now();`,
+        needs = $needs, next = $next, confidence = $confidence, low_reason = $low_reason, failed_at = NONE, error = NONE, elapsed_ms = $elapsed, at = time::now();`,
         { rid, source: row.id, task: row.task, action: row.action, hash, status: parsed.status, summary: parsed.summary, needs: parsed.needs,
-          next: parsed.next || undefined, confidence: lowReason ? 'low' : parsed.confidence, low_reason: lowReason, elapsed: Date.now() - started, fallback: fallbackUsed });
+          next: parsed.next || undefined, confidence: lowReason ? 'low' : parsed.confidence, low_reason: lowReason, elapsed: Date.now() - started });
       result.analyzed++;
     } catch (error) {
       // 记下哪一步失败、错误类别与耗时；CompanyError 的文字是本模块自己写的形态描述，其它错误只留类别，模型正文与员工输出不进库也不进日志。
       const reason = `${stage}: ${error instanceof CompanyError ? `${error.code} ${error.message}` : error instanceof SyntaxError ? 'invalid_json' : stage === 'persist' || stage === 'load' ? 'database_error' : 'error'}`.slice(0, 300);
-      await db.query('UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, attempts = (attempts ?? 0) + 1, failed_at = time::now(), error = $error, elapsed_ms = $elapsed, fallback = $fallback, at = time::now();',
-        { rid, source: row.id, task: row.task, action: row.action, hash, error: reason, elapsed: Date.now() - started,
-          fallback: fallbackUsed || (error as { fallbackAttempted?: boolean } | null)?.fallbackAttempted === true }).catch(() => undefined);
+      await db.query('UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, attempts = (attempts ?? 0) + 1, failed_at = time::now(), error = $error, elapsed_ms = $elapsed, at = time::now();',
+        { rid, source: row.id, task: row.task, action: row.action, hash, error: reason, elapsed: Date.now() - started }).catch(() => {
+        // 诊断本身写入失败时不伪装成已退避；不输出原始错误、键或正文。
+        console.error('turn_analysis: failure_record_write_failed', { stage });
+        throw new Error('turn_analysis: failure_record_write_failed');
+      });
       result.failed++;
     }
   }
