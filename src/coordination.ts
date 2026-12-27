@@ -5,6 +5,8 @@ import { CompanyError } from './core-errors.ts';
 import { ACCEPTANCE_CRITERIA_VERSION, baselineAcceptanceCriteria } from './acceptance.ts';
 import { isoDateTimeOf } from './iso-time.ts';
 import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
+import { coordinationDecisionsOf } from './coordination-decisions.ts';
+export { coordinationDecisionsOf, type CoordinationDecision, type CoordinationDecisionSourceKind } from './coordination-decisions.ts';
 import {
   COORDINATION_PINNED_MODELS, isCoordinationPinnedModel, type CoordinationPinnedModel,
 } from './model-routing/magpie-contract.ts';
@@ -387,6 +389,7 @@ const recordText = (value: unknown): string => value instanceof RecordId ? value
  */
 const isoOf = isoDateTimeOf;
 const bodyOf = (evidence: string): string => redactText(evidence).slice(0, 2000);
+
 /** 模型自报正文：脱敏、截断；空正文视为没有正文，不写 text 字段。 */
 const textOf = (evidence: unknown): string | undefined => {
   if (typeof evidence !== 'string') return undefined;
@@ -991,7 +994,9 @@ export class CoordinationDesk {
 
   /**
    * 授权范围内一张工单的只读明细：进度字段、最近报告（submit/checkpoint/block 审计正文）与不可变交卷证据
-   * （acceptance_evidence 行：sha、核验、来源、版本）及解阻记录。范围外拒绝。
+   * （acceptance_evidence 行：sha、核验、来源、版本）及解阻记录。另含 decisions：从真实 return/accept/owner_approve
+   * 审计提取的有界脱敏裁决摘要（QA 退回/验收正文、actor/action/at/version/来源；协调席返工不是独立 QA，
+   * 历史行不替代当前状态，无正文为 unknown）。范围外拒绝。
    */
   async detail(taskId: string): Promise<Record<string, unknown>> {
     const task = new RecordId('task', key(String(taskId ?? '').replace(/^task:/, ''), 'taskId'));
@@ -1001,9 +1006,10 @@ export class CoordinationDesk {
       (!g.tasks.includes(String(task.id)) && !g.projects.includes(keyOf(row.project) ?? ''))) {
       throw new CompanyError('forbidden', '任务不在协调范围');
     }
-    const [reports, evidence, costRows, resolutionRows, historyRows, liveRows] = await this.db.query<[
+    const [reports, evidence, costRows, resolutionRows, historyRows, liveRows, decisionRows] = await this.db.query<[
       Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>,
-      Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>
+      Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>,
+      Array<Record<string, unknown>>
     ]>(`
       SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
         FROM audit WHERE task = $task AND action IN ['submit', 'checkpoint', 'block'] ORDER BY at DESC LIMIT 20;
@@ -1016,6 +1022,8 @@ export class CoordinationDesk {
       SELECT id, employee, activity.lastActivityAt AS last_at, activity.state AS state,
         activity.toolsCompleted AS tools, activity.tool AS tool, activity.checklist AS checklist
         FROM agent_activity WHERE task = $task AND expires_at > time::now() ORDER BY activity.lastActivityAt DESC LIMIT 1;
+      SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
+        FROM audit WHERE task = $task AND action IN ['return', 'accept', 'owner_approve'] ORDER BY at DESC, id DESC LIMIT 20;
     `, { task });
     return {
       task: {
@@ -1060,6 +1068,8 @@ export class CoordinationDesk {
         actor: String(item.actor ?? ''), at: isoOf(item.at), criteriaVersion: item.criteria_version ?? null,
         taskVersion: item.task_version ?? null, digest: String(item.digest ?? ''),
       })),
+      /** 真实 return/accept/owner_approve 审计的有界脱敏裁决摘要（最多 5 条，最新在前）。 */
+      decisions: coordinationDecisionsOf(row, decisionRows ?? []),
       resolutions: await readCoordinationResolutions(this.db, task),
     };
   }

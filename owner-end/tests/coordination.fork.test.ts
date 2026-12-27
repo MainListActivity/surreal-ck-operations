@@ -6,6 +6,7 @@ import { RecordId, Surreal } from 'surrealdb';
 import { CompanyDatabase } from '../../src/database.ts';
 import { COORDINATION_LIVE_FIELDS, COORDINATION_TASK_FIELDS, CoordinationDesk, buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, coordinationTaskOf, readCoordinationSeats, readCoordinationSnapshot } from '../../src/coordination.ts';
 import { OutboundMessageStore } from '../../src/outbound-messages.ts';
+import { isoDateTimeOf } from '../../src/iso-time.ts';
 import { mcpPrincipalUpsert } from '../../src/mcp-principals.ts';
 import { SurrealCompanyCore } from '../../src/core.ts';
 import { LocalEnrollmentAdmin } from '../../src/enrollment.ts';
@@ -580,7 +581,102 @@ run('协调只读工单明细与不可变交卷证据；范围外拒绝', async 
   const evidence = detail.evidence as Array<Record<string, unknown>>;
   expect(evidence).toHaveLength(1);
   expect(evidence[0]).toMatchObject({ acId: 'AC-BASE-IMPL-1', kind: 'machine', verified: true });
+  expect(detail.decisions).toEqual([]);
   await expect(new CoordinationDesk(company.db, 'synthetic-scope-check').detail(id)).rejects.toMatchObject({ code: 'forbidden' });
+  // 真实 coordination_return（协调席返工）写入的 actor 是授权主体纯字符串，不得冒充独立 QA。
+  const walked = await seed({ state: 'review', version: 6, submitted_by: 'decision-worker' }, false);
+  await make.rework({ taskId: walked, expectedVersion: 6, mode: 'rework', reason: '协调席返工：缺少可复核记录', requestKey: crypto.randomUUID() });
+  const walkedDetail = await make.detail(walked);
+  expect((walkedDetail.decisions as Array<Record<string, unknown>>)[0]).toMatchObject({
+    action: 'return', kind: 'coordination', source: 'coordinator', independentQa: false, verdict: 'coordination_return', superseded: true });
+});
+
+run('coordination_task decisions：真实 QA 两次退回与最终验收的正文、actor/action/at/version 与来源有界一致；历史与协调退回不冒充当前独立 QA', async () => {
+  const admin = new LocalEnrollmentAdmin(company);
+  const gm = await admin.enroll('decision-gm', 'owner', ['execute', 'review', 'manage']);
+  const eng = await admin.enroll('decision-eng', 'engineering', ['execute', 'review']);
+  const qa = await admin.enroll('decision-qa', 'qa', ['execute', 'review']);
+  const core = new SurrealCompanyCore(company);
+  const created = await core.createTask(gm, { title: '裁决摘要复验工单', context: '固定验收矩阵', project: 'coordination_test', executorRole: 'engineering', reviewerRole: 'qa', idempotencyKey: crypto.randomUUID() } as never);
+  const task = new RecordId('task', created.id);
+  const proof = (claim: { task: { id: string; version: number }; deliveryId: string; fence: number }) =>
+    ({ taskId: claim.task.id, deliveryId: claim.deliveryId, fence: claim.fence, expectedVersion: claim.task.version });
+  const evidence = (text: string) => ({ text, idempotencyKey: crypto.randomUUID() });
+  await core.submit(eng, proof(await core.claim(eng, created.id)), evidence('提交一：自测通过，附 https://alice:supersecretvalue@example.invalid/run 与 Bearer abc.def-ghi'));
+  await core.returnTask(qa, proof(await core.claim(qa, created.id)), evidence(`第一次退回：验收要求未覆盖回归窗口，附 https://alice:supersecretpass@example.invalid/run Bearer abc.def-ghi sk-synthetic1234567890 token=plainsecretvalue 与 ${'长'.repeat(1200)}`));
+  await core.submit(eng, proof(await core.claim(eng, created.id)), evidence('提交二：补齐回归窗口证据与完整运行记录。'));
+  await core.returnTask(qa, proof(await core.claim(qa, created.id)), evidence('第二次退回：提交二仍缺少验收环境声明与记录。'));
+  await core.submit(eng, proof(await core.claim(eng, created.id)), evidence('提交三：补齐验收环境与机器证据及完整记录。'));
+  await core.accept(qa, proof(await core.claim(qa, created.id)), evidence('独立 QA 验收通过：验收矩阵齐备且证据一致。'));
+  const [expected] = await company.db.query<[Array<{ id: unknown; action: string; actor: unknown; version: number; at: unknown; evidence: string }>]>(
+    "SELECT id, action, actor, version, at, evidence FROM audit WHERE task = $task AND action IN ['return','accept','owner_approve'] ORDER BY at DESC, id DESC LIMIT 20;", { task });
+  expect(expected.length).toBe(3);
+  const detail = await new CoordinationDesk(company.db, 'synthetic-create-check').detail(created.id);
+  expect(detail.task).toMatchObject({ state: 'done' });
+  // 旧 reports（submit/checkpoint/block 自报）与 evidence/resolutions 字段保持原语义，不混入裁决行。
+  const detailReports = detail.reports as Array<Record<string, unknown>>;
+  expect(detailReports.map(row => row.action)).toEqual(['submit', 'submit', 'submit']);
+  expect(String(detailReports[0].text)).toContain('提交三');
+  expect(Array.isArray(detail.evidence)).toBe(true);
+  expect(Array.isArray(detail.resolutions)).toBe(true);
+  const decisions = detail.decisions as Array<Record<string, unknown>>;
+  expect(decisions).toHaveLength(expected.length);
+  expect(decisions.map(row => row.action)).toEqual(expected.map(row => row.action));
+  expect(decisions.map(row => row.version)).toEqual(expected.map(row => row.version));
+  expect(decisions.map(row => row.actor)).toEqual(expected.map(row => 'decision-qa'));
+  expect(decisions.map(row => row.at)).toEqual(expected.map(row => isoDateTimeOf(row.at)));
+  expect(String(decisions[0].text)).toBe(expected[0].evidence);
+  expect(String(decisions[1].text)).toBe(expected[1].evidence);
+  expect(decisions[0]).toMatchObject({ kind: 'qa', source: 'independent_qa', independentQa: true, verdict: 'qa_accept', current: true, superseded: false, textStatus: 'available', actorTable: 'employee' });
+  expect(decisions.slice(1).every(row => row.kind === 'qa' && row.independentQa === true && row.verdict === 'qa_return' && row.textStatus === 'available')).toBe(true);
+  // 恶意正文（URL 账号口令/Bearer/sk- 形状/token=）脱敏并截断到上限；历史退回不标当前。
+  const firstReturn = decisions.find(row => String(row.text).includes('第一次退回')) as Record<string, unknown>;
+  expect(firstReturn).toMatchObject({ current: false, superseded: true });
+  const scrutinized = String(firstReturn.text);
+  expect(scrutinized.length).toBeLessThanOrEqual(1000);
+  expect(scrutinized).not.toContain('supersecretpass');
+  expect(scrutinized).not.toContain('abc.def-ghi');
+  expect(scrutinized).not.toContain('sk-synthetic1234567890');
+  expect(scrutinized).not.toContain('plainsecretvalue');
+  expect(scrutinized).toContain('https://[redacted]@example.invalid/run');
+  // 同一个真实入口（MCP coordination_task）返回同一投影。
+  const viaMcp = await mcp('coordination_task', { taskId: created.id }, 'synthetic-create-check');
+  expect(viaMcp.body.result.isError).toBeUndefined();
+  const value = viaMcp.body.result.structuredContent as { decisions?: Array<Record<string, unknown>> } | undefined;
+  expect(value?.decisions).toEqual(decisions);
+});
+
+run('coordination_task decisions 负例：协调席返工不记为独立 QA、旧验收不标当前通过、无正文为 unknown、范围外拒绝且不新增写动作', async () => {
+  await new LocalEnrollmentAdmin(company).enroll('decision-old-qa', 'qa', ['execute', 'review']);
+  const make = new CoordinationDesk(company.db, 'synthetic-create-check');
+  const id = await seed({ state: 'review', version: 4, submitted_by: 'decision-worker', accepted_by: 'decision-old-qa', reviewer_role: 'qa' }, false);
+  await company.db.query(`CREATE audit CONTENT { task: $task, actor: 'decision-worker', action: 'submit', evidence: '旧提交', version: 3, at: time::now() };
+    CREATE audit CONTENT { task: $task, actor: 'decision-old-qa', action: 'accept', evidence: '历史验收正文', version: 3, at: time::now() };
+    CREATE audit CONTENT { task: $task, actor: 'coordinator:synthetic-create-check', action: 'return', evidence: '协调席返工：补充证据', version: 4, at: time::now(), phase: 'review' };`,
+  { task: new RecordId('task', id) });
+  const beforeRows = (await company.db.query<[Array<Record<string, unknown>>]>('SELECT id FROM audit WHERE task = $task;', { task: new RecordId('task', id) }))[0] ?? [];
+  const detail = await make.detail(id);
+  const decisions = detail.decisions as Array<Record<string, unknown>>;
+  expect(decisions).toHaveLength(2);
+  const returned = decisions.find(row => row.action === 'return') as Record<string, unknown>;
+  expect(returned).toMatchObject({ kind: 'coordination', source: 'coordinator', independentQa: false, verdict: 'coordination_return', superseded: true, text: '协调席返工：补充证据' });
+  const oldAccept = decisions.find(row => row.action === 'accept') as Record<string, unknown>;
+  expect(oldAccept).toMatchObject({ kind: 'qa', source: 'independent_qa', independentQa: true, verdict: 'qa_accept', current: false, superseded: true, text: '历史验收正文' });
+  expect(detail.task).toMatchObject({ state: 'review', version: 4 });
+  // 空正文不编造、缺失时间保持未知；范围外与不存在同拒绝；读不写。
+  const empty = await seed({ state: 'review', version: 5 }, false);
+  await company.db.query("CREATE audit CONTENT { task: $task, actor: 'synthetic-empty', action: 'return', at: time::now() };", { task: new RecordId('task', empty) });
+  const emptyDetail = await new CoordinationDesk(company.db, 'synthetic-create-check').detail(empty);
+  expect((emptyDetail.decisions as Array<Record<string, unknown>>)[0]).toMatchObject({ action: 'return', textStatus: 'unknown', text: '' });
+  const afterRows = (await company.db.query<[Array<Record<string, unknown>>]>('SELECT id FROM audit WHERE task = $task;', { task: new RecordId('task', id) }))[0] ?? [];
+  expect(afterRows.length).toBe(beforeRows.length);
+  await expect(new CoordinationDesk(company.db, 'synthetic-scope-check').detail(id)).rejects.toMatchObject({ code: 'forbidden' });
+  // 真实 coordination_return（协调席返工）写入的 actor 是授权主体纯字符串，不得冒充独立 QA。
+  const walked = await seed({ state: 'review', version: 6, submitted_by: 'decision-worker' }, false);
+  await make.rework({ taskId: walked, expectedVersion: 6, mode: 'rework', reason: '协调席返工：缺少可复核记录', requestKey: crypto.randomUUID() });
+  const walkedDetail = await make.detail(walked);
+  expect((walkedDetail.decisions as Array<Record<string, unknown>>)[0]).toMatchObject({
+    action: 'return', kind: 'coordination', source: 'coordinator', independentQa: false, verdict: 'coordination_return', superseded: true });
 });
 
 /** 本切片以真实 SDK 客户端经云电脑回环 HTTP 调用服务；库只连本测试 fork。 */
