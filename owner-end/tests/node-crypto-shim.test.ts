@@ -36,4 +36,6 @@ test('timingSafeEqual 与 Node 行为一致；随机数与 UUID 形状正确；�
   expect(shim.randomUUID()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   expect(() => shim.createHash('md5')).toThrow();
   expect(() => shim.createCipheriv()).toThrow('执行端');
+  expect(() => shim.createPrivateKey()).toThrow('GitHub App');
+  expect(() => shim.createSign()).toThrow('GitHub App');
 });

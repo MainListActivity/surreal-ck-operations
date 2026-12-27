@@ -2,7 +2,8 @@
  * 浏览器构建里替代 `node:crypto`（构建插件把共享核心的 `node:crypto` 导入指向本模块）。
  * 只实现共享核心实际用到的部分，结果与 Node 逐字节一致（见 tests/node-crypto-shim.test.ts）：
  * createHash('sha256')、createHmac('sha256')、timingSafeEqual、randomBytes、randomUUID。
- * AES（createCipheriv/createDecipheriv）只用于项目密钥封存，需要执行端的密钥，浏览器里明确拒绝。
+ * AES（createCipheriv/createDecipheriv）与 GitHub App RS256（createPrivateKey/createSign）
+ * 只在执行端使用；浏览器里导出同名占位并明确拒绝，避免页面构建因缺导出失败。
  */
 import { Buffer } from 'buffer';
 import { hmac } from '@noble/hashes/hmac';
@@ -80,10 +81,20 @@ export function randomUUID(): string {
   return globalThis.crypto.randomUUID();
 }
 
-function unsupported(): never {
+function unsupportedAes(): never {
   throw new Error('项目密钥加解密需要执行端的密钥，老板端页面不支持');
 }
-export const createCipheriv = unsupported;
-export const createDecipheriv = unsupported;
+export const createCipheriv = unsupportedAes;
+export const createDecipheriv = unsupportedAes;
 
-export default { createHash, createHmac, timingSafeEqual, randomBytes, randomUUID, createCipheriv, createDecipheriv };
+/** GitHub App JWT（RS256）只在 VPS Bun / 执行宿主签发；页面构建需要同名导出以免打包失败，调用即拒。 */
+function unsupportedGithubAppJwt(): never {
+  throw new Error('GitHub App 私钥签名需要执行端，老板端页面不支持');
+}
+export const createPrivateKey = unsupportedGithubAppJwt;
+export const createSign = unsupportedGithubAppJwt;
+
+export default {
+  createHash, createHmac, timingSafeEqual, randomBytes, randomUUID,
+  createCipheriv, createDecipheriv, createPrivateKey, createSign,
+};
