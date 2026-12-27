@@ -1,15 +1,16 @@
 {
-  "version": "0.13.146",
-  "title": "coordination_task 展示真实 QA 裁决摘要，协调席可见退回与验收正文",
+  "version": "0.13.147",
+  "title": "单 MCP 三场景 scope、薄路径别名与只读 work_next",
   "changes": [
-    "coordination_task 新增 decisions：从真实 return/accept/owner_approve 审计提取有界脱敏摘要正文、actor/action/at/version/来源与当前/被取代标志。",
-    "协调席返工/补证单独标记为 coordination_return，不冒充独立 QA；历史裁决不改变任务当前状态，无正文返回 unknown。",
-    "沿用既有 redactText 与长度/数量上限，遮蔽私钥、令牌、Bearer、URL 账号口令与 sk- 形状；不新增表、工具或全局模型路由。"
+    "新增 company.self_upgrade、product.iterate、product.ops 三个场景 scope，按 scope 动态裁剪同一 MCP 端点的工具清单；旧 company.work 工具清单与行为保持兼容，Dot/Devin 不受影响。",
+    "新增三个薄路径别名 /api/mcp/self-upgrade、/api/mcp/product-dev、/api/mcp/product-ops，共享同一实现；别名要求令牌自带对应场景 scope，不扩大 OAuth grant。",
+    "新增只读核心工具 work_next：按现有项目/岗位/任务 grant 给出待合并/待验证/QA 退回裁决/ready 冻结验收矩阵的后续提示词，缺事实标 unknown，不抢有效租约或派工锁，不支持 claim。",
+    "scope 与路径只收窄既有授权；principal/providers、项目/岗位/任务/codeProjects 与命令守卫继续执行，不新增运维写权、表或全局路由。"
   ],
   "impact": [
-    "旧 reports、acceptance_evidence、状态、权限与解阻语义保持不变；detail 为只读投影，无写动作。",
-    "不修改审批、租约、派工、验收标准与 schema 迁移；沿用 schema 078 固定既有哈希。"
+    "旧 /api/mcp + company.work 工具清单保持 18 项（含 task_accept 与 coordination_*），work_next 仅在三个场景 scope 下出现；多场景 scope 取交集。",
+    "work_next 需要既有协调/项目 grant；无 grant 返回 idle + project_grant_unknown。claim=true 明确拒绝且不写业务状态；仅沿用既有 ops_audit。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；仅只读投影新增 decisions 字段。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.145；decisions 字段由旧版忽略，任务事实保持不变。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；不修改既有 token grant 或 OAuth UI。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.146；新 scope/别名与 work_next 在旧版不可用，任务事实不变。"
 }

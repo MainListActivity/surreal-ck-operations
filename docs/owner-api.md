@@ -122,3 +122,33 @@
 - `coordination_task`（只读工单与不可变交卷证据）：传 `taskId`，返回授权范围内该任务的进度字段、最近报告（`submit`/`checkpoint`/`block` 审计正文）、`acceptance_evidence` 行（sha、核验、来源、版本）、`decisions`（真实 `return`/`accept`/`owner_approve` 审计的有界脱敏裁决摘要：actor、action、at、version、来源与正文；协调席返工不记为独立 QA，历史裁决不替代当前状态，无正文为 `unknown`）与解阻记录；范围外拒绝。
 本次具体补充与任务状态、阻塞审计引用在同一事务落库；下一棒认领时随交接窗口带给员工，标为“协调席补充”，不冒充老板答复。原审批、独立验收、发布/高影响保护保持不变。#2356 的报告裁决和 #2357 的身份签发、派工/退回工具不在本单冒充实现；完整自主协调闭环由其调用这些领域接口集成。
 验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。
+
+## 单 MCP 三场景 scope、薄路径别名与 work_next（v0.13.147）
+
+同一个公司 MCP 实现（`owner-end/src/mcp.ts`）按令牌 scope 与请求路径动态裁剪工具清单；scope 与路径只收窄既有授权，不授予项目/岗位/任务/代码权，也不扩大 OAuth token grant。原 `/api/mcp` + `company.work` 的工具清单（18 项，含 `task_accept` 与 `coordination_*`）与行为保持向后兼容；`work_next` 仅在三个场景 scope 下出现。所有既有 principal/providers、协调 grant（projects/tasks/roles/codeProjects）、任务绑定/租约与命令守卫继续逐条执行。
+
+| scope | 工具清单（另有配置时才注册的 `docs_*`） | 说明 |
+|---|---|---|
+| `company.work`（旧） | 全部旧工具，不含 `work_next` | 与 v0.13.146 相同；Dot/Devin 不受影响 |
+| `company.self_upgrade` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`company_ops`、`coordination_progress`、`coordination_seat`、`coordination_takeover`、`coordination_unblock`、`coordination_resolutions`、`coordination_create`、`coordination_dispatch`、`coordination_return`、`coordination_task`、`docs_search`、`docs_get`、`docs_put` | 仅既有 sck_company 协调 grant 内生效；不含 Dot 专用 `task_accept` |
+| `product.iterate` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`docs_search`、`docs_get`、`docs_put` | 仅已授权产品项目；不含 `company_ops` 与 `coordination_*`，不会自动获得 sck_company 自升级/协调权 |
+| `product.ops` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`company_ops`、`docs_search`、`docs_get` | 最小安全只读集合；无任务写结论、无 `docs_put`、无 `coordination_*`，不新增运维写权（`company_ops` 仍限既有 `MCP_OPS_ALLOW` 只读白名单） |
+
+组合与路径规则（保守）：
+- 令牌带多个场景 scope 时，生效工具 = 各场景工具集的**交集**，不并集扩权；旧 `company.work` 不扩大场景工具集。未知 scope 名忽略；没有任何受支持 scope 的令牌仍 401。
+- 三个薄路径别名共享同一实现与同一 OAuth 资源标识（令牌 `aud` 仍是 `<origin>/api/mcp`，不是新资源）：
+  `/api/mcp/self-upgrade` → `company.self_upgrade`，`/api/mcp/product-dev` → `product.iterate`，`/api/mcp/product-ops` → `product.ops`。
+  别名要求令牌自身携带对应场景 scope，否则 403（`company.work` 令牌不能借别名扩权）；scope 与路径不匹配一律 403。
+- `tools/list` 只列出裁剪后的工具；直接 `tools/call` 未列出的工具由 SDK 拒绝，guard 再按允许集合二次校验（不只隐藏 UI）。
+
+`work_next`（唯一新增核心工具，默认只读）：
+- 入参仅可选 `claim`（布尔，默认 `false`）。按当前主体既有协调/项目 grant 的 `projects`/`tasks`/`roles` 计算真实后续步骤；无启用 grant 返回 `status: "idle"`、`unknowns: ["project_grant_unknown"]`，不查询任务、不凭 provider 猜项目。
+- 稳定优先级：`merge_pending`（state=done、代码工单、当前版本独立 QA 通过，合并状态 `unknown`，服务端无合并事实）→ `verification_pending`（state=review）→ `qa_return_adjudication`（state=ready 且最新 current 裁决为 QA 退回，非协调席返工）→ `ready_task`（state=ready 队列）。同级按 taskId 升序。
+- 每项带：`decisions`（复用 `coordinationDecisionsOf` 的有界脱敏正文、来源/是否独立 QA/current/superseded/textStatus）、`evidence`（`acceptance_evidence` 当前/历史按 attempt 与 head 判定，分列计数与有界行）、`acceptanceMatrix`（对 ready/在途任务复用既有 `acceptanceMatrix` 冻结验收索引；缺 `acceptance_criteria` 与 `acceptance_text` 时标 `unknown`，不凭空生成）与 `prompt`（真实后续可执行提示词，正文先脱敏截断）。
+- 持有有效员工租约（`current_employee` 且 `lease_expires_at > now`）或 `dispatch_attempt` 在途锁的任务不进入 `next/queue`，只在 `excluded` 标明原因；不访问 grant 之外的项目/岗位/任务。
+- 相同快照重复读取只做 SELECT，不写任务/租约/claim/审计业务状态（沿用现有每调用 `ops_audit` 审计）。
+- `claim` 本轮明确不支持：缺少可复用的原子领取/并发契约；传 `claim: true` 返回 `invalid` 错误且不改任何业务状态。不修改员工租约、调度或 QA approval，不为此新增 schema 或工具。
+
+验证入口：`RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts owner-end/tests/mcp-scopes.fork.test.ts`（真实公司 fork 隔离库 + 合成资料 + 实际 HTTP/MCP 服务）；单测 `cd owner-end && bun test tests/mcp-scopes.test.ts tests/company-mcp.test.ts`。
+
+生产开通最小必要参数（不改 OAuth UI/全局路由、不给自己提权）：由老板用既有 `mcp.principal.set` 登记主体并绑定既有协调 grant（`providers: ["company-coordinator"]`、`coordination: { projects: [...], tasks: [], roles: [...] }`，代码工单再给 `codeProjects` 子集），再以受控发行方给同一 `sub` 的令牌 `scope` 加上对应场景 scope（如 `product.iterate`）；`product.ops` 需既有只读运维授权。`work_next` 的范围完全来自该既有 grant。
