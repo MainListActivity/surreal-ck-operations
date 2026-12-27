@@ -1,5 +1,6 @@
 /**
  * v0.13.150 repo_access MCP 工具：场景发现/直调守卫 + 授权与签发（合成客户端，不触网）。
+ * 自备 installNodeHost：owner-end 无根 bunfig preload，须与 VPS Bun 入口同路径。
  */
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -12,7 +13,10 @@ import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
 import { REPO_ACCESS_PERMISSIONS } from '../../src/github-app-access.ts';
 import { GITHUB_APP_CONFIG_RECORD, GITHUB_REPO_MAP_RECORD } from '../../src/github-repo-access.ts';
 import { installLandscapeSource } from '../../src/landscape.ts';
+import { installNodeHost } from '../../src/host-node.ts';
 import { MCP_SCOPE_TOOLS } from '../../src/mcp-scopes.ts';
+
+installNodeHost();
 
 const ORIGIN = 'https://company.test.invalid';
 const RESOURCE = `${ORIGIN}/api/mcp`;

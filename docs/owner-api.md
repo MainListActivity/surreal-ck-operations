@@ -169,7 +169,7 @@
 - 仓库白名单 = landscape 中 `project` 绑定且 `status=active` 的确切 `github` slug ∪ 老板 `github.repo_map.set` 追加；调用者自报/通配/组织级/安装级全仓一律拒绝。
 - 签发前置：主体启用、项目 ∈ grant.projects、项目 ∈ codeProjects、App 已配置。向 GitHub 请求 `contents/pull_requests/actions/checks/workflows:write` + `metadata:read`；响应仓库或权限宽于请求 → fail-closed 不交付。
 - 回执含供应商实际 `expires_at`（通常约 1 小时）与 `token`；两小时作业窗口靠再次调用重新签发。审计/日志经 `repoAccessAuditSafe` 剥离 token；私钥只读 600 文件路径，不入库。
-- 生产开通：老板 `github.app.configure` + 确认 landscape/`github.repo_map` + 给主体 `codeProjects`；缺配时工具返回脱敏 `need` 清单。验证：`bun test tests/github-repo-access.test.ts owner-end/tests/mcp-repo-access.test.ts owner-end/tests/mcp-scopes.test.ts`。
+- 生产开通：私钥 PEM 放在 **VPS Bun 老板端**（`owner-end/src/server.ts` 启动时 `installNodeHost`）可读的绝对路径且权限 600（例 `/var/lib/sck/private/github-app.pem`）；CF Worker 无执行宿主，不能读盘。老板 `github.app.configure` 填该路径 + 确认 landscape/`github.repo_map` + 给主体 `codeProjects`；缺配时工具返回脱敏 `need` 清单。验证：根目录 `bun test tests/github-repo-access.test.ts`；`cd owner-end && bun test tests/mcp-repo-access.test.ts tests/mcp-scopes.test.ts`（单测自备 host，不依赖根 preload）。
 
 ## MCP OAuth resource discovery 与一次授权回执（v0.13.148）
 
