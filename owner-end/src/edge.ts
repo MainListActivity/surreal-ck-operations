@@ -36,7 +36,10 @@ function failure(status: 502 | 503): Response {
 export function createEdgeHandler(fetchBackend: EdgeFetch = request => fetch(request)) {
   return async (request: Request, env: EdgeEnv): Promise<Response> => {
     const incoming = new URL(request.url);
-    if (incoming.pathname !== '/api' && !incoming.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    const api = incoming.pathname === '/api' || incoming.pathname.startsWith('/api/');
+    const oauthMetadata = incoming.pathname === '/.well-known/oauth-protected-resource' ||
+      incoming.pathname.startsWith('/.well-known/oauth-protected-resource/');
+    if (!api && !oauthMetadata) return env.ASSETS.fetch(request);
 
     const backend = backendUrl(env.OWNER_BACKEND_ORIGIN, incoming);
     const key = env.OWNER_PROXY_KEY;

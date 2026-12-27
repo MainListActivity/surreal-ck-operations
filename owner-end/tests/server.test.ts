@@ -64,6 +64,20 @@ test('真实 HTTP：健康检查只有发布状态，非法路径及错误代理
   } finally { await backend.stop(); }
 });
 
+test('真实 HTTP：OAuth metadata 标准路径需代理密钥并原样交给业务；其它非 API 路径仍 404', async () => {
+  const seen: string[] = [];
+  const backend = createOwnerServer({ env: env(), publicOrigin, proxyKey, port: 0,
+    fetch: async request => { seen.push(request.url); return Response.json({ ok: true }); } });
+  try {
+    const path = '/.well-known/oauth-protected-resource/api/mcp/self-upgrade';
+    expect((await fetch(new URL(path, backend.server.url))).status).toBe(403);
+    const response = await fetch(new URL(path, backend.server.url), { headers });
+    expect(response.status).toBe(200);
+    expect(seen.at(-1)).toBe(publicOrigin + path);
+    expect((await fetch(new URL('/.well-known/other', backend.server.url), { headers })).status).toBe(404);
+  } finally { await backend.stop(); }
+});
+
 test('真实 HTTP：固定公网 URL，保留登录与 Origin，内部密钥和伪造转发头不进入业务', async () => {
   const backend = createOwnerServer({ env: env(), publicOrigin, proxyKey, port: 0,
     fetch: async request => {

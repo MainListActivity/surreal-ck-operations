@@ -16,7 +16,8 @@ import { readConfig, type Env } from './env.ts';
 import { failureOf } from './errors.ts';
 import { runScheduled } from './cron.ts';
 import { handleCompanyMcp, mcpResourceOf } from './mcp.ts';
-import { MCP_PATH_ALIASES } from '../../src/mcp-scopes.ts';
+import { handleMcpAuthorization } from './mcp-authorization.ts';
+import { MCP_CANONICAL_PATH, MCP_PATH_ALIASES, mcpResourceForPath } from '../../src/mcp-scopes.ts';
 import { docsRuntimeOf } from './knowledge/docs-runtime.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -112,27 +113,80 @@ app.post('/api/cmd', (c) => respond(async () => {
 
 app.on(['POST', 'OPTIONS'], '/api/feedback/:project', c => feedbackEndpoint(c.req.raw, c.env, c.req.param('project')));
 
-/** 公司 MCP 的受保护资源元数据（无需登录）：MCP 客户端据此找授权服务器。 */
+/** 受保护资源元数据（无需登录）：规范端点保持既有 JSON 原样；别名各自宣告独立资源与单一场景 scope。 */
+function protectedResourceMetadata(resource: string, issuer: string): Record<string, unknown> {
+  const aliasScope = MCP_PATH_ALIASES[new URL(resource).pathname];
+  if (aliasScope === undefined) {
+    return {
+      resource,
+      authorization_servers: [issuer],
+      scopes_supported: ['openid', 'company.work'],
+      bearer_methods_supported: ['header'],
+    };
+  }
+  return {
+    resource,
+    issuer,
+    authorization_servers: [issuer],
+    scopes_supported: [aliasScope],
+    bearer_methods_supported: ['header'],
+  };
+}
+
+
+/** 规范端点既有元数据地址（保持原样）。 */
 app.get('/api/mcp/.well-known/oauth-protected-resource', (c) => {
   try {
     const cfg = readConfig(c.env);
-    const resource = mcpResourceOf(c.req.url);
-    return json(200, {
-      resource,
-      authorization_servers: [cfg.idp.issuer],
-      scopes_supported: ['openid', 'company.work'],
-      bearer_methods_supported: ['header'],
-    });
+    const origin = new URL(c.req.url).origin;
+    return json(200, protectedResourceMetadata(mcpResourceForPath(origin, MCP_CANONICAL_PATH), cfg.idp.issuer));
   } catch (error) {
     return failed(error);
   }
 });
+
+/** RFC 9728 标准路径插入：规范端点与三别名各自可访问（别名 URI 由 401 WWW-Authenticate 宣告）。 */
+app.get(`/.well-known/oauth-protected-resource${MCP_CANONICAL_PATH}`, (c) => {
+  try {
+    const cfg = readConfig(c.env);
+    const origin = new URL(c.req.url).origin;
+    return json(200, protectedResourceMetadata(mcpResourceForPath(origin, MCP_CANONICAL_PATH), cfg.idp.issuer));
+  } catch (error) {
+    return failed(error);
+  }
+});
+for (const alias of Object.keys(MCP_PATH_ALIASES)) {
+  const originOf = (url: string) => new URL(url).origin;
+  app.get(`/.well-known/oauth-protected-resource${alias}`, (c) => {
+    try {
+      const cfg = readConfig(c.env);
+      return json(200, protectedResourceMetadata(`${originOf(c.req.url)}${alias}`, cfg.idp.issuer));
+    } catch (error) { return failed(error); }
+  });
+  // 兼容嵌套写法（非标准，仅作可达性补充；不对外宣告）。
+  app.get(`${alias}/.well-known/oauth-protected-resource`, (c) => {
+    try {
+      const cfg = readConfig(c.env);
+      return json(200, protectedResourceMetadata(`${originOf(c.req.url)}${alias}`, cfg.idp.issuer));
+    } catch (error) { return failed(error); }
+  });
+}
 
 /** 公司 MCP 端点：MCP 令牌验签 + 无状态 SDK 传输；工具内做主体登记与任务绑定。 */
 app.all('/api/mcp', async (c) => {
   try {
     const cfg = readConfig(c.env);
     return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+  } catch (error) {
+    return failed(error);
+  }
+});
+
+/** 一次授权回执后端合同：可信签名回执登记主体与范围；无回执 pending；不新增权限工具。 */
+app.post('/api/mcp/authorization', async (c) => {
+  try {
+    const cfg = readConfig(c.env);
+    return await handleMcpAuthorization(c.req.raw, { cfg, sessions: sessionsOf(cfg) });
   } catch (error) {
     return failed(error);
   }
@@ -169,7 +223,10 @@ async function runCron(env: Env, cron: string): Promise<void> {
 export default {
   fetch(request: Request, env: Env): Response | Promise<Response> {
     const { pathname } = new URL(request.url);
-    return pathname === '/api' || pathname.startsWith('/api/') ? app.fetch(request, env) : env.ASSETS.fetch(request);
+    const api = pathname === '/api' || pathname.startsWith('/api/');
+    const oauthMetadata = pathname === '/.well-known/oauth-protected-resource' ||
+      pathname.startsWith('/.well-known/oauth-protected-resource/');
+    return api || oauthMetadata ? app.fetch(request, env) : env.ASSETS.fetch(request);
   },
   scheduled(event: ScheduledEvent, env: Env, context: WaitContext): void {
     context.waitUntil(runCron(env, event.cron));

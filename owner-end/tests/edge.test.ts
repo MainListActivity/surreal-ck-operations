@@ -44,6 +44,22 @@ test('固定前缀保留 API 路径及编码查询，保留方法并禁用自动
   }
 });
 
+test('OAuth 受保护资源标准 metadata 路径转发到后端；其它 well-known 仍走静态资源', async () => {
+  const seen: Request[] = [];
+  const handle = createEdgeHandler(async req => { seen.push(req); return new Response('metadata'); });
+  for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/api/mcp/product-dev']) {
+    const response = await handle(request(path), env());
+    expect(response.status).toBe(200);
+    expect(seen.at(-1)!.url).toBe(BACKEND + path);
+    expect(seen.at(-1)!.headers.get('x-company-proxy-key')).toBe(KEY);
+  }
+  const asset = new Response('asset');
+  const staticHandle = createEdgeHandler(async () => new Response('backend'));
+  const config = env({ ASSETS: { fetch: async () => asset } });
+  expect(await staticHandle(request('/.well-known/security.txt'), config)).toBe(asset);
+  expect(await staticHandle(request('/.well-known/oauth-protected-resourcex'), config)).toBe(asset);
+});
+
 test('覆盖代理密钥和可信 IP，移除转发旁路头，保留业务 Bearer 与真实 Origin', async () => {
   let received: Request | undefined;
   const handle = createEdgeHandler(async req => { received = req; return new Response(); });

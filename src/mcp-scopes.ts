@@ -30,6 +30,44 @@ export const MCP_PATH_ALIASES: Readonly<Record<string, McpScenarioScope>> = {
   '/api/mcp/product-ops': 'product.ops',
 };
 
+/** 规范端点路径（旧 company.work 与场景 scope 共用）。 */
+export const MCP_CANONICAL_PATH = '/api/mcp';
+
+/** 某路径对应的受保护资源标识：别名是独立资源（独立 aud），规范端点仍是 <origin>/api/mcp。 */
+export function mcpResourceForPath(origin: string, pathname: string): string {
+  return `${origin}${MCP_PATH_ALIASES[pathname] !== undefined ? pathname : MCP_CANONICAL_PATH}`;
+}
+
+/** 本 origin 下全部受支持的 MCP 资源标识（规范端点 + 三别名）；用于精确 aud 白名单。 */
+export function mcpSupportedResources(origin: string): string[] {
+  return [mcpResourceForPath(origin, MCP_CANONICAL_PATH), ...Object.keys(MCP_PATH_ALIASES).map((path) => `${origin}${path}`)];
+}
+
+/** 资源标识是否恰为本 origin 下的受支持 MCP 资源；返回对应路径与别名场景（规范端点无 pathScope）。 */
+export function mcpResourceBinding(resource: string, origin?: string): { path: string; pathScope?: McpScenarioScope } | undefined {
+  let url: URL;
+  try { url = new URL(resource); } catch { return undefined; }
+  if (origin !== undefined && url.origin !== origin) return undefined;
+  if (url.search || url.hash || url.username || url.password) return undefined;
+  if (url.pathname === MCP_CANONICAL_PATH) return { path: MCP_CANONICAL_PATH };
+  const pathScope = MCP_PATH_ALIASES[url.pathname];
+  return pathScope === undefined ? undefined : { path: url.pathname, pathScope };
+}
+
+/**
+ * 受保护资源元数据地址：
+ * - 规范端点沿用既有契约 `${origin}/api/mcp/.well-known/oauth-protected-resource`（保持原样）；
+ * - 别名按 RFC 9728 路径插入标准 `${origin}/.well-known/oauth-protected-resource/api/mcp/<alias>`。
+ */
+export function mcpMetadataUrlOf(resource: string): string {
+  const binding = mcpResourceBinding(resource);
+  if (!binding) throw new Error('不是受支持的 MCP 资源标识');
+  const origin = new URL(resource).origin;
+  return binding.pathScope === undefined
+    ? `${origin}/api/mcp/.well-known/oauth-protected-resource`
+    : `${origin}/.well-known/oauth-protected-resource${binding.path}`;
+}
+
 /** 所有三个场景都有的只读核心工具（work_next 为 v0.13.147 唯一新增工具）。 */
 const CORE_READ = ['work_next', 'task_current', 'task_context', 'company_landscape', 'company_job'] as const;
 /** 执行/复核阶段的写结论工具（仍受任务绑定、租约与命令守卫约束）。 */

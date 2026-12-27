@@ -23,7 +23,7 @@ import { acceptanceMatrix } from '../../src/dispatcher/acceptance-matrix.ts';
 import { coordinationDecisionsOf } from '../../src/coordination-decisions.ts';
 import { coordinationRecord, type CoordinationGrant } from '../../src/coordination.ts';
 import { isoDateTimeOf } from '../../src/iso-time.ts';
-import { MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows, resolveMcpAccess, type McpAccess } from '../../src/mcp-scopes.ts';
+import { MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows, mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, type McpAccess } from '../../src/mcp-scopes.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
 import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
 import { documentAudit, documentAuditName } from './docs-audit.ts';
@@ -72,6 +72,10 @@ export async function verifyMcpToken(
   } catch {
     throw new CompanyError('unauthorized', '令牌无效或已过期');
   }
+  // 只承认本资源精确的单值 audience；不接受数组或多受众令牌（别名与规范端点各自独立）。
+  if (typeof payload.aud !== 'string' || payload.aud !== resource) {
+    throw new CompanyError('unauthorized', '令牌受众与受保护资源不匹配');
+  }
   if (typeof payload.sub !== 'string' || payload.sub.length === 0) {
     throw new CompanyError('unauthorized', '令牌缺少主体声明');
   }
@@ -101,22 +105,20 @@ export interface McpDeps {
   fetch?: typeof fetch;
 }
 
-/** 本请求的 MCP 受保护资源标识：公开 origin 下的 /api/mcp。 */
+/** 本请求的 MCP 受保护资源标识：规范端点 <origin>/api/mcp，薄别名 <origin>/api/mcp/<alias>。 */
 export function mcpResourceOf(requestUrl: string): string {
-  return `${new URL(requestUrl).origin}/api/mcp`;
+  const url = new URL(requestUrl);
+  return mcpResourceForPath(url.origin, url.pathname);
 }
 
-const metadataUrlOf = (resource: string): string =>
-  `${new URL(resource).origin}/api/mcp/.well-known/oauth-protected-resource`;
-
-const unauthorized = (resource: string): Response => Response.json(
+export const unauthorized = (resource: string): Response => Response.json(
   { error: { code: 'unauthorized', message: '需要有效的公司 MCP 令牌' } },
   {
     status: 401,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
-      'www-authenticate': `Bearer resource_metadata="${metadataUrlOf(resource)}"`,
+      'www-authenticate': `Bearer resource_metadata="${mcpMetadataUrlOf(resource)}"`,
     },
   },
 );
@@ -1133,9 +1135,19 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
     access = resolveMcpAccess(token.scopes, new URL(request.url).pathname);
   } catch (error) {
     if (error instanceof McpScopeError) {
+      const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+      if (error.status === 403) {
+        const binding = new URL(request.url).pathname;
+        if (binding !== '/api/mcp' && binding.startsWith('/api/mcp/')) {
+          const scope = binding === '/api/mcp/self-upgrade' ? 'company.self_upgrade'
+            : binding === '/api/mcp/product-dev' ? 'product.iterate' : binding === '/api/mcp/product-ops' ? 'product.ops' : undefined;
+          if (scope) headers['www-authenticate'] =
+            `Bearer error="insufficient_scope", scope="${scope}", resource_metadata="${mcpMetadataUrlOf(resource)}"`;
+        }
+      }
       return Response.json(
         { error: { code: error.status === 401 ? 'unauthorized' : 'forbidden', message: error.message } },
-        { status: error.status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
+        { status: error.status, headers },
       );
     }
     throw error;

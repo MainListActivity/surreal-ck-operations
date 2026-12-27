@@ -1,16 +1,18 @@
 {
-  "version": "0.13.147",
-  "title": "单 MCP 三场景 scope、薄路径别名与只读 work_next",
+  "version": "0.13.148",
+  "title": "MCP 三别名 OAuth resource discovery 与可信授权回执后端合同",
   "changes": [
-    "新增 company.self_upgrade、product.iterate、product.ops 三个场景 scope，按 scope 动态裁剪同一 MCP 端点的工具清单；旧 company.work 工具清单与行为保持兼容，Dot/Devin 不受影响。",
-    "新增三个薄路径别名 /api/mcp/self-upgrade、/api/mcp/product-dev、/api/mcp/product-ops，共享同一实现；别名要求令牌自带对应场景 scope，不扩大 OAuth grant。",
-    "新增只读核心工具 work_next：按现有项目/岗位/任务 grant 给出待合并/待验证/QA 退回裁决/ready 冻结验收矩阵的后续提示词，缺事实标 unknown，不抢有效租约或派工锁，不支持 claim。",
-    "scope 与路径只收窄既有授权；principal/providers、项目/岗位/任务/codeProjects 与命令守卫继续执行，不新增运维写权、表或全局路由。"
+    "三个 MCP 路径别名各自宣告独立受保护资源与 RFC 9728 metadata（/.well-known/oauth-protected-resource/api/mcp/<alias>），scopes_supported 为对应场景 scope 精确单值；未鉴权 401 的 resource_metadata 指向各自可访问 metadata。",
+    "令牌 audience 精确校验：规范端点仍只接受单值 <origin>/api/mcp，别名只接受单值 <origin>/api/mcp/<alias>；不接受多受众或跨资源令牌，旧 company.work 令牌不能借别名扩权。",
+    "新增 POST /api/mcp/authorization：校验现有访问令牌与同一可信发行方签名的项目授权回执（绑定 iss/aud/sub/client_id/scope/exp/nbf/jti/approved_by/approval_ref 与显式范围），原子登记主体与协调 grant；无回执返回 pending 不写入。",
+    "硬锁优先：已停用/撤销主体或 grant 不被新回执登记、覆盖或复活；既有启用登记不重复授权、不扩大范围；回执重放/并发/跨主体/跨 client/过期/假签名/自报项目/范围扩大一律拒绝；不自动赋 owner/admin/codeProjects 或额外运维写权。",
+    "规范 /api/mcp 既有 metadata、company.work 工具清单与存量令牌/授权保持原样；沿用 schema 078，无新增表、迁移或工具；补充外部 ma_hono 最小配置与待确认合同文档。"
   ],
   "impact": [
-    "旧 /api/mcp + company.work 工具清单保持 18 项（含 task_accept 与 coordination_*），work_next 仅在三个场景 scope 下出现；多场景 scope 取交集。",
-    "work_next 需要既有协调/项目 grant；无 grant 返回 idle + project_grant_unknown。claim=true 明确拒绝且不写业务状态；仅沿用既有 ops_audit。"
+    "三个别名由共享规范 aud 改为各自独立精确 aud；别名客户端需按 alias discovery 的 resource 申请令牌，规范端点与旧 company.work 连接不受影响。",
+    "一次授权回执只能在全新主体且无既有 grant 时自动登记；既有登记、停用/撤权记录与有限 grant 原范围保持不变；无回执 pending，不返回有效授权。",
+    "外部 ma_hono 多资源配置、scope allowlist、项目选择来源与回执签发尚未实施，真实新 scope/回执签发与生产部署后 alias metadata/401 明确待验。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；不修改既有 token grant 或 OAuth UI。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.146；新 scope/别名与 work_next 在旧版不可用，任务事实不变。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；不改写既有 principal、grant、令牌或 OAuth 客户端配置。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.147；新 alias 独立 aud、discovery metadata 与 /api/mcp/authorization 在旧版不可用，既有主体/授权事实不变。"
 }
