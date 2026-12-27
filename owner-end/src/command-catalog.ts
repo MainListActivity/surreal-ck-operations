@@ -71,6 +71,12 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
   c('mcp.grant.list', '员工与权限', '列出 MCP 授权（脱敏 ID/前缀、范围、时效、状态；不含完整地址）', '无', { readOnly: true }),
   c('mcp.grant.revoke', '员工与权限', '按非秘密 ID 撤销 MCP 授权；旧会话与新连接立即 401', 'id', { risk: 'high' }),
   c('mcp.budget.set', '员工与权限', '设置某任务的 company_ops 次数预算覆盖（{ <tool>: 0..20 }，空对象清除）', 'taskId, budget', { risk: 'high' }),
+  c('github.app.configure', '员工与权限', '配置 GitHub App（App ID、Installation ID、私钥绝对路径；私钥正文不入库，文件须 600）', 'appId, installationId, privateKeyFile', { risk: 'high' }),
+  c('github.app.status', '员工与权限', '查看 GitHub App 配置状态（不含私钥；列出待配置项）', '无', { readOnly: true }),
+  c('github.app.clear', '员工与权限', '清除 GitHub App 配置（不删除私钥文件）', '无', { risk: 'high' }),
+  c('github.repo_map.set', '员工与权限', '为项目设置追加的确切 GitHub 仓库白名单（owner/repo；空数组清除该项目追加；禁止通配/组织级）', 'project, repositories', { risk: 'high' }),
+  c('github.repo_map.get', '员工与权限', '读取项目已批准仓库（landscape ∪ 追加映射）；不带 project 时只看映射表', 'project?', { readOnly: true }),
+  c('github.repo_map.clear', '员工与权限', '清除项目追加映射或整表；landscape 绑定不受影响', 'project?', { risk: 'high' }),
   c('owner.settings.get', '翻译', '老板设置：常用语言', '无', { readOnly: true }),
   c('owner.settings.set', '翻译', '设置老板常用语言（员工回报译成这种语言）', 'lang'),
 

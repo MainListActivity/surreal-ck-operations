@@ -84,19 +84,24 @@ const COORDINATION = [
   'coordination_progress', 'coordination_seat', 'coordination_takeover', 'coordination_unblock',
   'coordination_resolutions', 'coordination_create', 'coordination_dispatch', 'coordination_return', 'coordination_task',
 ] as const;
+/**
+ * v0.13.150：项目限定 GitHub App 短期安装凭据签发。
+ * 仅 company.self_upgrade / product.iterate；不进 product.ops，不进旧 company.work。
+ */
+const REPO_ACCESS = ['repo_access'] as const;
 
 /**
  * 实际 Scope → 工具清单矩阵（注册与直接调用都按此校验）：
- * - company.self_upgrade：核心只读 + 任务结论写工具 + 只读运维白名单 + 协调席领域工具 + 文档读写。
+ * - company.self_upgrade：核心只读 + 任务结论写工具 + 只读运维白名单 + 协调席领域工具 + 文档读写 + repo_access。
  *   不包含 Dot 专用的 task_accept；仅既有 sck_company 协调 grant 内生效（grant 之外一律拒绝）。
- * - product.iterate：核心只读 + 任务结论写工具 + 文档读写；不含 company_ops 与 coordination_*，
+ * - product.iterate：核心只读 + 任务结论写工具 + 文档读写 + repo_access；不含 company_ops 与 coordination_*，
  *   因此不会自动获得 sck_company 自升级/协调权；只在已授权产品项目内生效。
  * - product.ops：核心只读 + 只读运维白名单 + 文档只读；最小安全只读集合，无任务写结论、无 docs_put、
- *   无 coordination_*，不新增任何运维写权；只在既有产品运维授权（既有 grant/任务绑定）内生效。
+ *   无 coordination_*、无 repo_access，不新增任何运维写权；只在既有产品运维授权（既有 grant/任务绑定）内生效。
  */
 export const MCP_SCOPE_TOOLS: Readonly<Record<McpScenarioScope, readonly string[]>> = {
-  'company.self_upgrade': [...CORE_READ, ...TASK_WRITE, ...OPS, ...COORDINATION, ...DOCS_READ, ...DOCS_WRITE],
-  'product.iterate': [...CORE_READ, ...TASK_WRITE, ...DOCS_READ, ...DOCS_WRITE],
+  'company.self_upgrade': [...CORE_READ, ...TASK_WRITE, ...OPS, ...COORDINATION, ...DOCS_READ, ...DOCS_WRITE, ...REPO_ACCESS],
+  'product.iterate': [...CORE_READ, ...TASK_WRITE, ...DOCS_READ, ...DOCS_WRITE, ...REPO_ACCESS],
   'product.ops': [...CORE_READ, ...OPS, ...DOCS_READ],
 };
 

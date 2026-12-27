@@ -1,4 +1,5 @@
 import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
+import { installNodeHost } from '../../src/host-node.ts';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { version } from '../../package.json';
@@ -101,6 +102,9 @@ export function createOwnerServer(options: OwnerServerOptions) {
 }
 
 if (import.meta.main) {
+  // Bun 业务入口才装执行宿主；勿把 host-node 静态拉进 Worker 图（worker.ts）。
+  // github.app.configure / MCP repo_access 读 600 私钥依赖此宿主。
+  installNodeHost();
   installPrivateLandscapeReader();
   try {
     const backend = createOwnerServer({

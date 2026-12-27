@@ -35,6 +35,10 @@ import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
 import { mcpGrantIssue, mcpGrantList, mcpGrantRevoke } from './mcp-grants.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
+import {
+  githubAppClear, githubAppConfigure, githubAppStatus,
+  githubRepoMapClear, githubRepoMapGet, githubRepoMapSet,
+} from './github-repo-access.ts';
 import { observationRecordId } from './landscape-report.ts';
 import { parseCoordinationGrant, parseOwnerProjects, readCoordinationResolutions, readCoordinationSeats, readCoordinationSnapshot } from './coordination.ts';
 import type { NodeSteward } from './steward/steward.ts';
@@ -408,6 +412,14 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.grant.list': return mcpGrantList(db);
     case 'mcp.grant.revoke': return mcpGrantRevoke(db, input, a);
     case 'mcp.budget.set': return mcpBudgetSet(db, input);
+
+    // ---- GitHub App repo_access 配置（v0.13.150；老板专属；私钥只存路径） ----
+    case 'github.app.configure': return githubAppConfigure(db, input, a);
+    case 'github.app.status': return githubAppStatus(db);
+    case 'github.app.clear': return githubAppClear(db, a);
+    case 'github.repo_map.set': return githubRepoMapSet(db, input, a);
+    case 'github.repo_map.get': return githubRepoMapGet(db, input);
+    case 'github.repo_map.clear': return githubRepoMapClear(db, input, a);
 
     // ---- 故障恢复授权 ----
     // 给一条已耗尽的恢复预算授权一次新窗口。授权只记下决定，预算不动：窗口在员工的下一次真实尝试消费授权时才开始。
