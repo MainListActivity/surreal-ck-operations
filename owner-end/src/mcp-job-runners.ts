@@ -1,0 +1,127 @@
+/**
+ * VPS Bun 入口注入的 MCP 执行器：经 ops_job 把固定动作交给 Mac 原生执行端。
+ *
+ * Worker / 未 install 时 McpDeps 不带 runner → 工具 fail-closed（not_configured）。
+ * 本模块只依赖 jobs 与契约解析，不引入 broker/origin/child_process。
+ */
+import type { Surreal } from 'surrealdb';
+import { CompanyError } from '../../src/core-errors.ts';
+import {
+  MCP_CLOUD_DIAGNOSE_JOB,
+  MCP_VERIFY_AUTH_JOB,
+  mcpBoundJobResultAuditSafe,
+} from '../../src/mcp-bound-jobs.ts';
+import type { CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
+import { enqueueJob, scrubJobResult, waitForJob, jobFailure, JOB_WAIT_MS } from './jobs.ts';
+
+export interface McpJobRunnerDeps {
+  /** 每次调用取网关库会话（与 MCP 请求同源）。 */
+  db: () => Promise<Surreal>;
+  waitMs?: number;
+  now?: () => Date;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new CompanyError('upstream_error', '执行端返回结果形态异常', true);
+  }
+  return value as Record<string, unknown>;
+}
+
+async function runBoundJob(
+  deps: McpJobRunnerDeps,
+  command: string,
+  input: Record<string, unknown>,
+  subject: string,
+): Promise<{ jobId: string; result: unknown }> {
+  const db = await deps.db();
+  const jobId = await enqueueJob(db, {
+    command,
+    input,
+    actorKind: 'agent',
+    actor: `mcp:${subject}`.slice(0, 200),
+  }, deps.now?.());
+  const outcome = await waitForJob(db, jobId, deps.waitMs ?? JOB_WAIT_MS);
+  if (outcome.state === 'pending') {
+    throw new CompanyError('temporarily_unavailable', '执行端未在时限内完成 MCP 绑定作业', true, {
+      need: ['native-runner', command],
+    });
+  }
+  if (outcome.state === 'error') throw jobFailure(outcome);
+  return { jobId, result: outcome.result };
+}
+
+/** 构造可注入 McpDeps 的一对真实执行器。 */
+export function createMcpJobRunners(deps: McpJobRunnerDeps): {
+  verifyAuthTicket: VerifyAuthTicketRunner;
+  cloudDiagnose: CloudDiagnoseRunner;
+} {
+  return {
+    verifyAuthTicket: {
+      async issue(input) {
+        // expiresAt：短效作业授权窗（默认 2 分钟），执行端交付前再核 grant。
+        const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();
+        const { jobId, result } = await runBoundJob(deps, MCP_VERIFY_AUTH_JOB, {
+          subject: input.subject,
+          projects: [input.project],
+          roles: [...input.roles],
+          expiresAt,
+          project: input.project,
+          alias: input.alias,
+          ...(input.env ? { env: input.env } : {}),
+        }, input.subject);
+        const row = asRecord(result);
+        const ticket = row.ticket;
+        const username = row.username;
+        const exp = row.expiresAt;
+        const env = row.env;
+        if (typeof ticket !== 'string' || !ticket) {
+          throw new CompanyError('forbidden', '签发结果缺少合法票据，拒绝交付');
+        }
+        if (typeof username !== 'string' || !username) {
+          throw new CompanyError('forbidden', '签发结果缺少 username，拒绝交付');
+        }
+        if (typeof exp !== 'string' || !exp) {
+          throw new CompanyError('forbidden', '签发结果缺少 expiresAt，拒绝交付');
+        }
+        // 同步取回后立即剥除作业中的明文票据。
+        const db = await deps.db();
+        await scrubJobResult(db, jobId, mcpBoundJobResultAuditSafe(MCP_VERIFY_AUTH_JOB, row));
+        return {
+          env: typeof env === 'string' && env ? env : (input.env ?? 'production'),
+          username,
+          expiresAt: exp,
+          ticket,
+          ...(row.accountResult === 'created' || row.accountResult === 'repaired' || row.accountResult === 'exists'
+            ? { accountResult: row.accountResult }
+            : {}),
+          ...(typeof row.limitations === 'string' ? { limitations: row.limitations } : {}),
+          ...(typeof row.renewal === 'string' ? { renewal: row.renewal } : {}),
+        };
+      },
+    },
+    cloudDiagnose: {
+      async run(input) {
+        const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();
+        const { result } = await runBoundJob(deps, MCP_CLOUD_DIAGNOSE_JOB, {
+          subject: input.subject,
+          projects: [input.project],
+          roles: [...input.roles],
+          expiresAt,
+          project: input.project,
+          action: input.action,
+          opsTool: input.opsTool,
+          args: input.args,
+          ...(input.env ? { env: input.env } : {}),
+        }, input.subject);
+        const row = asRecord(result);
+        return {
+          env: typeof row.env === 'string' && row.env ? row.env : (input.env ?? 'production'),
+          summary: row.summary ?? row,
+          status: row.status === 'unknown' ? 'unknown' : 'ok',
+        };
+      },
+    },
+  };
+}

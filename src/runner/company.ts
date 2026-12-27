@@ -414,6 +414,11 @@ export function company(): Promise<Company> {
       },
       opsCall: async job => sidecar.runCloudOps({ employee: await employeeOf(job.actor), taskId: job.task, tool: job.tool, args: job.args }),
       runnerOnly: job => ownerApi({ db, core: core as never, owner, workforce, messages, opsRepo, steward }, { ...job.input, command: job.command }, "runner"),
+      // v0.13.153：MCP 绑定作业由 OpsBroker.mcpBoundCall 承接，不伪造员工租约。
+      mcpBound: async job => {
+        const { executeMcpBoundJob } = await import("../mcp-bound-exec.ts");
+        return executeMcpBoundJob(job.command, job.input, { db: db.db, ops });
+      },
       hostExec: input => hostExec(input, { keyPath: join(serviceHome(), "private", "cloud", "sck-agent-ed25519") }),
       log: message => console.log(message),
     }) : undefined;

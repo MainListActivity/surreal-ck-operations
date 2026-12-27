@@ -478,6 +478,90 @@ export class OpsBroker {
     }
   }
 
+  /**
+   * MCP 绑定调用（v0.13.153）：无员工租约，项目/岗位由调用方（已核验的作业绑定）提供。
+   * 仅允许固定只读诊断与合成账号 ensure+login；login 直接返回 accessToken 作 ticket，不写入 SessionStore。
+   * 不走故障预算租约账本（无真实 task），审计失败不阻断成功结果。
+   */
+  async mcpBoundCall(input: {
+    project: string;
+    env?: string;
+    role: Role;
+    subject: string;
+    tool: string;
+    args: Args;
+    /** verify_auth：先 ensure 再 login。 */
+    ensureFirst?: boolean;
+  }): Promise<unknown> {
+    const allowed = new Set([
+      'ops_account_ensure', 'ops_login',
+      'ops_origin_status', 'ops_origin_health', 'ops_origin_logs', 'ops_origin_backup_summary',
+      'ops_release_diagnose', 'ops_health',
+    ]);
+    if (!allowed.has(input.tool)) throw invalid(`mcp bound tool not allowed: ${input.tool}`);
+    const scope: OpsScope = {
+      actor: {
+        employeeId: `mcp:${input.subject}`.slice(0, 200),
+        role: input.role,
+        capabilities: ['execute'],
+      },
+      taskId: `mcp-bound:${input.project}`.slice(0, 200),
+      project: input.project,
+      leaseFence: 0,
+    };
+    const ctx = await this.context(scope, input.env);
+    // 合成账号登录：ensure（可选）+ passwordLogin，票据=accessToken，不进 SessionStore。
+    if (input.tool === 'ops_login') {
+      const alias = canonicalAlias(input.args.alias);
+      const username = accountUsername(alias, ctx.cfg.accounts.prefix);
+      let ensured: EnsureAccountResult['result'] | undefined;
+      let password = await this.sealedPassword(ctx, alias);
+      if (input.ensureFirst || !password) {
+        if (!this.canEnsure(ctx)) {
+          throw new CompanyError('not_configured', '当前环境无法 ensure 合成账号（缺 IdP/D1/密封能力）', false, {
+            need: ['broker.d1', 'accounts', 'sealed password or create capability'],
+            project: input.project,
+            alias,
+          });
+        }
+        ({ password, result: ensured } = await this.ensure(ctx, alias));
+      }
+      if (!password) {
+        throw new CompanyError('not_configured', `no sealed password for ${alias}`, false, {
+          need: ['ops_account_ensure', 'sealed password'],
+          project: input.project,
+          alias,
+        });
+      }
+      let tokens: LoginTokens;
+      try {
+        tokens = await passwordLogin(ctx.cfg, username, password, { fetch: this.deps.fetch, now: this.now, channel: 'customer' });
+      } catch (error) {
+        if (!(error instanceof LoginError) || error.reason !== 'invalid_credentials' || ensured || !this.canEnsure(ctx)) throw error;
+        ({ password, result: ensured } = await this.ensure(ctx, alias));
+        tokens = await passwordLogin(ctx.cfg, username, password, { fetch: this.deps.fetch, now: this.now, channel: 'customer' });
+      }
+      await this.audit(ctx, 'ops_login', `mcp verify_auth as ${username}${ensured ? `（账号已${ensured === 'created' ? '创建' : '修复'}）` : ''}（subject ${input.subject.slice(0, 64)}）`).catch(() => undefined);
+      return {
+        env: ctx.env,
+        username,
+        expiresAt: new Date(tokens.expiresAt).toISOString(),
+        ticket: tokens.accessToken,
+        ...(ensured ? { accountResult: ensured } : {}),
+        limitations: '票据仅用于当前授权项目的隔离合成账号登录验证；禁止冒充真实客户/老板/员工；不得写入报告、审计、日志或聊天。',
+        renewal: '票据短效，有效期以本次返回的 expiresAt 为准；过期或授权撤销后须重新调用 verify_auth_ticket；不得延长或重复使用已失效票据。',
+      };
+    }
+    const handler = (this.handlers as Record<string, Handler | undefined>)[input.tool];
+    if (!handler) throw invalid(`unknown ops tool: ${input.tool}`);
+    const outcome = await handler(ctx, input.args);
+    if (outcome.audit) await this.audit(ctx, outcome.audit.action, outcome.audit.evidence).catch(() => undefined);
+    if (input.tool === 'ops_health' || input.tool.startsWith('ops_origin_') || input.tool === 'ops_release_diagnose') {
+      return { env: ctx.env, summary: outcome.value, status: 'ok' as const };
+    }
+    return outcome.value;
+  }
+
   private async internalProof(ctx: Ctx, tool: ProofTool, args: Args): Promise<Outcome> {
     if (!this.proofBridge) throw new CompanyError('not_configured', 'internal AI proof bridge unavailable');
     // Bridge upstream errors must never echo subjects, file bodies, signed capabilities or passwords.

@@ -1,17 +1,17 @@
 {
-  "version": "0.13.152",
-  "title": "隔离验证登录票据与受控云诊断",
+  "version": "0.13.153",
+  "title": "验证票据与云诊断接通生产执行器",
   "changes": [
-    "MCP 仅新增 verify_auth_ticket / cloud_diagnose：三场景可发现并直调；旧 company.work 工具集与语义不变。",
-    "verify_auth_ticket 按 company_meta 合成账号（MCP_SYNTH_）复用 ensure/login；拒绝自报邮箱密码与真实身份。",
-    "cloud_diagnose 固定动作映射 origin/health/logs/backup/release/health；目标由服务端项目绑定解析。",
-    "两工具不要求员工任务租约；未注入签发/诊断宿主时 fail-closed；老板命令 mcp.verify_auth.* 仅映射别名。"
+    "VPS Bun 入口注入 job 通道执行器：verify_auth_ticket / cloud_diagnose 经 ops_job 交 Mac OpsBroker。",
+    "复用 ops_account_ensure/ops_login 与六项只读诊断；无员工租约，交付前重核主体/grant/映射。",
+    "票据仅同步回执可见，作业详情与落库随即脱敏；Worker 未注入仍 fail-closed。",
+    "区分缺配置与未接线：生产已注入适配器，缺合成映射/broker 能力时返回精确 need。"
   ],
   "impact": [
-    "已授权独立主体可在所属项目内直接取合成验证票据与只读云诊断，不扩大员工/老板权限。",
-    "缺合成账号映射、broker/origin 宿主或跨项目请求时明确拒绝；ticket 只回执调用方，审计脱敏。",
-    "生产真实签发与日志诊断依赖老板配置与宿主注入；未配齐时实测拒绝，不冒充通过。"
+    "已授权独立主体可在真实 broker/origin 能力就绪时取得合成登录票据与只读云诊断。",
+    "跨项目、任意命令、撤销/过期、缺映射仍明确拒绝；不扩大员工/老板权限。",
+    "合并后随 .152→.153 自然排空零手工切换；缺合法合成物料时列为待配而非未接线。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；合成账号映射写入既有 company_meta。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.151；新工具与老板命令在旧版不可用，既有 OAuth/授权事实不变。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；合成账号映射仍写 company_meta。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.152；旧版无真实执行器注入，工具回 not_configured。"
 }
