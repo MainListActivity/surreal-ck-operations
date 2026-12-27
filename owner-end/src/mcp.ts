@@ -542,7 +542,7 @@ function buildServer(ctx: ToolContext): McpServer {
       acIds: z.array(z.string().min(1).max(80)).max(20).default([]), requestKey: coordinationKey }).strict(),
       description: '对授权内 review 工单作非审批性质的返工/补证裁决：写回因与引用并退回 ready；不通过验收、不代老板放行。' },
     { name: 'coordination_task', input: z.object({ taskId: coordinationKey }).strict(),
-      description: '只读授权范围内一张工单的进度、报告、不可变交卷证据（acceptance_evidence）与解阻记录。' },
+      description: '只读授权范围内一张工单的进度、报告、不可变交卷证据（acceptance_evidence）、解阻记录，以及真实 return/accept/owner_approve 审计的有界脱敏裁决摘要（decisions，含 actor/action/at/version/来源；协调席返工不记为独立 QA，历史裁决不替代当前状态）。' },
   ] as const;
   for (const tool of coordinationTools) {
     server.registerTool(tool.name, { description: tool.description,

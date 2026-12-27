@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { summarizeCoordinationWork } from '../src/coordination-workforce.ts';
-import { buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, parseCoordinationGrant, parseOwnerProjects, type CoordinationFact, type CoordinationTask } from '../src/coordination.ts';
+import { buildCoordinationSnapshot, coordinationDecisionsOf, coordinationFactOf, coordinationLiveOf, parseCoordinationGrant, parseOwnerProjects, type CoordinationFact, type CoordinationTask } from '../src/coordination.ts';
 import { latestAnswer, answerFile } from '../src/dispatcher/brief.ts';
 import { answerLead } from '../src/outbound-render.ts';
 
@@ -238,4 +238,87 @@ test('空或部分可见的任务只汇总其本身；无观测不推断停工�
   expect(summarizeCoordinationWork([{...row, activity:invalid}]).people[0]).toMatchObject({
     employee:'a', observed:0, observationUnknown:1, lastActivity:null,
   });
+});
+
+// ---- 0.13.146 coordination_task decisions：只读裁决摘要（纯投影） ----
+test('0.13.146：协调席返工不记为独立 QA；QA 验收与老板批准各自标明来源；旧验收不标当前通过', () => {
+  const base = { state: 'review', version: 7, submitted_by: 'eng', accepted_by: 'qa', reviewer_role: 'qa' };
+  const rows = [
+    { id: 'audit:r', action: 'return', actor: 'coordinator:coord-1', version: 6, at: T0, evidence: '协调席返工：补充证据' },
+    { id: 'audit:o', action: 'owner_approve', actor: 'owner', version: 5, at: T0, evidence: '老板批准' },
+    { id: 'audit:a', action: 'accept', actor: 'qa', version: 4, at: T0, evidence: '旧验收通过' },
+  ];
+  const decisions = coordinationDecisionsOf(base, rows);
+  expect(decisions.map(d => d.verdict)).toEqual(['coordination_return', 'owner_approve', 'qa_accept']);
+  expect(decisions[0]).toMatchObject({ kind: 'coordination', source: 'coordinator', independentQa: false, superseded: true, textStatus: 'available', current: false });
+  expect(decisions[0].id).toBe('audit:r');
+  expect(decisions[1]).toMatchObject({ kind: 'owner', source: 'owner', independentQa: false });
+  expect(decisions[2]).toMatchObject({ kind: 'qa', source: 'independent_qa', independentQa: true, current: false, superseded: true });
+  // 任务仍 review：历史 QA 验收不能标成当前通过。
+  expect(decisions.some(d => d.superseded === false)).toBe(false);
+  // 纯字符串授权主体的 return（coord.return 的真实落库形状）同样按协调席返工处理，不当独立 QA。
+  const plain = coordinationDecisionsOf({ state: 'ready', version: 8, submitted_by: 'eng', accepted_by: null, reviewer_role: 'qa' }, [
+    { id: 'audit:p', action: 'return', actor: 'coord-sub', version: 7, at: T0, evidence: '协调席补证' },
+  ]);
+  expect(plain[0]).toMatchObject({ kind: 'coordination', source: 'coordinator', independentQa: false, verdict: 'coordination_return', current: false });
+});
+
+test('0.13.146：正文恶意凭据脱敏（私钥/账号口令形状），缺失为空串不编造', () => {
+  const pem = ['-----BEGIN', 'RSA PRIVATE KEY-----', 'MIIEow', '-----END RSA PRIVATE KEY-----'].join(' ');
+  const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ4eXoifQ', 'c2lnbmF0dXJl'].join('.');
+  const urlCredential = 'synthetic-url-password';
+  const tokenValue = 'synthetic-token-value';
+  const apiKey = 'sk-synthetic1234567890';
+  const body = `退回：${pem} ${jwt} Bearer abc.def-ghi ${apiKey} https://user:${urlCredential}@example.invalid/x token=${tokenValue}`;
+  const decisions = coordinationDecisionsOf({ state: 'done', version: 3, submitted_by: 'eng', accepted_by: 'qa', reviewer_role: 'qa' }, [
+    { id: 'audit:x', action: 'accept', actor: 'qa', version: 3, at: T0, evidence: body },
+    { id: 'audit:y', action: 'return', actor: 'qa', version: 2, at: T0 },
+  ]);
+  const text = decisions[0].text;
+  expect(text).not.toContain('PRIVATE KEY');
+  expect(text).not.toContain('MIIEow');
+  expect(text).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+  expect(text).not.toContain('abc.def-ghi');
+  expect(text).not.toContain(apiKey);
+  expect(text).not.toContain(urlCredential);
+  expect(text).not.toContain(tokenValue);
+  expect(text).toContain('https://[redacted]@example.invalid/x');
+  expect(decisions[1]).toMatchObject({ text: '', textStatus: 'unknown' });
+});
+
+test('0.13.146：跨 4000 字符切片边界的未闭合私钥/JWT/URL 账号口令仍被遮蔽', () => {
+  const cutPem = `说明 ${'文'.repeat(600)}-----BEGIN RSA PRIVATE KEY-----\n${'B'.repeat(800)}`;
+  const cutJwt = '说明 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eXoifQ';
+  const cutUrl = '说明 https://alice:s3cretpass';
+  const decisions = coordinationDecisionsOf({ state: 'review', version: 2, reviewer_role: 'qa' }, [
+    { id: 'audit:a', action: 'return', actor: 'coordinator:c', version: 2, at: T0, evidence: cutPem },
+    { id: 'audit:b', action: 'return', actor: 'coordinator:c', version: 2, at: T0, evidence: cutJwt },
+    { id: 'audit:c', action: 'return', actor: 'coordinator:c', version: 2, at: T0, evidence: cutUrl },
+  ]);
+  expect(decisions[0].text).not.toContain('PRIVATE KEY');
+  expect(decisions[0].text).not.toContain('B'.repeat(50));
+  expect(decisions[1].text).not.toContain('eyJ');
+  expect(decisions[1].text).not.toContain('eyJzdWIiOiJ4eXoifQ');
+  expect(decisions[2].text).not.toContain('s3cretpass');
+  expect(decisions[2].text).toContain('https://[redacted]');
+});
+
+test('0.13.146：结果有数量与长度上限；当前与历史按版本区分；空列表为空数组', () => {
+  const rows = Array.from({ length: 20 }, (_, index) => ({
+    id: `audit:${index}`, action: 'return', actor: 'coordinator:c', version: 100 - index, at: T0, evidence: 'x'.repeat(5000),
+  }));
+  const decisions = coordinationDecisionsOf({ state: 'review', version: 100, submitted_by: 'eng', accepted_by: 'qa', reviewer_role: 'qa' }, rows);
+  expect(decisions).toHaveLength(5);
+  expect(decisions.every(d => d.text.length <= 1000)).toBe(true);
+  expect(decisions[0].current).toBe(true);
+  expect(decisions[4].current).toBe(false);
+  expect(coordinationDecisionsOf({ state: 'ready', version: 1, reviewer_role: 'qa' }, [])).toEqual([]);
+  // 当前版本最终 QA 验收（done）才不标 superseded；提交人自己不能算独立 QA。
+  const final = coordinationDecisionsOf({ state: 'done', version: 4, submitted_by: 'eng', accepted_by: 'qa', reviewer_role: 'qa' }, [
+    { id: 'audit:z', action: 'accept', actor: 'qa', version: 4, at: T0, evidence: '通过' },
+  ]);
+  expect(final[0]).toMatchObject({ superseded: false, current: true });
+  expect(coordinationDecisionsOf({ state: 'done', version: 4, submitted_by: 'qa', accepted_by: 'qa', reviewer_role: 'qa' }, [
+    { id: 'audit:z', action: 'accept', actor: 'qa', version: 4, at: T0, evidence: '自审' },
+  ])[0]).toMatchObject({ independentQa: false, superseded: true });
 });

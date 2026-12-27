@@ -119,6 +119,6 @@
 - `coordination_create`（最窄项目级新建）：传 `project`、`title`、`context`、`executorRole`、`reviewerRole`，可选 `requirement`、`acceptanceText`、`tag`、`experimentTag`、`baselineTaskId`、`requestKey`。`baselineTaskId` 只能引用同一授权项目已有任务，写入上下文基线哈希；无基线时沿用自身哈希并显式返回匹配。只在授权的 `projects` 与显式 `roles` 内建一张就绪的普通工单（`kind=task`、`state=ready`，无代码写入工作意向）。老板复核、发布/部署/门禁类与老板专属字段不在本动作内。与 `requestKey` 绑定：同键同内容重放返回首次结果，同键异内容冲突；任务 audit 记 `coordination_create`。
 - `coordination_dispatch`（派工）：传 `taskId`、`expectedVersion`、`reason`、`requestKey`。只作用于授权内、`ready`、无派工尝试在途且无有效员工租约的工单；版本相符才推进版本并留痕（`coordination_dispatch`），不打断在途员工。
 - `coordination_return`（非审批性质返工/补证裁决）：传 `taskId`、`expectedVersion`、`mode`（`rework` 或 `supplement`）、`reason`、`references`、`acIds`、`requestKey`。只作用于授权内 `review` 工单，把任务退回 `ready`、作废未采纳提议并解除员工占用；不通过验收、不代老板放行。
-- `coordination_task`（只读工单与不可变交卷证据）：传 `taskId`，返回授权范围内该任务的进度字段、最近报告（`submit`/`checkpoint`/`block` 审计正文）、`acceptance_evidence` 行（sha、核验、来源、版本）与解阻记录；范围外拒绝。
+- `coordination_task`（只读工单与不可变交卷证据）：传 `taskId`，返回授权范围内该任务的进度字段、最近报告（`submit`/`checkpoint`/`block` 审计正文）、`acceptance_evidence` 行（sha、核验、来源、版本）、`decisions`（真实 `return`/`accept`/`owner_approve` 审计的有界脱敏裁决摘要：actor、action、at、version、来源与正文；协调席返工不记为独立 QA，历史裁决不替代当前状态，无正文为 `unknown`）与解阻记录；范围外拒绝。
 本次具体补充与任务状态、阻塞审计引用在同一事务落库；下一棒认领时随交接窗口带给员工，标为“协调席补充”，不冒充老板答复。原审批、独立验收、发布/高影响保护保持不变。#2356 的报告裁决和 #2357 的身份签发、派工/退回工具不在本单冒充实现；完整自主协调闭环由其调用这些领域接口集成。
 验证入口为 `RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts`，统一门禁也启用这些测试；只使用公司 fork 隔离库与合成令牌，不操作生产数据。
