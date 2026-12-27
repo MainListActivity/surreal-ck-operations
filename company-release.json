@@ -3,12 +3,12 @@
   "title": "云诊断端到端认领与验证票据密封加固",
   "changes": [
     "运维作业独立短周期排空并在 ops_job LIVE 时立即 drain，修复 cloud_diagnose 25s 窗内未认领。",
-    "sck_company 等仅有 url/healthUrl 的基础设施项目允许 ops_health 脱敏探测，不再误报无 broker。",
+    "cloud_diagnose health 仅接受显式 healthUrl 的 JSON 健康面；仅有 url 或 SPA HTML 如实 not_configured。",
     "verify_auth_ticket 经 ECDH 短效密封交付：作业库/审计无明文 ticket，私钥仅 VPS 内存。",
     "保留既有 scope/项目/撤销/六动作白名单；不新增 MCP 工具。"
   ],
   "impact": [
-    "合法 cloud_diagnose health 在常规时限内真实返回脱敏健康数据；不再因长 tick 超时。",
+    "有显式 healthUrl 时常规时限内返回脱敏 JSON 健康数据；缺配置或 SPA 面如实拒绝，不再因长 tick 超时。",
     "验证票据全生命周期普通持久层明文命中为 0；缺合成映射仍 not_configured。",
     "合并后随 .153→.154 自然排空；不提前实施设备验证或报告仓。"
   ],
