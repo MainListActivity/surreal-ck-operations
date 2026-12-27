@@ -76,6 +76,8 @@ const CERTIFICATIONS: Readonly<Record<string, SchemaReleaseCertification>> = {
   '0.13.150': SCHEMA_078,
   // 完工分析仅修正读写，不改 078 迁移计划。
   '0.13.151': SCHEMA_078,
+  // MCP verify_auth_ticket / cloud_diagnose 与 mcp.verify_auth.* 不改 078 迁移计划。
+  '0.13.152': SCHEMA_078,
 };
 
 export function schemaReleaseCertification(release: string): SchemaReleaseCertification | undefined {

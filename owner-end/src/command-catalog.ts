@@ -71,6 +71,8 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
   c('mcp.grant.list', '员工与权限', '列出 MCP 授权（脱敏 ID/前缀、范围、时效、状态；不含完整地址）', '无', { readOnly: true }),
   c('mcp.grant.revoke', '员工与权限', '按非秘密 ID 撤销 MCP 授权；旧会话与新连接立即 401', 'id', { risk: 'high' }),
   c('mcp.budget.set', '员工与权限', '设置某任务的 company_ops 次数预算覆盖（{ <tool>: 0..20 }，空对象清除）', 'taskId, budget', { risk: 'high' }),
+  c('mcp.verify_auth.get', '员工与权限', '查看各项目隔离合成验证账号映射（仅别名；不含密码）', '无', { readOnly: true }),
+  c('mcp.verify_auth.set', '员工与权限', '设置某项目的隔离合成验证账号别名（须 MCP_SYNTH_ 前缀；clear=true 清除）', 'project, alias?, env?, clear?', { risk: 'high' }),
   c('github.app.configure', '员工与权限', '配置 GitHub App（App ID、Installation ID、私钥绝对路径；私钥正文不入库，文件须 600）', 'appId, installationId, privateKeyFile', { risk: 'high' }),
   c('github.app.status', '员工与权限', '查看 GitHub App 配置状态（不含私钥；列出待配置项）', '无', { readOnly: true }),
   c('github.app.clear', '员工与权限', '清除 GitHub App 配置（不删除私钥文件）', '无', { risk: 'high' }),

@@ -9,7 +9,7 @@ import { fakeSessions, keyFixture, signToken, testConfig, type FakeCall, type Ke
 import worker from '../src/worker.ts';
 import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
 import { MCP_LEGACY_TOOLS, MCP_SCOPE_TOOLS, resolveMcpAccess } from '../../src/mcp-scopes.ts';
-// v0.13.150：repo_access 仅 self_upgrade/iterate；本文件顺带锁住矩阵与直调拒绝。
+// v0.13.150：repo_access 仅 self_upgrade/iterate；v0.13.152：verify_auth_ticket/cloud_diagnose 进三场景。
 
 const ORIGIN = 'https://company.test.invalid';
 const RESOURCE = `${ORIGIN}/api/mcp`;
@@ -112,11 +112,15 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect([...iterate.allowedTools!].sort()).toEqual([...MCP_SCOPE_TOOLS['product.iterate']].sort());
     expect(iterate.allowedTools!.has('work_next')).toBe(true);
     expect(iterate.allowedTools!.has('repo_access')).toBe(true);
+    expect(iterate.allowedTools!.has('verify_auth_ticket')).toBe(true);
+    expect(iterate.allowedTools!.has('cloud_diagnose')).toBe(true);
     expect(iterate.allowedTools!.has('company_ops')).toBe(false);
     expect(iterate.allowedTools!.has('coordination_create')).toBe(false);
 
     const selfUpgrade = resolveMcpAccess(['company.self_upgrade'], '/api/mcp');
     expect(selfUpgrade.allowedTools!.has('repo_access')).toBe(true);
+    expect(selfUpgrade.allowedTools!.has('verify_auth_ticket')).toBe(true);
+    expect(selfUpgrade.allowedTools!.has('cloud_diagnose')).toBe(true);
 
     const ops = resolveMcpAccess(['product.ops'], '/api/mcp');
     expect(ops.allowedTools!.has('work_next')).toBe(true);
@@ -124,9 +128,14 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(ops.allowedTools!.has('task_submit')).toBe(false);
     expect(ops.allowedTools!.has('docs_put')).toBe(false);
     expect(ops.allowedTools!.has('repo_access')).toBe(false);
+    expect(ops.allowedTools!.has('verify_auth_ticket')).toBe(true);
+    expect(ops.allowedTools!.has('cloud_diagnose')).toBe(true);
 
     const both = resolveMcpAccess(['product.iterate', 'product.ops'], '/api/mcp');
-    expect([...both.allowedTools!].sort()).toEqual(['company_job', 'company_landscape', 'docs_get', 'docs_search', 'task_context', 'task_current', 'work_next']);
+    expect([...both.allowedTools!].sort()).toEqual([
+      'cloud_diagnose', 'company_job', 'company_landscape', 'docs_get', 'docs_search',
+      'task_context', 'task_current', 'verify_auth_ticket', 'work_next',
+    ]);
     expect(both.allowedTools!.has('repo_access')).toBe(false);
 
     const mixedLegacy = resolveMcpAccess(['company.work', 'product.ops'], '/api/mcp');
@@ -135,10 +144,14 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(mixedLegacy.allowedTools!.has('company_ops')).toBe(true);
     expect(mixedLegacy.allowedTools!.has('task_accept')).toBe(false);
     expect(mixedLegacy.allowedTools!.has('repo_access')).toBe(false);
+    expect(mixedLegacy.allowedTools!.has('verify_auth_ticket')).toBe(true);
+    expect(mixedLegacy.allowedTools!.has('cloud_diagnose')).toBe(true);
 
     const legacyOnly = resolveMcpAccess(['company.work'], '/api/mcp');
     expect(legacyOnly.mode).toBe('legacy');
     expect(MCP_LEGACY_TOOLS.includes('repo_access')).toBe(false);
+    expect(MCP_LEGACY_TOOLS.includes('verify_auth_ticket')).toBe(false);
+    expect(MCP_LEGACY_TOOLS.includes('cloud_diagnose')).toBe(false);
   });
 
   test('路径别名各自独立资源标识与精确 audience；scope/路径不匹配保守拒绝', async () => {
@@ -186,6 +199,8 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     ].sort());
     expect(names).toEqual(MCP_LEGACY_TOOLS.filter((name) => !name.startsWith('docs_')).sort());
     expect(names).not.toContain('work_next');
+    expect(names).not.toContain('verify_auth_ticket');
+    expect(names).not.toContain('cloud_diagnose');
   });
 
   test('三场景 tools/list 各自裁剪；组合多 scope 取交集', async () => {
@@ -202,7 +217,7 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(toolNames((await rpcCall('/api/mcp', ops, 'tools/list', undefined, store)).body))
       .toEqual(withoutDocs('product.ops'));
     expect(toolNames((await rpcCall('/api/mcp', combined, 'tools/list', undefined, store)).body))
-      .toEqual(['company_job', 'company_landscape', 'task_context', 'task_current', 'work_next']);
+      .toEqual(['cloud_diagnose', 'company_job', 'company_landscape', 'task_context', 'task_current', 'verify_auth_ticket', 'work_next']);
     // 别名同样裁剪默认场景，且不并集（别名使用各自精确 audience）。
     expect(toolNames((await rpcCall('/api/mcp/product-dev',
       await token('product.iterate', `${ORIGIN}/api/mcp/product-dev`), 'tools/list', undefined, store)).body))
@@ -224,6 +239,8 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
       ['company.self_upgrade', 'task_accept', { taskId: 't1', offer: crypto.randomUUID() }],
       ['company.work', 'work_next', {}],
       ['company.work', 'repo_access', { project: 'ops' }],
+      ['company.work', 'verify_auth_ticket', { project: 'ops' }],
+      ['company.work', 'cloud_diagnose', { project: 'ops', action: 'health' }],
     ];
     for (const [scope, tool, args] of cases) {
       const value = await token(scope);

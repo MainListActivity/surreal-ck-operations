@@ -35,6 +35,7 @@ import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
 import { mcpGrantIssue, mcpGrantList, mcpGrantRevoke } from './mcp-grants.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
+import { verifyAuthConfigOf, verifyAuthConfigSet } from './mcp-verify-auth-ticket.ts';
 import {
   githubAppClear, githubAppConfigure, githubAppStatus,
   githubRepoMapClear, githubRepoMapGet, githubRepoMapSet,
@@ -412,6 +413,9 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.grant.list': return mcpGrantList(db);
     case 'mcp.grant.revoke': return mcpGrantRevoke(db, input, a);
     case 'mcp.budget.set': return mcpBudgetSet(db, input);
+    // ---- 隔离合成验证账号映射（v0.13.152；仅别名，不含密码） ----
+    case 'mcp.verify_auth.get': return verifyAuthConfigOf(db);
+    case 'mcp.verify_auth.set': return verifyAuthConfigSet(db, input, a);
 
     // ---- GitHub App repo_access 配置（v0.13.150；老板专属；私钥只存路径） ----
     case 'github.app.configure': return githubAppConfigure(db, input, a);
