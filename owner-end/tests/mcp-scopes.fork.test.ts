@@ -57,14 +57,19 @@ function envOf(): Env {
   } as Env;
 }
 
-async function tokenFor(sub: string, scope: string, audience = resource): Promise<string> {
-  return new SignJWT({ sub, ac: 'agent', scope })
+async function tokenFor(sub: string, scope: string, audience = resource, extra: Record<string, unknown> = {}): Promise<string> {
+  return new SignJWT({ sub, ac: 'agent', scope, ...extra })
     .setProtectedHeader({ alg: 'RS256', kid })
     .setIssuer(`http://127.0.0.1:${jwksPort}${ISSUER_PATH}`)
     .setAudience(audience)
     .setIssuedAt()
     .setExpirationTime('15m')
     .sign(privateKey);
+}
+
+/** 别名是独立资源：令牌 audience 必须精确等于该别名 URI。 */
+async function tokenForPath(path: string, sub: string, scope: string, extra: Record<string, unknown> = {}): Promise<string> {
+  return tokenFor(sub, scope, path === '/api/mcp' ? resource : `${origin}${path}`, extra);
 }
 
 async function rpcHttp(path: string, token: string | undefined, method: string, params?: unknown, id = 1) {
@@ -262,14 +267,17 @@ run('真实 HTTP/JSON-RPC handshake、三 alias 与三 scope tools/list 裁剪�
   const iterateToken = await tokenFor(SUB_SELF, 'openid product.iterate');
   const opsToken = await tokenFor(SUB_SELF, 'openid product.ops');
   const legacyToken = await tokenFor(SUB_SELF, 'openid company.work');
+  const selfAliasToken = await tokenForPath('/api/mcp/self-upgrade', SUB_SELF, 'openid company.self_upgrade');
+  const iterateAliasToken = await tokenForPath('/api/mcp/product-dev', SUB_SELF, 'openid product.iterate');
+  const opsAliasToken = await tokenForPath('/api/mcp/product-ops', SUB_SELF, 'openid product.ops');
 
   for (const [path, token, scope] of [
     ['/api/mcp', selfToken, 'company.self_upgrade'],
-    ['/api/mcp/self-upgrade', selfToken, 'company.self_upgrade'],
+    ['/api/mcp/self-upgrade', selfAliasToken, 'company.self_upgrade'],
     ['/api/mcp', iterateToken, 'product.iterate'],
-    ['/api/mcp/product-dev', iterateToken, 'product.iterate'],
+    ['/api/mcp/product-dev', iterateAliasToken, 'product.iterate'],
     ['/api/mcp', opsToken, 'product.ops'],
-    ['/api/mcp/product-ops', opsToken, 'product.ops'],
+    ['/api/mcp/product-ops', opsAliasToken, 'product.ops'],
   ] as const) {
     const init = await rpcHttp(path, token, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
     expect(init.status, path).toBe(200);
@@ -286,13 +294,21 @@ run('真实 HTTP/JSON-RPC handshake、三 alias 与三 scope tools/list 裁剪�
   expect(toolNames(legacyList.body)).toEqual(MCP_LEGACY_TOOLS.filter((name) => !name.startsWith('docs_')).sort());
   expect(toolNames(legacyList.body)).not.toContain('work_next');
 
-  // 别名/scope 不匹配与未知/无授权：显式、保守。
+  // 别名/scope 不匹配、精确 audience 与未知/无授权：显式、保守。
   for (const [path, token, status] of [
-    ['/api/mcp/product-ops', iterateToken, 403],
-    ['/api/mcp/product-dev', opsToken, 403],
-    ['/api/mcp/self-upgrade', iterateToken, 403],
-    ['/api/mcp/product-ops', legacyToken, 403],
-    ['/api/mcp/product-dev', legacyToken, 403],
+    ['/api/mcp/product-ops', await tokenForPath('/api/mcp/product-ops', SUB_SELF, 'openid product.iterate'), 403],
+    ['/api/mcp/product-dev', await tokenForPath('/api/mcp/product-dev', SUB_SELF, 'openid product.ops'), 403],
+    ['/api/mcp/self-upgrade', await tokenForPath('/api/mcp/self-upgrade', SUB_SELF, 'openid product.iterate'), 403],
+    ['/api/mcp/product-ops', legacyToken, 401],
+    ['/api/mcp/product-dev', legacyToken, 401],
+    ['/api/mcp/product-ops', await tokenForPath('/api/mcp/product-ops', SUB_SELF, 'openid company.work'), 403],
+    ['/api/mcp/product-dev', await tokenForPath('/api/mcp/product-dev', SUB_SELF, 'openid company.work'), 403],
+    // 规范 aud 令牌不能用于别名；别名 aud 令牌不能用于规范端点（不宽泛接受）。
+    ['/api/mcp/product-dev', iterateToken, 401],
+    ['/api/mcp/product-ops', opsToken, 401],
+    ['/api/mcp/self-upgrade', selfToken, 401],
+    ['/api/mcp', iterateAliasToken, 401],
+    ['/api/mcp', opsAliasToken, 401],
     ['/api/mcp', await tokenFor(SUB_SELF, 'openid'), 401],
     ['/api/mcp', await tokenFor(SUB_SELF, 'openid unknown.scope'), 401],
     ['/api/mcp', await tokenFor(SUB_SELF, 'product.ops', `${origin}/api/mcp/product-ops`), 401],
@@ -308,14 +324,17 @@ run('直接调用未列出工具被拒绝；旧端点行为与既有权限仍执
   const iterateToken = await tokenFor(SUB_SELF, 'product.iterate');
   const opsToken = await tokenFor(SUB_SELF, 'product.ops');
   const legacyToken = await tokenFor(SUB_SELF, 'company.work');
+  const selfAliasToken = await tokenForPath('/api/mcp/self-upgrade', SUB_SELF, 'company.self_upgrade');
+  const iterateAliasToken = await tokenForPath('/api/mcp/product-dev', SUB_SELF, 'product.iterate');
+  const opsAliasToken = await tokenForPath('/api/mcp/product-ops', SUB_SELF, 'product.ops');
   const cases: Array<[string, string, string, Record<string, unknown>]> = [
-    ['/api/mcp/product-ops', opsToken, 'task_submit', { taskId: 't-dev', summary: 'x'.repeat(30) }],
-    ['/api/mcp/product-ops', opsToken, 'coordination_progress', {}],
-    ['/api/mcp/product-ops', opsToken, 'docs_put', {}],
-    ['/api/mcp/product-dev', iterateToken, 'company_ops', { taskId: 't-dev', tool: 'ops_origin_status', args: {} }],
-    ['/api/mcp/product-dev', iterateToken, 'coordination_create', {}],
-    ['/api/mcp/product-dev', iterateToken, 'task_accept', { taskId: 't-dev', offer: crypto.randomUUID() }],
-    ['/api/mcp/self-upgrade', selfToken, 'task_accept', { taskId: 't-dev', offer: crypto.randomUUID() }],
+    ['/api/mcp/product-ops', opsAliasToken, 'task_submit', { taskId: 't-dev', summary: 'x'.repeat(30) }],
+    ['/api/mcp/product-ops', opsAliasToken, 'coordination_progress', {}],
+    ['/api/mcp/product-ops', opsAliasToken, 'docs_put', {}],
+    ['/api/mcp/product-dev', iterateAliasToken, 'company_ops', { taskId: 't-dev', tool: 'ops_origin_status', args: {} }],
+    ['/api/mcp/product-dev', iterateAliasToken, 'coordination_create', {}],
+    ['/api/mcp/product-dev', iterateAliasToken, 'task_accept', { taskId: 't-dev', offer: crypto.randomUUID() }],
+    ['/api/mcp/self-upgrade', selfAliasToken, 'task_accept', { taskId: 't-dev', offer: crypto.randomUUID() }],
     ['/api/mcp', legacyToken, 'work_next', {}],
   ];
   for (const [path, token, name, args] of cases) {
@@ -330,35 +349,36 @@ run('直接调用未列出工具被拒绝；旧端点行为与既有权限仍执
 });
 
 run('项目/岗位/任务/代码权越权仍按既有 grant 与任务绑定拒绝，alias 不能绕过', async () => {
-  const selfToken = await tokenFor(SUB_SELF, 'company.self_upgrade');
+  const selfAliasToken = await tokenForPath('/api/mcp/self-upgrade', SUB_SELF, 'company.self_upgrade');
   // 自升级主体在 prod_proj 无 codeProjects（codeProjects 仅 self_proj）→ 代码工单越权拒绝。
-  const codeDenied = await callTool('/api/mcp/self-upgrade', selfToken, 'coordination_create', {
+  const codeDenied = await callTool('/api/mcp/self-upgrade', selfAliasToken, 'coordination_create', {
     project: 'prod_proj', title: '越权代码工单', context: '合成越权测试', executorRole: 'engineering', reviewerRole: 'qa',
     requirement: '范围', acceptanceText: '自测标准', code: true, requestKey: crypto.randomUUID(),
   });
   expect(rejected(codeDenied.body)).toBe(true);
   // 岗位越权：grant 不含 product → 拒绝。
-  const roleDenied = await callTool('/api/mcp/self-upgrade', selfToken, 'coordination_create', {
+  const roleDenied = await callTool('/api/mcp/self-upgrade', selfAliasToken, 'coordination_create', {
     project: 'self_proj', title: '越权岗位工单', context: '合成岗位测试', executorRole: 'product', reviewerRole: 'qa', requestKey: crypto.randomUUID(),
   });
   expect(rejected(roleDenied.body)).toBe(true);
   // 项目越权：other_proj 不在 grant → 拒绝。
-  const projectDenied = await callTool('/api/mcp/self-upgrade', selfToken, 'coordination_create', {
+  const projectDenied = await callTool('/api/mcp/self-upgrade', selfAliasToken, 'coordination_create', {
     project: 'other_proj', title: '越权项目工单', context: '合成项目测试', executorRole: 'engineering', reviewerRole: 'qa', requestKey: crypto.randomUUID(),
   });
   expect(rejected(projectDenied.body)).toBe(true);
 
   // 任务绑定：dev-prod 只允许本身份 provider 的租约任务；换 alias 不改变结果。
   const devToken = await tokenFor(SUB_DEV, 'product.iterate');
-  for (const path of ['/api/mcp', '/api/mcp/product-dev']) {
-    const own = await callTool(path, devToken, 'task_context', { taskId: 't-dev' });
+  const devAliasToken = await tokenForPath('/api/mcp/product-dev', SUB_DEV, 'product.iterate');
+  for (const [path, token] of [['/api/mcp', devToken], ['/api/mcp/product-dev', devAliasToken]] as const) {
+    const own = await callTool(path, token, 'task_context', { taskId: 't-dev' });
     expect(toolResult(own.body)?.isError, `${path} own`).not.toBe(true);
     expect(JSON.stringify(toolResult(own.body)?.structuredContent)).not.toContain('/home/');
-    const other = await callTool(path, devToken, 'task_context', { taskId: 't-other' });
+    const other = await callTool(path, token, 'task_context', { taskId: 't-other' });
     expect(rejected(other.body), `${path} other`).toBe(true);
   }
   // 无 grant 的 iterate 主体不能借 work_next 读任何项目任务。
-  const devNext = await workNext('/api/mcp/product-dev', devToken);
+  const devNext = await workNext('/api/mcp/product-dev', devAliasToken);
   expect(devNext.data?.status).toBe('idle');
   expect(devNext.data?.unknowns).toContain('project_grant_unknown');
   expect(JSON.stringify(devNext.data)).not.toContain('w-other');
@@ -366,8 +386,9 @@ run('项目/岗位/任务/代码权越权仍按既有 grant 与任务绑定拒�
 
 run('work_next：优先级、QA 退回脱敏裁决正文、证据当前/历史、冻结矩阵、租约保护、跨项目隔离', async () => {
   const token = await tokenFor(SUB_PROD, 'product.iterate');
+  const aliasToken = await tokenForPath('/api/mcp/product-dev', SUB_PROD, 'product.iterate');
   const viaBase = await workNext('/api/mcp', token);
-  const viaAlias = await workNext('/api/mcp/product-dev', token);
+  const viaAlias = await workNext('/api/mcp/product-dev', aliasToken);
   expect(viaBase.status).toBe(200);
   expect(toolResult(viaBase.body)?.isError).not.toBe(true);
   expect(viaAlias.data).toEqual(viaBase.data);
@@ -422,15 +443,15 @@ run('work_next：优先级、QA 退回脱敏裁决正文、证据当前/历史�
   expect(JSON.stringify(data)).not.toContain('自升级项目冻结标准');
 
   // 另一 grant 主体（self_proj + prod_proj）可见两个项目，但 codeProjects 仅 self_proj 仍执行。
-  const selfToken = await tokenFor(SUB_SELF, 'company.self_upgrade');
-  const selfNext = await workNext('/api/mcp/self-upgrade', selfToken);
+  const selfAliasToken = await tokenForPath('/api/mcp/self-upgrade', SUB_SELF, 'company.self_upgrade');
+  const selfNext = await workNext('/api/mcp/self-upgrade', selfAliasToken);
   const selfQueue = selfNext.data!.queue as Array<{ taskId: string }>;
   expect(selfQueue.map((item) => item.taskId)).toContain('w-self');
   expect(selfQueue.map((item) => item.taskId)).not.toContain('w-other');
   expect(JSON.stringify(selfNext.data)).not.toContain('其他项目机密验收');
 
   // 空项目 grant → idle；无任务不编造。
-  const emptyToken = await tokenFor(SUB_EMPTY, 'product.ops');
+  const emptyToken = await tokenForPath('/api/mcp/product-ops', SUB_EMPTY, 'product.ops');
   const empty = await workNext('/api/mcp/product-ops', emptyToken);
   expect(empty.data?.status).toBe('idle');
   expect(empty.data?.next).toBeNull();
@@ -438,7 +459,7 @@ run('work_next：优先级、QA 退回脱敏裁决正文、证据当前/历史�
 });
 
 run('work_next 默认只读：相同快照重复读取结果一致且不改任务/审计/证据/company_meta；claim=true 拒绝且无业务写入', async () => {
-  const token = await tokenFor(SUB_PROD, 'product.ops');
+  const token = await tokenForPath('/api/mcp/product-ops', SUB_PROD, 'product.ops');
   const before = await tableCounts();
   const first = await workNext('/api/mcp/product-ops', token);
   const second = await workNext('/api/mcp/product-ops', token);

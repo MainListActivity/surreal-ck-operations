@@ -136,7 +136,7 @@
 
 组合与路径规则（保守）：
 - 令牌带多个场景 scope 时，生效工具 = 各场景工具集的**交集**，不并集扩权；旧 `company.work` 不扩大场景工具集。未知 scope 名忽略；没有任何受支持 scope 的令牌仍 401。
-- 三个薄路径别名共享同一实现与同一 OAuth 资源标识（令牌 `aud` 仍是 `<origin>/api/mcp`，不是新资源）：
+- 三个薄路径别名共享同一实现；v0.13.148 起各自是独立 OAuth 资源（精确 `aud=<origin>/api/mcp/<alias>`，见下节），不再共享规范 `aud`：
   `/api/mcp/self-upgrade` → `company.self_upgrade`，`/api/mcp/product-dev` → `product.iterate`，`/api/mcp/product-ops` → `product.ops`。
   别名要求令牌自身携带对应场景 scope，否则 403（`company.work` 令牌不能借别名扩权）；scope 与路径不匹配一律 403。
 - `tools/list` 只列出裁剪后的工具；直接 `tools/call` 未列出的工具由 SDK 拒绝，guard 再按允许集合二次校验（不只隐藏 UI）。
@@ -152,3 +152,10 @@
 验证入口：`RUN_COORDINATION_FORK_TESTS=1 bun test tests/coordination.test.ts owner-end/tests/coordination.fork.test.ts owner-end/tests/mcp-scopes.fork.test.ts`（真实公司 fork 隔离库 + 合成资料 + 实际 HTTP/MCP 服务）；单测 `cd owner-end && bun test tests/mcp-scopes.test.ts tests/company-mcp.test.ts`。
 
 生产开通最小必要参数（不改 OAuth UI/全局路由、不给自己提权）：由老板用既有 `mcp.principal.set` 登记主体并绑定既有协调 grant（`providers: ["company-coordinator"]`、`coordination: { projects: [...], tasks: [], roles: [...] }`，代码工单再给 `codeProjects` 子集），再以受控发行方给同一 `sub` 的令牌 `scope` 加上对应场景 scope（如 `product.iterate`）；`product.ops` 需既有只读运维授权。`work_next` 的范围完全来自该既有 grant。
+
+
+## MCP OAuth resource discovery 与一次授权回执（v0.13.148）
+
+- 三个别名各自宣告独立受保护资源与 RFC 9728 metadata（`/.well-known/oauth-protected-resource/api/mcp/<alias>`，`scopes_supported` 精确单值），未鉴权 401 的 `WWW-Authenticate` 指向对应 metadata；令牌 `aud` 精确匹配本资源单值（规范端点仍是 `<origin>/api/mcp`，别名是 `<origin>/api/mcp/<alias>`），不接受多受众或跨资源令牌。规范端点既有 metadata 与 `company.work` 工具清单、存量令牌保持原样。
+- `POST /api/mcp/authorization` 接受现有访问令牌 + 同一可信发行方签名的项目授权回执（`receipt_type=company.mcp.authorization.v1`，绑定 `iss/aud/sub/client_id/scope/exp/nbf/jti/approved_by/approval_ref` 与显式 `providers/projects/tasks/roles/codeProjects?`），以既有 `company_meta` 原子事务登记主体与 grant；无回执返回 202 `pending` 且不写入；已停用/撤销主体或 grant 硬锁优先，既有启用登记不覆盖、不扩大，回执重放/并发/跨主体/跨 client/过期/假签名一律拒绝。不新增工具、表或迁移（沿用 schema 078），不自动赋 owner/admin/codeProjects 或额外运维写权。
+- 完整合同、外部 `ma-auth`/`ma_hono` 已确认事实、拟新增最小配置与待确认项见 [docs/mcp-oauth-authorization.md](mcp-oauth-authorization.md)。外部配置与真实新 scope/回执签发未做，明确待验；本仓验证入口：`RUN_COORDINATION_FORK_TESTS=1 bun test owner-end/tests/mcp-scopes.fork.test.ts owner-end/tests/mcp-authorization.fork.test.ts`，单测 `cd owner-end && bun test tests/mcp-scopes.test.ts tests/mcp-authorization.test.ts tests/company-mcp.test.ts`。

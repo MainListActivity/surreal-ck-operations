@@ -129,22 +129,32 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(mixedLegacy.allowedTools!.has('task_accept')).toBe(false);
   });
 
-  test('路径别名必须由令牌自带对应场景 scope；别名不改变资源标识', async () => {
-    const iterate = await token('openid product.iterate');
-    const ops = await token('openid product.ops');
+  test('路径别名各自独立资源标识与精确 audience；scope/路径不匹配保守拒绝', async () => {
+    const iterateAlias = await token('openid product.iterate', `${ORIGIN}/api/mcp/product-dev`);
+    const opsAlias = await token('openid product.ops', `${ORIGIN}/api/mcp/product-ops`);
+    const selfAlias = await token('openid company.self_upgrade', `${ORIGIN}/api/mcp/self-upgrade`);
+    const iterateBase = await token('openid product.iterate');
+    const opsBase = await token('openid product.ops');
     const legacy = await token('openid company.work');
     const store = scopeDb({ principals: [PRINCIPAL], grant: GRANT }).db;
-    expect((await rpcCall('/api/mcp/product-dev', iterate, 'tools/list', undefined, store)).status).toBe(200);
-    expect((await rpcCall('/api/mcp/product-ops', ops, 'tools/list', undefined, store)).status).toBe(200);
+    expect((await rpcCall('/api/mcp/product-dev', iterateAlias, 'tools/list', undefined, store)).status).toBe(200);
+    expect((await rpcCall('/api/mcp/product-ops', opsAlias, 'tools/list', undefined, store)).status).toBe(200);
+    expect((await rpcCall('/api/mcp/self-upgrade', selfAlias, 'tools/list', undefined, store)).status).toBe(200);
     // 显式 scope/路径不匹配 → 403，保守拒绝。
-    expect((await rpcCall('/api/mcp/product-ops', iterate, 'tools/list', undefined, store)).status).toBe(403);
-    expect((await rpcCall('/api/mcp/product-dev', ops, 'tools/list', undefined, store)).status).toBe(403);
-    expect((await rpcCall('/api/mcp/self-upgrade', iterate, 'tools/list', undefined, store)).status).toBe(403);
-    // 旧 company.work 令牌不能借别名扩权。
-    expect((await rpcCall('/api/mcp/product-ops', legacy, 'tools/list', undefined, store)).status).toBe(403);
-    // 令牌 aud 仍是基础资源 /api/mcp；以别名作 aud 的令牌不被接受。
-    const aliasAudience = await token('product.ops', `${ORIGIN}/api/mcp/product-ops`);
-    expect((await rpcCall('/api/mcp/product-ops', aliasAudience, 'tools/list', undefined, store)).status).toBe(401);
+    expect((await rpcCall('/api/mcp/product-ops', await token('openid product.iterate', `${ORIGIN}/api/mcp/product-ops`), 'tools/list', undefined, store)).status).toBe(403);
+    expect((await rpcCall('/api/mcp/product-dev', await token('openid product.ops', `${ORIGIN}/api/mcp/product-dev`), 'tools/list', undefined, store)).status).toBe(403);
+    expect((await rpcCall('/api/mcp/self-upgrade', await token('openid product.iterate', `${ORIGIN}/api/mcp/self-upgrade`), 'tools/list', undefined, store)).status).toBe(403);
+    // 精确 audience：规范 aud 令牌不能用于别名，别名 aud 令牌不能用于规范端点（不宽泛接受多受众）。
+    expect((await rpcCall('/api/mcp/product-dev', iterateBase, 'tools/list', undefined, store)).status).toBe(401);
+    expect((await rpcCall('/api/mcp/product-ops', opsBase, 'tools/list', undefined, store)).status).toBe(401);
+    expect((await rpcCall('/api/mcp', iterateAlias, 'tools/list', undefined, store)).status).toBe(401);
+    expect((await rpcCall('/api/mcp', opsAlias, 'tools/list', undefined, store)).status).toBe(401);
+    // 旧 company.work 令牌不能借别名扩权：规范 aud 被精确 audience 拒绝；别名 aud + 旧 scope 403。
+    expect((await rpcCall('/api/mcp/product-ops', legacy, 'tools/list', undefined, store)).status).toBe(401);
+    const legacyAliasAud = await token('openid company.work', `${ORIGIN}/api/mcp/product-ops`);
+    expect((await rpcCall('/api/mcp/product-ops', legacyAliasAud, 'tools/list', undefined, store)).status).toBe(403);
+    // 规范端点存量场景令牌（aud 仍是 /api/mcp）保持可用。
+    expect((await rpcCall('/api/mcp', await token('product.ops'), 'tools/list', undefined, store)).status).toBe(200);
   });
 
   test('无 scope / 未知 scope 仍 401；旧 company.work tools/list 保持 18 个旧工具（不含 work_next）', async () => {
@@ -181,10 +191,12 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
       .toEqual(withoutDocs('product.ops'));
     expect(toolNames((await rpcCall('/api/mcp', combined, 'tools/list', undefined, store)).body))
       .toEqual(['company_job', 'company_landscape', 'task_context', 'task_current', 'work_next']);
-    // 别名同样裁剪默认场景，且不并集。
-    expect(toolNames((await rpcCall('/api/mcp/product-dev', iterate, 'tools/list', undefined, store)).body))
+    // 别名同样裁剪默认场景，且不并集（别名使用各自精确 audience）。
+    expect(toolNames((await rpcCall('/api/mcp/product-dev',
+      await token('product.iterate', `${ORIGIN}/api/mcp/product-dev`), 'tools/list', undefined, store)).body))
       .toEqual(withoutDocs('product.iterate'));
-    expect(toolNames((await rpcCall('/api/mcp/self-upgrade', selfUpgrade, 'tools/list', undefined, store)).body))
+    expect(toolNames((await rpcCall('/api/mcp/self-upgrade',
+      await token('company.self_upgrade', `${ORIGIN}/api/mcp/self-upgrade`), 'tools/list', undefined, store)).body))
       .toEqual(withoutDocs('company.self_upgrade'));
   });
 
@@ -207,15 +219,54 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     }
   });
 
-  test('实际 HTTP 路由：三个别名与旧端点存在；未知 /api/mcp/... 仍 404', async () => {
+  test('实际 HTTP 路由：三个别名 discovery 401 与标准 metadata URI 可达；规范端点保持原样', async () => {
     const env = testEnvForWorker() as never;
-    for (const path of ['/api/mcp/self-upgrade', '/api/mcp/product-dev', '/api/mcp/product-ops', '/api/mcp']) {
+    const aliases: Array<[string, string]> = [
+      ['/api/mcp/self-upgrade', 'company.self_upgrade'],
+      ['/api/mcp/product-dev', 'product.iterate'],
+      ['/api/mcp/product-ops', 'product.ops'],
+    ];
+    const canonicalResponse = await worker.fetch(new Request(`${ORIGIN}/api/mcp`, { method: 'POST' }), env);
+    expect(canonicalResponse.status).toBe(401);
+    expect(canonicalResponse.headers.get('www-authenticate'))
+      .toContain(`resource_metadata="${ORIGIN}/api/mcp/.well-known/oauth-protected-resource"`);
+    const canonicalMetadata = await worker.fetch(new Request(`${ORIGIN}/api/mcp/.well-known/oauth-protected-resource`), env);
+    expect(canonicalMetadata.status).toBe(200);
+    expect(await canonicalMetadata.json()).toEqual({
+      resource: `${ORIGIN}/api/mcp`,
+      authorization_servers: ['https://o.test.invalid/t/company'],
+      scopes_supported: ['openid', 'company.work'],
+      bearer_methods_supported: ['header'],
+    });
+    const standardCanonical = await worker.fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/api/mcp`), env);
+    expect(standardCanonical.status).toBe(200);
+    expect(await standardCanonical.json()).toEqual(await (await worker.fetch(
+      new Request(`${ORIGIN}/api/mcp/.well-known/oauth-protected-resource`), env)).json());
+
+    for (const [path, scope] of aliases) {
       const response = await worker.fetch(new Request(`${ORIGIN}${path}`, { method: 'POST' }), env);
       expect(response.status, path).toBe(401);
-      expect(response.headers.get('www-authenticate'), path).toContain(`resource_metadata="${ORIGIN}/api/mcp/.well-known/oauth-protected-resource"`);
+      const metadataUri = `${ORIGIN}/.well-known/oauth-protected-resource${path}`;
+      expect(response.headers.get('www-authenticate'), path).toContain(`resource_metadata="${metadataUri}"`);
+      const metadata = await worker.fetch(new Request(metadataUri), env);
+      expect(metadata.status, metadataUri).toBe(200);
+      const metadataBody = await metadata.json();
+      expect(metadataBody, metadataUri).toEqual({
+        resource: `${ORIGIN}${path}`,
+        issuer: 'https://o.test.invalid/t/company',
+        authorization_servers: ['https://o.test.invalid/t/company'],
+        scopes_supported: [scope],
+        bearer_methods_supported: ['header'],
+      });
+      // 兼容嵌套写法也可达（不对外宣告）。
+      const nested = await worker.fetch(new Request(`${ORIGIN}${path}/.well-known/oauth-protected-resource`), env);
+      expect(nested.status, path).toBe(200);
+      expect(await nested.json()).toEqual(metadataBody);
     }
     const missing = await worker.fetch(new Request(`${ORIGIN}/api/mcp/not-an-alias`, { method: 'POST' }), env);
     expect(missing.status).toBe(404);
+    const unknownMetadata = await worker.fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/api/mcp/not-an-alias`), env);
+    expect(unknownMetadata.status).toBe(404);
   });
 });
 
@@ -317,7 +368,7 @@ describe('v0.13.147 work_next 只读排序与事实边界', () => {
       ],
     };
     const { db } = scopeDb(shape);
-    const value = await token('product.ops');
+    const value = await token('product.ops', `${ORIGIN}/api/mcp/product-ops`);
     const { body } = await rpcCall('/api/mcp/product-ops', value, 'tools/call', { name: 'work_next', arguments: {} }, db);
     const data = toolResult(body)?.structuredContent as Record<string, unknown>;
     expect(data.status).toBe('idle');

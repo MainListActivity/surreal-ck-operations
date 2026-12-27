@@ -54,7 +54,10 @@ export function createOwnerServer(options: OwnerServerOptions) {
           version: options.env.OWNER_RELEASE_VERSION ?? version,
           sha: options.env.OWNER_RELEASE_SHA ?? null,
         });
-      if (incoming.pathname !== '/api' && !incoming.pathname.startsWith('/api/'))
+      const api = incoming.pathname === '/api' || incoming.pathname.startsWith('/api/');
+      const oauthMetadata = incoming.pathname === '/.well-known/oauth-protected-resource' ||
+        incoming.pathname.startsWith('/.well-known/oauth-protected-resource/');
+      if (!api && !oauthMetadata)
         return reply(404, { error: 'Not Found' });
       // 对固定长度摘要恒时比较；不按输入密钥长度提前返回，也不将密钥送入业务处理器。
       if (!timingSafeEqual(expectedKey, digest(request.headers.get('x-company-proxy-key') ?? '')))
