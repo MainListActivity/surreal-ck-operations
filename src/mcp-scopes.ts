@@ -10,7 +10,9 @@
  * - 令牌带一个或多个场景 scope：生效工具 = 所有场景 scope 工具集的交集（保守；组合多 scope 不会并集扩权）。
  *   旧 `company.work` 不扩大场景工具集。
  * - 路径别名 /api/mcp/self-upgrade、/api/mcp/product-dev、/api/mcp/product-ops 只裁剪默认场景：
- *   令牌必须自身带对应场景 scope，否则 403；别名不改变 OAuth 资源标识（aud 仍为 <origin>/api/mcp）。
+ *   令牌必须自身带对应场景 scope，否则 403；别名是独立资源（精确 aud，见 v0.13.148）。
+ * - `/api/mcp/g/<code>` 是老板签发的独立授权接入（v0.13.149），不走 OAuth、不在本文件的别名表；
+ *   鉴权与实时有效期核对见 src/mcp-grants.ts。
  * - 未知 scope 名忽略；没有任何受支持 scope 的令牌仍按未授权拒绝（401）。
  */
 

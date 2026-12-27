@@ -76,6 +76,9 @@
 | 公司 MCP 主体登记清单（仅老板） | `sck owner mcp.principal.list '{}'` |
 | 登记或更新一个 MCP 主体（仅老板；providers 为允许的员工 provider 列表，enabled=false 即停用） | `sck owner mcp.principal.set '{"sub":"devin-cloud-user","providers":["devin-cloud"],"label":"Devin Cloud","enabled":true}'` |
 | 近 7 天「令牌有效但主体未登记/已停用」的 MCP 尝试（仅老板；按 sub 聚合，最多 20 条） | `sck owner mcp.principal.pending '{}'` |
+| 签发独立场景 MCP 授权接入地址（仅老板；完整 URL 只回执一次，勿写入聊天/截图；库只存哈希） | `sck owner mcp.grant.issue '{"label":"ops-ro","scope":"product.ops","projects":["ops"],"origin":"https://company.maplayer.top"}'` |
+| 列出 MCP 授权（脱敏 ID/前缀/范围/状态；不含完整地址） | `sck owner mcp.grant.list '{}'` |
+| 按非秘密 ID 撤销 MCP 授权（旧会话与新连接立即 401） | `sck owner mcp.grant.revoke '{"id":"g_…"}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
 | 签发协调身份（仅老板；一次完成：令牌只写入 `private/coord/<sub>.token`（0600），结果只返回路径） | `sck owner coord.principal.issue '{"sub":"coord-01","label":"协调席","projects":["surreal_ck"],"tasks":[],"roles":[],"capabilities":["read"],"ttlDays":30}'` |
 | 协调身份登记（仅老板；不含令牌） | `sck owner coord.principal.list '{}'` |

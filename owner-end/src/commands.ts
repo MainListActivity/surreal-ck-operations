@@ -14,6 +14,7 @@ import { audit, decide, type AuditEntry } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import type { CompanyDatabase } from '../../src/database.ts';
 import { OutboundMessageStore, type OutboundMessage } from '../../src/outbound-messages.ts';
+import { mcpGrantAuditSafe } from '../../src/mcp-grants.ts';
 import { ownerApi, RUNNER_ONLY_COMMANDS, type OwnerApiContext } from '../../src/owner-api.ts';
 import { OwnerDesk } from '../../src/owner.ts';
 import { Workforce } from '../../src/workforce.ts';
@@ -167,7 +168,9 @@ async function audited<T>(db: Surreal, base: AuditBase, run: () => Promise<T>): 
     }
     throw error;
   }
-  await audit(db, { ...base, outcome: 'ok', result, summary });
+  // mcp.grant.issue 的完整接入地址只回执给老板一次；审计只存脱敏结果摘要，不落 url/code。
+  const auditResult = base.command === 'mcp.grant.issue' ? mcpGrantAuditSafe(result) : result;
+  await audit(db, { ...base, outcome: 'ok', result: auditResult, summary });
   return result;
 }
 

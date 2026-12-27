@@ -33,6 +33,7 @@ import type { AgentAction, AgentActivity } from './agent-activity.ts';
 import { redactSecrets } from './ops/redact.ts';
 import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
+import { mcpGrantIssue, mcpGrantList, mcpGrantRevoke } from './mcp-grants.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { observationRecordId } from './landscape-report.ts';
 import { parseCoordinationGrant, parseOwnerProjects, readCoordinationResolutions, readCoordinationSeats, readCoordinationSnapshot } from './coordination.ts';
@@ -403,6 +404,9 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       return { principals: await mcpPrincipalUpsert(db, parseMcpPrincipal(input), grant, a) };
     }
     case 'mcp.principal.pending': return { pending: await mcpPendingPrincipals(db) };
+    case 'mcp.grant.issue': return mcpGrantIssue(db, input, a);
+    case 'mcp.grant.list': return mcpGrantList(db);
+    case 'mcp.grant.revoke': return mcpGrantRevoke(db, input, a);
     case 'mcp.budget.set': return mcpBudgetSet(db, input);
 
     // ---- 故障恢复授权 ----

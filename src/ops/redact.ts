@@ -10,6 +10,8 @@ export function redactText(text: string, known: readonly string[] = []): string 
   let out = text.replace(PEM_PRIVATE_KEY, MASK).replace(JWT, MASK);
   out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, `Bearer ${MASK}`)
     .replace(/\b(?:sk-(?:ant-)?|gh[pousr]_)[A-Za-z0-9_-]{10,}/g, MASK)
+    // MCP 授权接入路径：/api/mcp/g/<code> 本身即秘密，日志/摘要一律脱敏。
+    .replace(/\/api\/mcp\/g\/[A-Za-z0-9_-]{8,}/g, `/api/mcp/g/${MASK}`)
     .replace(/(\b["']?(?:[\w-]{0,80}(?:token|password|passwd|secret|api[_-]?key)|authorization)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}]+)/gi, `$1${MASK}`);
   for (const secret of known) if (secret.length >= 6) out = out.split(secret).join(MASK);
   return out;
