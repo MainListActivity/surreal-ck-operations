@@ -286,6 +286,23 @@ test('0.13.146：正文恶意凭据脱敏（私钥/账号口令形状），缺�
   expect(decisions[1]).toMatchObject({ text: '', textStatus: 'unknown' });
 });
 
+test('0.13.146：跨 4000 字符切片边界的未闭合私钥/JWT/URL 账号口令仍被遮蔽', () => {
+  const cutPem = `说明 ${'文'.repeat(600)}-----BEGIN RSA PRIVATE KEY-----\n${'B'.repeat(800)}`;
+  const cutJwt = '说明 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eXoifQ';
+  const cutUrl = '说明 https://alice:s3cretpass';
+  const decisions = coordinationDecisionsOf({ state: 'review', version: 2, reviewer_role: 'qa' }, [
+    { id: 'audit:a', action: 'return', actor: 'coordinator:c', version: 2, at: T0, evidence: cutPem },
+    { id: 'audit:b', action: 'return', actor: 'coordinator:c', version: 2, at: T0, evidence: cutJwt },
+    { id: 'audit:c', action: 'return', actor: 'coordinator:c', version: 2, at: T0, evidence: cutUrl },
+  ]);
+  expect(decisions[0].text).not.toContain('PRIVATE KEY');
+  expect(decisions[0].text).not.toContain('B'.repeat(50));
+  expect(decisions[1].text).not.toContain('eyJ');
+  expect(decisions[1].text).not.toContain('eyJzdWIiOiJ4eXoifQ');
+  expect(decisions[2].text).not.toContain('s3cretpass');
+  expect(decisions[2].text).toContain('https://[redacted]');
+});
+
 test('0.13.146：结果有数量与长度上限；当前与历史按版本区分；空列表为空数组', () => {
   const rows = Array.from({ length: 20 }, (_, index) => ({
     id: `audit:${index}`, action: 'return', actor: 'coordinator:c', version: 100 - index, at: T0, evidence: 'x'.repeat(5000),

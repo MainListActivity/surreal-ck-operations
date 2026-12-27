@@ -18,21 +18,29 @@ const isoOf = isoDateTimeOf;
  *   不是独立 QA；owner_approve 记为 owner 裁决；
  * - 员工 return / accept 只在 actor 是任务当前验收人且非提交人时记为 independent_qa（独立 QA），
  *   历史行保留原 action/version/at，是否对应当前版本由 current 标明，不据此声称当前已通过；
- * - 正文先按既有 redactText 脱敏并遮蔽 URL 中的账号口令与 key 形状，再截断到 1000 字符；无正文为空串，不编造。
+ * - 正文先按既有 redactText 脱敏，并对跨 SQL 切片边界的未闭合私钥/JWT/Bearer/URL 账号口令兜底遮蔽，
+ *   再截断到 1000 字符；无正文为空串，不编造。
  */
 const DECISION_TEXT_LIMIT = 1000;
 const DECISION_ROWS = 20;
 const DECISION_KEEP = 5;
 const DECISION_BEARER = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const DECISION_URL_CREDENTIAL = /(?<![a-z0-9+.-])(?=([a-z0-9+.-]*[a-z][a-z0-9+.-]*))\1:\/\/[^\s/?#@"']+@/gi;
+const DECISION_URL_UNCLOSED_CREDENTIAL = /(?<![a-z0-9+.-])(?=([a-z0-9+.-]*[a-z][a-z0-9+.-]*))\1:\/\/[^\s/?#@"']*:[^\s/?#@"']*$/gi;
 const DECISION_KEY_SHAPE = /\bsk-[A-Za-z0-9_-]{8,}/g;
-const redactSummaryText = (value: string): string => redactText(value)
+// SQL 只取前 4000 字符，完整私钥/JWT/URL 凭证可能被切在边界上；未闭合形状必须从敏感起点遮蔽到末尾。
+const DECISION_UNCLOSED_PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/;
+const DECISION_PARTIAL_JWT = /\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)*/g;
+export const redactProjectionText = (value: string): string => redactText(value)
+  .replace(DECISION_UNCLOSED_PRIVATE_KEY, '[redacted]')
+  .replace(DECISION_PARTIAL_JWT, '[redacted]')
   .replace(DECISION_BEARER, 'Bearer [redacted]')
   .replace(DECISION_URL_CREDENTIAL, '$1://[redacted]@')
+  .replace(DECISION_URL_UNCLOSED_CREDENTIAL, '$1://[redacted]')
   .replace(DECISION_KEY_SHAPE, '[redacted]');
 const summaryTextOf = (evidence: unknown): string => {
   if (typeof evidence !== 'string') return '';
-  return redactSummaryText(evidence).slice(0, DECISION_TEXT_LIMIT);
+  return redactProjectionText(evidence).slice(0, DECISION_TEXT_LIMIT);
 };
 const tableOfRecord = (value: unknown): string | undefined => {
   if (value instanceof RecordId) {

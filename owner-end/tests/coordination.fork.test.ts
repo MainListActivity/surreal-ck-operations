@@ -602,8 +602,12 @@ run('coordination_task decisions：真实 QA 两次退回与最终验收的正�
   const proof = (claim: { task: { id: string; version: number }; deliveryId: string; fence: number }) =>
     ({ taskId: claim.task.id, deliveryId: claim.deliveryId, fence: claim.fence, expectedVersion: claim.task.version });
   const evidence = (text: string) => ({ text, idempotencyKey: crypto.randomUUID() });
-  await core.submit(eng, proof(await core.claim(eng, created.id)), evidence('提交一：自测通过，附 https://alice:supersecretvalue@example.invalid/run 与 Bearer abc.def-ghi'));
-  await core.returnTask(qa, proof(await core.claim(qa, created.id)), evidence(`第一次退回：验收要求未覆盖回归窗口，附 https://alice:supersecretpass@example.invalid/run Bearer abc.def-ghi sk-synthetic1234567890 token=plainsecretvalue 与 ${'长'.repeat(1200)}`));
+  const longPem = ['-----BEGIN RSA PRIVATE KEY-----', 'A'.repeat(3900), '-----END RSA PRIVATE KEY-----'].join('\n');
+  const longPreamble = `说明文字${'文'.repeat(700)}`;
+  expect(longPreamble.length + longPem.indexOf('-----END') < 4000).toBe(false);
+  expect(longPreamble.length + longPem.indexOf('-----BEGIN') > 4000).toBe(false);
+  await core.submit(eng, proof(await core.claim(eng, created.id)), evidence(`提交一：自测通过，附 https://alice:supersecretvalue@example.invalid/run 与 Bearer abc.def-ghi ${longPem}`));
+  await core.returnTask(qa, proof(await core.claim(qa, created.id)), evidence(`第一次退回：验收要求未覆盖回归窗口，附 https://alice:supersecretpass@example.invalid/run Bearer abc.def-ghi sk-synthetic1234567890 token=plainsecretvalue 与 ${'长'.repeat(1200)} ${longPreamble}${longPem}`));
   await core.submit(eng, proof(await core.claim(eng, created.id)), evidence('提交二：补齐回归窗口证据与完整运行记录。'));
   await core.returnTask(qa, proof(await core.claim(qa, created.id)), evidence('第二次退回：提交二仍缺少验收环境声明与记录。'));
   await core.submit(eng, proof(await core.claim(eng, created.id)), evidence('提交三：补齐验收环境与机器证据及完整记录。'));
@@ -617,6 +621,9 @@ run('coordination_task decisions：真实 QA 两次退回与最终验收的正�
   const detailReports = detail.reports as Array<Record<string, unknown>>;
   expect(detailReports.map(row => row.action)).toEqual(['submit', 'submit', 'submit']);
   expect(String(detailReports[0].text)).toContain('提交三');
+  expect(String(detailReports[2].text)).toContain('提交一');
+  expect(String(detailReports[2].text)).not.toContain('BEGIN RSA PRIVATE KEY');
+  expect(String(detailReports[2].text)).not.toContain('A'.repeat(200));
   expect(Array.isArray(detail.evidence)).toBe(true);
   expect(Array.isArray(detail.resolutions)).toBe(true);
   const decisions = detail.decisions as Array<Record<string, unknown>>;
@@ -638,6 +645,9 @@ run('coordination_task decisions：真实 QA 两次退回与最终验收的正�
   expect(scrutinized).not.toContain('abc.def-ghi');
   expect(scrutinized).not.toContain('sk-synthetic1234567890');
   expect(scrutinized).not.toContain('plainsecretvalue');
+  expect(scrutinized).not.toContain('BEGIN RSA PRIVATE KEY');
+  expect(scrutinized).not.toContain('PRIVATE KEY');
+  expect(scrutinized).not.toContain('A'.repeat(200));
   expect(scrutinized).toContain('https://[redacted]@example.invalid/run');
   // 同一个真实入口（MCP coordination_task）返回同一投影。
   const viaMcp = await mcp('coordination_task', { taskId: created.id }, 'synthetic-create-check');

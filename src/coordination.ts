@@ -5,7 +5,7 @@ import { CompanyError } from './core-errors.ts';
 import { ACCEPTANCE_CRITERIA_VERSION, baselineAcceptanceCriteria } from './acceptance.ts';
 import { isoDateTimeOf } from './iso-time.ts';
 import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
-import { coordinationDecisionsOf } from './coordination-decisions.ts';
+import { coordinationDecisionsOf, redactProjectionText } from './coordination-decisions.ts';
 export { coordinationDecisionsOf, type CoordinationDecision, type CoordinationDecisionSourceKind } from './coordination-decisions.ts';
 import {
   COORDINATION_PINNED_MODELS, isCoordinationPinnedModel, type CoordinationPinnedModel,
@@ -388,7 +388,7 @@ const recordText = (value: unknown): string => value instanceof RecordId ? value
  * 统一截到毫秒 ISO；无法识别的时间返回空串，排在最前，不会冒充最新事实。
  */
 const isoOf = isoDateTimeOf;
-const bodyOf = (evidence: string): string => redactText(evidence).slice(0, 2000);
+const bodyOf = (evidence: string): string => redactProjectionText(evidence).slice(0, 2000);
 
 /** 模型自报正文：脱敏、截断；空正文视为没有正文，不写 text 字段。 */
 const textOf = (evidence: unknown): string | undefined => {
