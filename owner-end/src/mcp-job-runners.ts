@@ -3,6 +3,8 @@
  *
  * Worker / 未 install 时 McpDeps 不带 runner → 工具 fail-closed（not_configured）。
  * 本模块只依赖 jobs 与契约解析，不引入 broker/origin/child_process。
+ *
+ * v0.13.154：verify_auth 经 ECDH 短效密封交付——私钥只留本进程内存，作业库无明文 ticket。
  */
 import type { Surreal } from 'surrealdb';
 import { CompanyError } from '../../src/core-errors.ts';
@@ -12,6 +14,7 @@ import {
   mcpBoundJobResultAuditSafe,
 } from '../../src/mcp-bound-jobs.ts';
 import type { CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { createMcpTicketSealKeypair, isMcpSealedTicket } from '../../src/mcp-ticket-seal.ts';
 import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
 import { enqueueJob, scrubJobResult, waitForJob, jobFailure, JOB_WAIT_MS } from './jobs.ts';
 
@@ -62,43 +65,58 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
       async issue(input) {
         // expiresAt：短效作业授权窗（默认 2 分钟），执行端交付前再核 grant。
         const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();
-        const { jobId, result } = await runBoundJob(deps, MCP_VERIFY_AUTH_JOB, {
-          subject: input.subject,
-          projects: [input.project],
-          roles: [...input.roles],
-          expiresAt,
-          project: input.project,
-          alias: input.alias,
-          ...(input.env ? { env: input.env } : {}),
-        }, input.subject);
-        const row = asRecord(result);
-        const ticket = row.ticket;
-        const username = row.username;
-        const exp = row.expiresAt;
-        const env = row.env;
-        if (typeof ticket !== 'string' || !ticket) {
-          throw new CompanyError('forbidden', '签发结果缺少合法票据，拒绝交付');
+        // 短效密封：私钥只在本闭包/进程内存，作业 input 仅带公钥。
+        const keypair = createMcpTicketSealKeypair();
+        try {
+          const { jobId, result } = await runBoundJob(deps, MCP_VERIFY_AUTH_JOB, {
+            subject: input.subject,
+            projects: [input.project],
+            roles: [...input.roles],
+            expiresAt,
+            project: input.project,
+            alias: input.alias,
+            deliverySeal: keypair.seal,
+            ...(input.env ? { env: input.env } : {}),
+          }, input.subject);
+          const row = asRecord(result);
+          // 硬拒绝明文回落：执行端必须只交 sealedTicket。
+          if (typeof row.ticket === 'string' && row.ticket) {
+            throw new CompanyError('forbidden', '执行端回落明文票据，拒绝交付');
+          }
+          const sealed = row.sealedTicket;
+          if (!isMcpSealedTicket(sealed)) {
+            throw new CompanyError('forbidden', '签发结果缺少合法密封票据，拒绝交付');
+          }
+          const ticket = keypair.open(sealed);
+          const username = row.username;
+          const exp = row.expiresAt;
+          const env = row.env;
+          if (typeof ticket !== 'string' || !ticket) {
+            throw new CompanyError('forbidden', '签发结果缺少合法票据，拒绝交付');
+          }
+          if (typeof username !== 'string' || !username) {
+            throw new CompanyError('forbidden', '签发结果缺少 username，拒绝交付');
+          }
+          if (typeof exp !== 'string' || !exp) {
+            throw new CompanyError('forbidden', '签发结果缺少 expiresAt，拒绝交付');
+          }
+          // 打开后立即剥除作业中的密封密文与任何残留。
+          const db = await deps.db();
+          await scrubJobResult(db, jobId, mcpBoundJobResultAuditSafe(MCP_VERIFY_AUTH_JOB, row));
+          return {
+            env: typeof env === 'string' && env ? env : (input.env ?? 'production'),
+            username,
+            expiresAt: exp,
+            ticket,
+            ...(row.accountResult === 'created' || row.accountResult === 'repaired' || row.accountResult === 'exists'
+              ? { accountResult: row.accountResult }
+              : {}),
+            ...(typeof row.limitations === 'string' ? { limitations: row.limitations } : {}),
+            ...(typeof row.renewal === 'string' ? { renewal: row.renewal } : {}),
+          };
+        } finally {
+          keypair.dispose();
         }
-        if (typeof username !== 'string' || !username) {
-          throw new CompanyError('forbidden', '签发结果缺少 username，拒绝交付');
-        }
-        if (typeof exp !== 'string' || !exp) {
-          throw new CompanyError('forbidden', '签发结果缺少 expiresAt，拒绝交付');
-        }
-        // 同步取回后立即剥除作业中的明文票据。
-        const db = await deps.db();
-        await scrubJobResult(db, jobId, mcpBoundJobResultAuditSafe(MCP_VERIFY_AUTH_JOB, row));
-        return {
-          env: typeof env === 'string' && env ? env : (input.env ?? 'production'),
-          username,
-          expiresAt: exp,
-          ticket,
-          ...(row.accountResult === 'created' || row.accountResult === 'repaired' || row.accountResult === 'exists'
-            ? { accountResult: row.accountResult }
-            : {}),
-          ...(typeof row.limitations === 'string' ? { limitations: row.limitations } : {}),
-          ...(typeof row.renewal === 'string' ? { renewal: row.renewal } : {}),
-        };
       },
     },
     cloudDiagnose: {

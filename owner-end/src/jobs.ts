@@ -179,11 +179,14 @@ function viewOf(row: Row, detail: boolean): JobView {
   return view;
 }
 
-/** 避免 jobs.ts 静态依赖 mcp-verify 模块进部分图；运行时动态剥除。 */
+/** 避免 jobs.ts 静态依赖 mcp-verify 模块进部分图；运行时动态剥除明文与密封密文。 */
 function awaitableVerifyAuthAuditSafe(value: unknown): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
   const row = { ...(value as Record<string, unknown>) };
-  for (const key of ['ticket', 'token', 'accessToken', 'password', 'secret', 'session', 'refreshToken']) {
+  for (const key of [
+    'ticket', 'sealedTicket', 'deliverySeal', 'token', 'accessToken',
+    'password', 'secret', 'session', 'refreshToken', 'privateKey',
+  ]) {
     delete row[key];
   }
   return row;

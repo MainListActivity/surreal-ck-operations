@@ -269,6 +269,49 @@ const INVITE_WAIT_MS = 480_000;         // total budget per tool call; a same-ke
 
 const invalid = (message: string) => new CompanyError('invalid', message);
 
+/**
+ * MCP cloud_diagnose health 回执守卫：拒绝 SPA/HTML 冒充健康数据。
+ * health() 对任意 200 都会包一层 reachable/status/body；老板端对未知路径回 HTML。
+ */
+export function assertMcpHealthSummary(value: unknown, project: string): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new CompanyError('not_configured', `project ${project} health 回执形态不是健康摘要`, false, {
+      need: ['project_env.health_url 指向 JSON 健康面'],
+      project,
+    });
+  }
+  const row = value as Record<string, unknown>;
+  const body = row.body;
+  if (typeof body === 'string' && /^\s*</.test(body)) {
+    throw new CompanyError('not_configured', `project ${project} health 端点返回 HTML，不是脱敏健康数据`, false, {
+      need: ['project_env.health_url 指向 JSON 健康面（禁止 SPA html）'],
+      project,
+      contentHint: 'html',
+    });
+  }
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    // JSON 对象：接受（含 {ok:true} / {status:"ok"} 等）。
+    return;
+  }
+  // 无 JSON body 时至少要求 ok===true 且非 HTML（部分探针只回 status/ok）。
+  if (row.ok === true && row.reachable === true && (typeof body !== 'string' || body.length === 0)) {
+    return;
+  }
+  if (typeof body === 'string' && body.length > 0 && !/^\s*</.test(body)) {
+    // 非 HTML 文本（极少见）；仍拒绝，要求结构化 JSON。
+    throw new CompanyError('not_configured', `project ${project} health 端点未返回 JSON 健康摘要`, false, {
+      need: ['project_env.health_url 指向 JSON 健康面'],
+      project,
+    });
+  }
+  if (body === undefined || body === null) {
+    throw new CompanyError('not_configured', `project ${project} health 端点无可用 JSON 正文`, false, {
+      need: ['project_env.health_url 指向 JSON 健康面'],
+      project,
+    });
+  }
+}
+
 /** Last few sanitized login hops for audit lines: enough to locate a flow, small enough to stay readable. */
 const tailHops = (trace: string, n = 4): string => trace.split(' | ').slice(-n).join(' | ');
 
@@ -509,7 +552,11 @@ export class OpsBroker {
       project: input.project,
       leaseFence: 0,
     };
-    const ctx = await this.context(scope, input.env);
+    // 诊断类工具：基础设施项目（如 sck_company）可仅有 url/healthUrl、无完整 product broker；
+    // 登录/ensure 仍要求完整 broker。MCP 授权已在 executeMcpBoundJob 核过。
+    const ctx = input.tool === 'ops_health'
+      ? await this.diagnoseHealthContext(scope, input.env)
+      : await this.context(scope, input.env);
     // 合成账号登录：ensure（可选）+ passwordLogin，票据=accessToken，不进 SessionStore。
     if (input.tool === 'ops_login') {
       const alias = canonicalAlias(input.args.alias);
@@ -556,7 +603,12 @@ export class OpsBroker {
     if (!handler) throw invalid(`unknown ops tool: ${input.tool}`);
     const outcome = await handler(ctx, input.args);
     if (outcome.audit) await this.audit(ctx, outcome.audit.action, outcome.audit.evidence).catch(() => undefined);
-    if (input.tool === 'ops_health' || input.tool.startsWith('ops_origin_') || input.tool === 'ops_release_diagnose') {
+    if (input.tool === 'ops_health') {
+      // SPA/HTML 200 不是健康数据；缺真实健康面必须 fail-closed。
+      assertMcpHealthSummary(outcome.value, input.project);
+      return { env: ctx.env, summary: outcome.value, status: 'ok' as const };
+    }
+    if (input.tool.startsWith('ops_origin_') || input.tool === 'ops_release_diagnose') {
       return { env: ctx.env, summary: outcome.value, status: 'ok' as const };
     }
     return outcome.value;
@@ -674,6 +726,40 @@ export class OpsBroker {
     const cfg = parseBrokerConfig(row.broker);
     if (!cfg.roles.includes(scope.actor.role)) throw new CompanyError('forbidden', `role ${scope.actor.role} may not use ops tools on ${scope.project}/${row.name}`);
     return { scope, env: row.name, cfg, row };
+  }
+
+  /**
+   * ops_health 专用：优先完整 broker；无 broker 时**必须**有显式 healthUrl。
+   * 禁止用 product.url+/health 回退——公司老板端 SPA 会对任意路径回 200 HTML，
+   * 不能冒充健康数据面（v0.13.154 QA F3）。
+   */
+  private async diagnoseHealthContext(scope: OpsScope, requested: unknown): Promise<Ctx> {
+    try {
+      return await this.context(scope, requested);
+    } catch (error) {
+      if (!(error instanceof CompanyError) || error.code !== 'not_configured') throw error;
+    }
+    if (requested !== undefined && typeof requested !== 'string') throw invalid('env must be a string');
+    const rows = await this.deps.projects.brokerEnvs(scope.project);
+    const row = requested ? rows.find(r => r.name === requested)
+      : rows.length === 1 ? rows[0] : rows.find(r => r.name === 'production');
+    const healthUrl = typeof row?.healthUrl === 'string' ? row.healthUrl.trim() : '';
+    if (!row || !healthUrl) {
+      throw new CompanyError('not_configured', `project ${scope.project} has no healthUrl for cloud_diagnose health`, false, {
+        need: ['project_env.health_url（显式健康 JSON 端点；禁止仅靠 url+/health 回退 SPA）'],
+        project: scope.project,
+        ...(row?.url ? { urlPresentWithoutHealthUrl: true } : {}),
+      });
+    }
+    // 最小桩：只满足 health() 读 healthUrl；roles 放行当前已核过的 MCP 岗位。
+    const cfg = {
+      roles: [scope.actor.role],
+      idp: { issuer: 'https://invalid.local', clientId: 'mcp-diagnose', redirectUri: 'https://invalid.local/cb', scope: 'openid' },
+      product: { url: row.url ?? healthUrl },
+      accounts: { prefix: 'mcp-', emailDomain: 'invalid.local', workspacePrefix: 'mcp-' },
+      limits: { workspacesPerDay: 0, accountsPerDay: 0 },
+    } as BrokerConfig;
+    return { scope, env: row.name, cfg, row: { ...row, healthUrl } };
   }
 
   /**

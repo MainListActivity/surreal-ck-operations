@@ -97,6 +97,8 @@ import { dirname, join } from "node:path";
 import { hostname } from "node:os";
 import { serviceHome } from "./env.ts";
 import { subscribeWake, TickGate } from "../cloud/wake.ts";
+import { OPS_JOB_DRAIN_MS, startOpsJobDrain } from "./ops-job-drain.ts";
+export { OPS_JOB_DRAIN_MS } from "./ops-job-drain.ts";
 import { sweepArchiveBatches, sweepInstanceDirs } from "../dispatcher/lifecycle-gc.ts";
 import { magpieBase, missingFrom, poolRoom, readMagpieQuotas, type MagpieUsageEntry } from "../dispatcher/magpie-quota.ts";
 import { readProviderQuotas, readQuotaEntries } from "../dispatcher/quota-store.ts";
@@ -491,10 +493,11 @@ type WakeClient = Parameters<typeof subscribeWake>[0];
 /**
  * 在一个会话上订阅派工相关表的变化。订阅失败只记录并降级为周期 tick：绑定失败会让整次会话重建失败，
  * 不能因为一个通知订阅断掉整个会话。
+ * onChange 接收表名：ops_job 变化时可立即 drain，不必等派工 tick。
  */
-async function wakeOnLive(client: WakeClient, onChange: () => void): Promise<() => Promise<void>> {
+async function wakeOnLive(client: WakeClient, onChange: (table: string) => void): Promise<() => Promise<void>> {
   try {
-    return await subscribeWake(client, () => onChange());
+    return await subscribeWake(client, (table) => onChange(table));
   } catch (error) {
     console.warn(`LIVE 唤醒订阅失败，本会话改由周期 tick 兜底：${(error as Error).message}`);
     return async () => {};
@@ -520,6 +523,16 @@ export function startDispatch(server: PluginServerContext): RunnerControl {
   let lastTickSignal: TickStallSignal = {};
   let skippedStreak = 0;
   let escalationBusy = false;
+  // v0.13.154：运维作业独立排空，不绑派工 tick（见 OPS_JOB_DRAIN_MS / ops-job-drain.ts）。
+  const opsJobDrain = startOpsJobDrain({
+    intervalMs: OPS_JOB_DRAIN_MS,
+    drain: () => company().then(ctx => {
+      if (!ctx.opsJobs) return;
+      return ctx.opsJobs.drain();
+    }),
+    onError: (error) => console.warn(`ops job drain failed: ${(error as Error).message}`),
+  });
+  const drainOpsJobs = () => opsJobDrain.kick();
   const evaluateIncidents = async (ctx: Company, tick: TickStallSignal) => {
     const recover = () => ctx.db.writeScopeRecovery?.();
     try {
@@ -633,7 +646,11 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
             wait = Math.max(wait, CLOUD_FALLBACK_MS);
             cloudWake ??= new TickGate({ minGapMs: 1000, fallbackMs: CLOUD_FALLBACK_MS });
             const gate = cloudWake;
-            cloudBinding ??= ctx.db.bindSession(client => wakeOnLive(client, () => gate.request())).then(
+            cloudBinding ??= ctx.db.bindSession(client => wakeOnLive(client, (table) => {
+              gate.request();
+              // ops_job 入队立即排空，不等当前派工 tick 结束（修复 25s 等待窗内未认领）。
+              if (table === 'ops_job') opsJobDrain.onLiveOpsJob();
+            })).then(
               unbind => { liveUnbind = unbind; },
               error => {
                 cloudBinding = undefined;
@@ -642,8 +659,8 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
             );
             cloudWake.started();
           }
-          // 运维作业：认领并执行排队中的 ops_job。不等待派工 tick，长作业不挡住派工。
-          if (ctx.opsJobs) void ctx.opsJobs.drain().catch(error => console.warn(`ops job drain failed: ${(error as Error).message}`));
+          // 运维作业：tick 开头仍触发一次（与独立短周期/LIVE 互补，单飞合并）。
+          drainOpsJobs();
           // Refresh quota and model slots BEFORE the tick so a newly published model is
           // resolved, stale idle sessions are retired, and new work spawns on it in the
           // same dispatch pass instead of lagging one poll behind. Quota runs without a
@@ -844,6 +861,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
     stopped = true;
     clearInterval(runnerBeat);
     clearInterval(escalationTimer);
+    opsJobDrain.stop();
     stopWatch();
     interruptions.stop();
     wake?.();

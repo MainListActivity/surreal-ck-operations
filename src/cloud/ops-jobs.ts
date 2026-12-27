@@ -192,19 +192,27 @@ export function storeResult(value: unknown): string {
 }
 
 /**
- * verify_auth 作业：其余字段照常脱敏，但保留 ticket 明文供 VPS 同步 waitForJob 取回；
- * 取回后由 scrubJobResult 立即覆写。对外 jobDetail 亦剥除 ticket。
- * 注意：不能先走 storeResult 的 scrub(JSON 文本) 路径——其中对 token 键的替换会破坏 JSON。
+ * verify_auth 作业落库（v0.13.154）：禁止任何阶段把明文 ticket 写入普通作业库。
+ * 执行端只应交出 sealedTicket（ECDH+AES-GCM 密文）；若仍见 ticket 字段则剥除后按
+ * 普通 storeResult 脱敏存储。VPS 用内存私钥打开密文，随后 scrubJobResult 清掉密文。
  */
 export function storeMcpVerifyAuthResult(value: unknown): string {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return storeResult(value);
-  const row = value as Record<string, unknown>;
-  const ticket = typeof row.ticket === 'string' ? row.ticket : undefined;
-  const redacted = redactJson({ ...row, ticket: undefined }) as Record<string, unknown>;
-  if (ticket) redacted.ticket = ticket;
+  const row = { ...(value as Record<string, unknown>) };
+  // 硬剥离：即便上游误把明文塞进来，落库路径也不保留。
+  for (const key of ['ticket', 'token', 'accessToken', 'refreshToken', 'session', 'password', 'secret', 'privateKey']) {
+    delete row[key];
+  }
+  // sealedTicket 是认证密文，可短时驻留作业行；其余字段走 redactJson。
+  const sealed = row.sealedTicket;
+  delete row.sealedTicket;
+  const redacted = redactJson(row) as Record<string, unknown>;
+  if (sealed && typeof sealed === 'object' && !Array.isArray(sealed)) {
+    redacted.sealedTicket = sealed;
+  }
   const text = JSON.stringify(redacted);
   if (Buffer.byteLength(text, 'utf8') <= RESULT_LIMIT_BYTES) return text;
-  return storeResult(value);
+  return storeResult(redacted);
 }
 
 export class OpsJobRunner {

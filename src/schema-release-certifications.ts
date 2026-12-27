@@ -80,6 +80,8 @@ const CERTIFICATIONS: Readonly<Record<string, SchemaReleaseCertification>> = {
   '0.13.152': SCHEMA_078,
   // MCP 两工具接通生产执行器；不改 078 迁移计划。
   '0.13.153': SCHEMA_078,
+  // MCP 健康诊断端到端认领 + 验证票据密封；不改 078 迁移计划。
+  '0.13.154': SCHEMA_078,
 };
 
 export function schemaReleaseCertification(release: string): SchemaReleaseCertification | undefined {
