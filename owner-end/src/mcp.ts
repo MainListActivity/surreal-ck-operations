@@ -19,6 +19,11 @@ import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
+import { acceptanceMatrix } from '../../src/dispatcher/acceptance-matrix.ts';
+import { coordinationDecisionsOf } from '../../src/coordination-decisions.ts';
+import { coordinationRecord, type CoordinationGrant } from '../../src/coordination.ts';
+import { isoDateTimeOf } from '../../src/iso-time.ts';
+import { MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows, resolveMcpAccess, type McpAccess } from '../../src/mcp-scopes.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
 import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
 import { documentAudit, documentAuditName } from './docs-audit.ts';
@@ -53,7 +58,7 @@ export interface McpToken {
   clientId?: string;
 }
 
-/** 验证 MCP 访问令牌：issuer/audience/算法/签名/过期之外，scope 必须含 company.work，sub 必须非空。 */
+/** 验证 MCP 访问令牌：算法/签名/过期之外，scope 必须含受支持的 scope（旧 company.work 或三场景之一），sub 必须非空。 */
 export async function verifyMcpToken(
   token: string,
   cfg: Config,
@@ -71,7 +76,9 @@ export async function verifyMcpToken(
     throw new CompanyError('unauthorized', '令牌缺少主体声明');
   }
   const scopes = typeof payload.scope === 'string' ? payload.scope.split(/\s+/u).filter(Boolean) : [];
-  if (!scopes.includes('company.work')) throw new CompanyError('unauthorized', '令牌缺少 company.work scope');
+  if (!scopes.includes(MCP_LEGACY_SCOPE) && !scopes.some(isMcpScenarioScope)) {
+    throw new CompanyError('unauthorized', '令牌缺少受支持的 MCP scope');
+  }
   if (typeof payload.exp !== 'number') throw new CompanyError('unauthorized', '令牌缺少过期声明');
   const act = payload.act as { sub?: unknown } | undefined;
   return {
@@ -354,6 +361,7 @@ interface ToolContext {
   deps: McpDeps;
   token: McpToken;
   nowSeconds: number;
+  access: McpAccess;
 }
 
 /** 登记主体：未登记或 enabled=false 即拒绝（令牌有效，工具禁用）；每次调用重读，停用立即生效。 */
@@ -393,13 +401,16 @@ function guard<T extends Record<string, unknown>>(
   run: (args: T) => Promise<{ actor: string; task?: string; value: unknown }>,
 ) {
   return async (args: T) => {
+    const publicName = name.replace(/^mcp\./, '');
     if (documentAuditName(name)) {
       try {
+        if (!mcpAccessAllows(ctx.access, publicName)) throw forbidden('该工具不在当前 scope 内');
         return toolSuccess(await documentAudit(name, 'agent', `mcp:${ctx.token.sub}`,
           row => persistDocsAttemptOrOutcome(ctx.db, row), async () => (await run(args)).value));
       } catch (error) { return toolError(error); }
     }
     try {
+      if (!mcpAccessAllows(ctx.access, publicName)) throw forbidden('该工具不在当前 scope 内');
       const { actor, task, value } = await run(args);
       await auditCall(ctx, { actor, task, command: name, args, outcome: 'ok', result: value });
       return toolSuccess(value);
@@ -501,7 +512,235 @@ async function taskContextValue(ctx: ToolContext, task: TaskRow, taskId: string)
   return value;
 }
 
-function buildServer(ctx: ToolContext): McpServer {
+
+/** work_next：允许普通主体与已登记的协调主体；仍要求主体已登记且启用，Dot 专属规则沿用。 */
+async function workPrincipalOf(ctx: ToolContext): Promise<McpPrincipal> {
+  const principals = await mcpPrincipalsOf(ctx.db);
+  const principal = principals.find((item) => item.sub === ctx.token.sub);
+  if (!principal || !principal.enabled) throw forbidden('该主体没有登记或已停用');
+  if (principal.providers.includes(DOT_PROVIDER) && (principal.providers.length !== 1 ||
+    principals.filter((item) => item.enabled && item.providers.includes(DOT_PROVIDER)).length !== 1)) {
+    throw forbidden('Dot 须使用专属主体');
+  }
+  return principal;
+}
+
+/** 当前主体的项目/岗位/任务 grant（既有协调 grant 记录）；缺失或停用返回 undefined（不凭 provider 猜测项目）。 */
+async function workGrantOf(ctx: ToolContext): Promise<CoordinationGrant | undefined> {
+  const raw = await ctx.db.select<Record<string, unknown>>(coordinationRecord('grant', ctx.token.sub));
+  if (!raw || raw.enabled !== true || raw.subject !== ctx.token.sub) return undefined;
+  const listOf = (value: unknown): string[] | undefined =>
+    Array.isArray(value) && value.every((item) => typeof item === 'string') ? (value as string[]) : undefined;
+  const projects = listOf(raw.projects), tasks = listOf(raw.tasks), roles = listOf(raw.roles);
+  if (!projects || !tasks || !roles) return undefined;
+  const codeProjects = raw.codeProjects === undefined ? undefined : listOf(raw.codeProjects);
+  if (raw.codeProjects !== undefined && !codeProjects) return undefined;
+  return {
+    subject: ctx.token.sub, enabled: true, projects, tasks, roles,
+    ...(codeProjects && codeProjects.length ? { codeProjects } : {}),
+  };
+}
+
+const workText = (value: unknown, max: number): string =>
+  typeof value === 'string' ? clip(redactText(value), max) : '';
+
+/** 验收证据当前/历史判定：按提交 attempt 与 head 对齐（无 attempt 时回落版本号）。 */
+function workEvidenceStatus(task: Record<string, unknown>, row: Record<string, unknown>): 'current' | 'historical' {
+  const attempt = typeof task.acceptance_attempt === 'number' ? task.acceptance_attempt : undefined;
+  const rowAttempt = typeof row.attempt === 'number' ? row.attempt : undefined;
+  const head = typeof task.acceptance_head === 'string' ? task.acceptance_head : undefined;
+  if (attempt !== undefined && rowAttempt !== undefined) {
+    return rowAttempt === attempt && (head === undefined || row.sha === head) ? 'current' : 'historical';
+  }
+  return typeof row.task_version === 'number' && typeof task.version === 'number' && row.task_version === task.version
+    ? 'current' : 'historical';
+}
+
+function workEvidenceView(task: Record<string, unknown>, row: Record<string, unknown>) {
+  const status = workEvidenceStatus(task, row);
+  return {
+    id: String(row.id ?? ''), acId: String(row.ac_id ?? ''), kind: String(row.kind ?? ''), sha: String(row.sha ?? ''),
+    environment: row.environment ?? null, attempt: row.attempt ?? null, evidenceType: String(row.evidence_type ?? ''),
+    verified: row.verified === true, verifier: String(row.verifier ?? ''), actor: String(row.actor ?? ''),
+    at: isoDateTimeOf(row.at) || null,
+    criteriaVersion: row.criteria_version ?? null, taskVersion: row.task_version ?? null,
+    digest: String(row.digest ?? ''), status,
+  };
+}
+
+const WORK_PRIORITY_RANK: Record<string, number> = {
+  merge_pending: 1, verification_pending: 2, qa_return_adjudication: 3, ready_task: 4,
+};
+const WORK_QUEUE_LIMIT = 5;
+const WORK_CLAIM_UNSUPPORTED = '本轮不支持 claim：没有可复用的原子领取/并发契约；work_next 默认只读，不改员工租约、调度或 QA 裁决';
+
+/**
+ * work_next（v0.13.147 唯一新增工具）：默认只读，按当前主体 grant 计算真实后续可执行提示词。
+ * 优先级：待合并（done 且当前版本独立 QA 通过）→ 待验证（review）→ QA 退回裁决（ready 且当前裁决为 QA 退回）→ ready 队列。
+ * 持有有效员工租约或 dispatch_attempt 在途锁的任务不作为可抢项返回（列入 excluded）；范围外任务不读取。
+ * 缺事实（无 grant、合并状态、冻结验收矩阵、裁决正文、验收证据）显式标 unknown，不编造。
+ * 相同快照重复读取只做 SELECT，不写任务/租约/claim 状态（沿用现有每调用 ops_audit 审计）。
+ */
+async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+  if (args.claim === true) throw invalid(WORK_CLAIM_UNSUPPORTED);
+  await workPrincipalOf(ctx);
+  const grant = await workGrantOf(ctx);
+  const claim = { supported: false, requested: false, applied: false, reason: WORK_CLAIM_UNSUPPORTED };
+  if (!grant) {
+    return {
+      status: 'idle', priorityOrder: Object.keys(WORK_PRIORITY_RANK), next: null, queue: [],
+      excluded: [], unknowns: ['project_grant_unknown'],
+      scope: { kind: 'none', projects: [], tasks: [], roles: [], codeProjects: [] },
+      claim,
+    };
+  }
+  const scope = {
+    kind: 'grant', projects: [...grant.projects], tasks: [...grant.tasks], roles: [...grant.roles],
+    codeProjects: [...(grant.codeProjects ?? [])],
+  };
+  const projects = grant.projects.map((project) => new RecordId('project', project));
+  const [rows] = await ctx.db.query<[Array<Record<string, unknown>>]>(`
+    SELECT id, title, state, version, project, executor_role, reviewer_role, current_employee, lease_expires_at,
+      dispatch_attempt, submitted_by, accepted_by, acceptance_head, acceptance_attempt, work_intent,
+      acceptance_criteria, acceptance_text, context_pack_hash, context_pack_baseline_hash, model
+    FROM task WHERE state != 'void' AND executor_role IN $roles
+      AND (record::id(id) IN $tasks OR project IN $projects)
+    ORDER BY id LIMIT 200;`, { roles: grant.roles, tasks: grant.tasks, projects });
+  const tasks = (rows ?? []).filter((row) => typeof keyOfRecord(row.id) === 'string');
+  const taskIds = tasks.map((row) => keyOfRecord(row.id)!);
+  const taskRecords = taskIds.map((id) => new RecordId('task', id));
+  let decisionRows: Array<Record<string, unknown>> = [];
+  let evidenceRows: Array<Record<string, unknown>> = [];
+  if (taskRecords.length > 0) {
+    const [decisions] = await ctx.db.query<[Array<Record<string, unknown>>]>(`
+      SELECT id, task, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
+      FROM audit WHERE task IN $tasks AND action IN ['return', 'accept', 'owner_approve']
+      ORDER BY at DESC, id DESC LIMIT 200;`, { tasks: taskRecords });
+    decisionRows = decisions ?? [];
+    const [evidence] = await ctx.db.query<[Array<Record<string, unknown>>]>(`
+      SELECT id, task, ac_id, kind, sha, environment, attempt, evidence_type, source, verified, verifier, actor, at,
+        criteria_version, task_version, digest
+      FROM acceptance_evidence WHERE task IN $tasks ORDER BY at DESC, id DESC LIMIT 200;`, { tasks: taskRecords });
+    evidenceRows = evidence ?? [];
+  }
+  const decisionsByTask = new Map<string, Array<Record<string, unknown>>>();
+  for (const row of decisionRows) {
+    const id = keyOfRecord(row.task);
+    if (!id) continue;
+    const list = decisionsByTask.get(id) ?? [];
+    list.push(row);
+    decisionsByTask.set(id, list);
+  }
+  const evidenceByTask = new Map<string, Array<Record<string, unknown>>>();
+  for (const row of evidenceRows) {
+    const id = keyOfRecord(row.task);
+    if (!id) continue;
+    const list = evidenceByTask.get(id) ?? [];
+    list.push(row);
+    evidenceByTask.set(id, list);
+  }
+  const excluded: Array<{ taskId: string; reason: string }> = [];
+  const candidates: Array<{ priority: string; taskId: string; item: Record<string, unknown> }> = [];
+  const unknowns = new Set<string>();
+  if (tasks.length >= 200) unknowns.add('task_scan_truncated');
+  for (const row of tasks) {
+    const taskId = keyOfRecord(row.id)!;
+    const state = typeof row.state === 'string' ? row.state : '';
+    if (!['ready', 'review', 'done'].includes(state)) continue;
+    const leaseActive = typeof row.current_employee === 'string' && row.current_employee.length > 0 &&
+      typeof row.lease_expires_at === 'number' && row.lease_expires_at > ctx.nowSeconds;
+    if (leaseActive) { excluded.push({ taskId, reason: 'active_employee_lease' }); continue; }
+    if (row.dispatch_attempt !== undefined && row.dispatch_attempt !== null) {
+      excluded.push({ taskId, reason: 'dispatch_attempt_pending' }); continue;
+    }
+    const decisions = coordinationDecisionsOf(row, decisionsByTask.get(taskId) ?? []);
+    const evidence = (evidenceByTask.get(taskId) ?? []).map((item) => workEvidenceView(row, item));
+    const currentEvidence = evidence.filter((item) => item.status === 'current');
+    const historicalEvidence = evidence.filter((item) => item.status === 'historical');
+    const isCode = (row.work_intent as { kind?: unknown } | undefined)?.kind === 'code';
+    let priority: string | undefined;
+    let mergeStatus: Record<string, unknown> | undefined;
+    if (state === 'review') {
+      priority = 'verification_pending';
+    } else if (state === 'done') {
+      const accepted = decisions.some((item) => item.verdict === 'qa_accept' && item.current && item.source === 'independent_qa' && !item.superseded);
+      if (!isCode || !accepted) continue;
+      priority = 'merge_pending';
+      mergeStatus = { status: 'unknown', reason: '服务端没有合并事实（未记录合并审计或合并提交 SHA）' };
+      unknowns.add('merge_status_unknown');
+    } else {
+      const latest = decisions[0];
+      if (latest && latest.current && latest.verdict === 'qa_return' && latest.source !== 'coordinator') {
+        priority = 'qa_return_adjudication';
+      } else {
+        priority = 'ready_task';
+      }
+    }
+    const matrix = acceptanceMatrix({
+      acceptanceCriteria: Array.isArray(row.acceptance_criteria) ? row.acceptance_criteria as never : null,
+      acceptanceText: typeof row.acceptance_text === 'string' ? row.acceptance_text : null,
+    });
+    const matrixValue = matrix
+      ? { status: 'available', entries: matrix.entries, omitted: matrix.omitted }
+      : { status: 'unknown', reason: '缺少冻结验收事实（acceptance_criteria 与 acceptance_text 均为空）' };
+    if (!matrix) unknowns.add(`acceptance_matrix_unknown:${taskId}`);
+    const title = workText(row.title, 200);
+    const project = keyOfRecord(row.project);
+    const executorRole = typeof row.executor_role === 'string' ? row.executor_role : '';
+    const reviewerRole = typeof row.reviewer_role === 'string' ? row.reviewer_role : '';
+    const version = typeof row.version === 'number' ? row.version : null;
+    const evidenceSummary = evidence.length === 0
+      ? '验收证据状态 unknown（无 acceptance_evidence 记录）'
+      : `验收证据：当前版本 ${currentEvidence.length} 条（已核验 ${currentEvidence.filter((item) => item.verified).length}），历史 ${historicalEvidence.length} 条`;
+    const latestDecision = decisions[0];
+    const decisionSummary = latestDecision
+      ? `最新裁决：${latestDecision.verdict}（来源 ${latestDecision.source}，current=${latestDecision.current}，superseded=${latestDecision.superseded}，正文状态 ${latestDecision.textStatus}）${latestDecision.text ? `：${latestDecision.text}` : ''}`
+      : '裁决状态 unknown（无 return/accept/owner_approve 审计记录）';
+    const matrixSummary = matrix ? matrix.section : '验收矩阵状态 unknown（无冻结验收事实）';
+    const head = [
+      `工单 ${taskId}《${title}》`, `state=${state}`, version === null ? 'version unknown' : `v${version}`,
+      project ? `project=${project}` : 'project unknown', `执行岗位 ${executorRole || 'unknown'}`, `复核岗位 ${reviewerRole || 'unknown'}`,
+    ].join('，');
+    const prompt = priority === 'merge_pending'
+      ? `${head}：已通过独立 QA，当前待合并（合并状态 unknown：服务端无合并事实）。请核对已复核 SHA 与 PR head，按仓库规则合并并记录实际合并提交与部署证据；不要重复合并。\n${decisionSummary}\n${evidenceSummary}`
+      : priority === 'verification_pending'
+        ? `${head}：已提交，当前待独立验证。请按冻结验收矩阵独立复核提交证据与当前版本裁决，给出通过或退回裁决。\n${decisionSummary}\n${evidenceSummary}\n${matrixSummary}`
+        : priority === 'qa_return_adjudication'
+          ? `${head}：QA 退回后处于 ready，待裁决。请阅读下方脱敏裁决正文与证据状态，决定返工/补证/重派；不要代替独立 QA 通过。\n${decisionSummary}\n${evidenceSummary}\n${matrixSummary}`
+          : `${head}：在 ready 队列，无有效员工租约与在途派工。请按冻结验收矩阵派工或领取。\n${matrixSummary}\n${decisionSummary}\n${evidenceSummary}`;
+    const item: Record<string, unknown> = {
+      priority, priorityRank: WORK_PRIORITY_RANK[priority]!,
+      taskId, title, project: project ?? null, executorRole, reviewerRole, state, version,
+      claimable: false,
+      lease: { active: false, expiresAt: typeof row.lease_expires_at === 'number' ? row.lease_expires_at : null },
+      decisions: decisions.map((decision) => ({ ...decision })),
+      evidence: {
+        status: evidence.length ? 'available' : 'unknown',
+        currentCount: currentEvidence.length, historicalCount: historicalEvidence.length,
+        current: currentEvidence.slice(0, 10), historical: historicalEvidence.slice(0, 10),
+      },
+      acceptanceMatrix: matrixValue,
+      ...(mergeStatus ? { mergeStatus } : {}),
+      prompt,
+    };
+    candidates.push({ priority, taskId, item });
+  }
+  candidates.sort((a, b) => WORK_PRIORITY_RANK[a.priority]! - WORK_PRIORITY_RANK[b.priority]! ||
+    (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0));
+  const queue = candidates.slice(0, WORK_QUEUE_LIMIT).map((candidate) => candidate.item);
+  return {
+    status: queue.length ? 'actionable' : 'idle',
+    priorityOrder: ['merge_pending', 'verification_pending', 'qa_return_adjudication', 'ready_task'],
+    next: queue[0] ?? null,
+    queue,
+    excluded: excluded.sort((a, b) => (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0)).slice(0, 20),
+    unknowns: [...unknowns].sort(),
+    scope,
+    claim,
+  };
+}
+
+function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   const server = new McpServer(
     { name: 'sck-company', version: '1.0.0' },
     {
@@ -512,6 +751,12 @@ function buildServer(ctx: ToolContext): McpServer {
 
   // #2355 领域工具；正式身份签发与范围授权由 #2357 的公司工具配置。
   // 不复用老板会话，不扩充普通员工的 owner-api 权限。
+  // 单 MCP 实现按本次 scope/路径动态裁剪：只注册允许的工具；直接调用未注册工具由 SDK 拒绝，
+  // guard 里再做一次允许集合校验（双保险，不只隐藏列表）。
+  const register = (name: string, config: unknown, handler: unknown): void => {
+    if (!mcpAccessAllows(access, name)) return;
+    server.registerTool(name, config as never, handler as never);
+  };
   const coordinationKey = z.string().min(1).max(128);
   const coordinationTools = [
     { name: 'coordination_progress', input: z.object({}).strict(), description: '读取授权范围内事实进度；活动、自报、独立验收分开，无记录为未知。' },
@@ -545,7 +790,7 @@ function buildServer(ctx: ToolContext): McpServer {
       description: '只读授权范围内一张工单的进度、报告、不可变交卷证据（acceptance_evidence）、解阻记录，以及真实 return/accept/owner_approve 审计的有界脱敏裁决摘要（decisions，含 actor/action/at/version/来源；协调席返工不记为独立 QA，历史裁决不替代当前状态）。' },
   ] as const;
   for (const tool of coordinationTools) {
-    server.registerTool(tool.name, { description: tool.description,
+    register(tool.name, { description: tool.description,
       inputSchema: tool.input,
     }, guard<Record<string, unknown>>(ctx, `mcp.${tool.name}`, async args => {
       await principalOf(ctx, true);
@@ -570,7 +815,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }));
   }
 
-  server.registerTool(
+  register(
     'company_landscape',
     {
       title: '公司服务全景',
@@ -585,7 +830,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool(
+  register(
     'task_current',
     {
       title: '当前在租任务',
@@ -631,7 +876,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool('task_accept', {
+  register('task_accept', {
     title: '接受本轮派单', description: 'Dot 专用；仅接受当前轮次，返回该轮工作句柄。',
     inputSchema: z.object({taskId: z.string(), offer: z.string().uuid()}),
   }, guard<Record<string,unknown>>(ctx, 'mcp.task_accept', async args => {
@@ -644,7 +889,7 @@ function buildServer(ctx: ToolContext): McpServer {
     const roundHandle = await acceptOffer(ctx.db, task, taskId, principal.sub, args.offer, ctx.nowSeconds);
     return {actor:employee, task:taskId, value:{accepted:true,roundHandle}};
   }));
-  server.registerTool(
+  register(
     'task_context',
     {
       title: '任务上下文',
@@ -660,7 +905,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool(
+  register(
     'company_ops',
     {
       title: '公司运维命令',
@@ -699,7 +944,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool(
+  register(
     'company_job',
     {
       title: '执行端作业详情',
@@ -742,7 +987,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool(
+  register(
     'task_submit',
     {
       title: '任务交卷（执行阶段）',
@@ -771,7 +1016,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool(
+  register(
     'task_review',
     {
       title: '任务复核结论（复核阶段）',
@@ -791,7 +1036,7 @@ function buildServer(ctx: ToolContext): McpServer {
     }),
   );
 
-  server.registerTool(
+  register(
     'task_block',
     {
       title: '任务受阻（执行/复核阶段）',
@@ -810,6 +1055,15 @@ function buildServer(ctx: ToolContext): McpServer {
       return { actor: employee, task: taskId, value: { recorded: true, kind: 'block' } };
     }),
   );
+
+  register('work_next', {
+    title: '下一件可做的事（只读）',
+    description: '按当前主体 scope 与既有项目/岗位/任务 grant 计算真实后续可执行提示词：优先在途待合并、待验证、QA 退回裁决（附脱敏裁决正文与证据当前/历史状态），其次 ready 队列（现有冻结验收矩阵），没有则 idle。默认只读，不编造任务，不抢持有有效员工租约或在途派工的工单；本轮不支持 claim（传 claim=true 会明确拒绝且不写库）。',
+    inputSchema: z.object({ claim: z.boolean().optional() }).strict(),
+  }, guard<Record<string, unknown>>(ctx, 'mcp.work_next', async (args) => {
+    const value = await workNextValue(ctx, args);
+    return { actor: `mcp:${ctx.token.sub}`, value };
+  }));
 
   const docs = ctx.deps.docs;
   if (docs && ctx.deps.cfg.docsGrants?.length) {
@@ -843,7 +1097,7 @@ function buildServer(ctx: ToolContext): McpServer {
       }, ['baseVersion', 'ledger', 'title', 'body', 'requestKey']) },
     ] as const;
     for (const tool of tools) {
-      server.registerTool(tool.name, {
+      register(tool.name, {
         description: tool.description, inputSchema: tool.inputSchema,
       }, guard<Record<string, unknown>>(ctx, `mcp.${tool.name}`, async args => {
         const principal = await principalOf(ctx);
@@ -874,6 +1128,18 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
   } catch {
     return unauthorized(resource);
   }
+  let access: McpAccess;
+  try {
+    access = resolveMcpAccess(token.scopes, new URL(request.url).pathname);
+  } catch (error) {
+    if (error instanceof McpScopeError) {
+      return Response.json(
+        { error: { code: error.status === 401 ? 'unauthorized' : 'forbidden', message: error.message } },
+        { status: error.status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
+      );
+    }
+    throw error;
+  }
 
   // 请求体上限沿用 256KB：先量再交给 SDK 传输。
   const body = await request.clone().arrayBuffer().catch(() => null);
@@ -884,7 +1150,7 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
   const db = await deps.sessions.gateway();
   const nowSeconds = Math.floor((deps.now?.() ?? new Date()).getTime() / 1000);
   try {
-    const server = buildServer({ db, deps, token, nowSeconds });
+    const server = buildServer({ db, deps, token, nowSeconds, access }, access);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     try {

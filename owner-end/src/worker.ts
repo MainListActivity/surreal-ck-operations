@@ -16,6 +16,7 @@ import { readConfig, type Env } from './env.ts';
 import { failureOf } from './errors.ts';
 import { runScheduled } from './cron.ts';
 import { handleCompanyMcp, mcpResourceOf } from './mcp.ts';
+import { MCP_PATH_ALIASES } from '../../src/mcp-scopes.ts';
 import { docsRuntimeOf } from './knowledge/docs-runtime.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -136,6 +137,18 @@ app.all('/api/mcp', async (c) => {
     return failed(error);
   }
 });
+
+/** 三个薄路径别名：与 /api/mcp 共享同一实现；路径只选默认场景，scope 仍由令牌本身携带（见 src/mcp-scopes.ts）。 */
+for (const alias of Object.keys(MCP_PATH_ALIASES)) {
+  app.all(alias, async (c) => {
+    try {
+      const cfg = readConfig(c.env);
+      return await handleCompanyMcp(c.req.raw, { cfg, sessions: sessionsOf(cfg), docs: docsRuntimeOf(cfg) });
+    } catch (error) {
+      return failed(error);
+    }
+  });
+}
 
 app.all('/api/*', () => json(404, { ok: false, error: { code: 'not_found', message: '接口不存在' } }));
 

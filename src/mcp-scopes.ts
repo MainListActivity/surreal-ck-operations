@@ -1,0 +1,125 @@
+/**
+ * 公司单 MCP 端点的三场景 scope 与路径别名（v0.13.147）。
+ *
+ * 作用域只做两件事：裁剪默认工具清单、给路径别名指定默认场景；它不授予项目/岗位/任务/代码权，
+ * 也不扩大 OAuth token 的授权范围。所有既有 principal/providers、协调 grant（projects/tasks/roles/
+ * codeProjects）与任务绑定/租约检查继续在工具内部逐条执行。
+ *
+ * 兼容规则：
+ * - 旧 `company.work` 且不带任何场景 scope：沿用旧工具清单与旧行为（不注册 work_next，Dot/Devin 不受影响）。
+ * - 令牌带一个或多个场景 scope：生效工具 = 所有场景 scope 工具集的交集（保守；组合多 scope 不会并集扩权）。
+ *   旧 `company.work` 不扩大场景工具集。
+ * - 路径别名 /api/mcp/self-upgrade、/api/mcp/product-dev、/api/mcp/product-ops 只裁剪默认场景：
+ *   令牌必须自身带对应场景 scope，否则 403；别名不改变 OAuth 资源标识（aud 仍为 <origin>/api/mcp）。
+ * - 未知 scope 名忽略；没有任何受支持 scope 的令牌仍按未授权拒绝（401）。
+ */
+
+export const MCP_LEGACY_SCOPE = 'company.work';
+
+/** 三个场景 scope（只新增这三个；原 company.work 保留）。 */
+export const MCP_SCENARIO_SCOPES = ['company.self_upgrade', 'product.iterate', 'product.ops'] as const;
+export type McpScenarioScope = (typeof MCP_SCENARIO_SCOPES)[number];
+
+export const isMcpScenarioScope = (value: string): value is McpScenarioScope =>
+  (MCP_SCENARIO_SCOPES as readonly string[]).includes(value);
+
+/** 三个薄路径别名：只选默认场景，不授予 scope。 */
+export const MCP_PATH_ALIASES: Readonly<Record<string, McpScenarioScope>> = {
+  '/api/mcp/self-upgrade': 'company.self_upgrade',
+  '/api/mcp/product-dev': 'product.iterate',
+  '/api/mcp/product-ops': 'product.ops',
+};
+
+/** 所有三个场景都有的只读核心工具（work_next 为 v0.13.147 唯一新增工具）。 */
+const CORE_READ = ['work_next', 'task_current', 'task_context', 'company_landscape', 'company_job'] as const;
+/** 执行/复核阶段的写结论工具（仍受任务绑定、租约与命令守卫约束）。 */
+const TASK_WRITE = ['task_submit', 'task_review', 'task_block'] as const;
+/** 内部文档：读与提交待老板审核的草稿。 */
+const DOCS_READ = ['docs_search', 'docs_get'] as const;
+const DOCS_WRITE = ['docs_put'] as const;
+/** 既有只读运维白名单入口（MCP_OPS_ALLOW；不新增运维写权）。 */
+const OPS = ['company_ops'] as const;
+/** 协调席领域工具（仍只对已登记的 company-coordinator 主体与既有协调 grant 开放）。 */
+const COORDINATION = [
+  'coordination_progress', 'coordination_seat', 'coordination_takeover', 'coordination_unblock',
+  'coordination_resolutions', 'coordination_create', 'coordination_dispatch', 'coordination_return', 'coordination_task',
+] as const;
+
+/**
+ * 实际 Scope → 工具清单矩阵（注册与直接调用都按此校验）：
+ * - company.self_upgrade：核心只读 + 任务结论写工具 + 只读运维白名单 + 协调席领域工具 + 文档读写。
+ *   不包含 Dot 专用的 task_accept；仅既有 sck_company 协调 grant 内生效（grant 之外一律拒绝）。
+ * - product.iterate：核心只读 + 任务结论写工具 + 文档读写；不含 company_ops 与 coordination_*，
+ *   因此不会自动获得 sck_company 自升级/协调权；只在已授权产品项目内生效。
+ * - product.ops：核心只读 + 只读运维白名单 + 文档只读；最小安全只读集合，无任务写结论、无 docs_put、
+ *   无 coordination_*，不新增任何运维写权；只在既有产品运维授权（既有 grant/任务绑定）内生效。
+ */
+export const MCP_SCOPE_TOOLS: Readonly<Record<McpScenarioScope, readonly string[]>> = {
+  'company.self_upgrade': [...CORE_READ, ...TASK_WRITE, ...OPS, ...COORDINATION, ...DOCS_READ, ...DOCS_WRITE],
+  'product.iterate': [...CORE_READ, ...TASK_WRITE, ...DOCS_READ, ...DOCS_WRITE],
+  'product.ops': [...CORE_READ, ...OPS, ...DOCS_READ],
+};
+
+/** 旧 company.work 的完整工具清单（与 v0.13.146 一致；不含 work_next，保持 tools/list 向后兼容）。 */
+export const MCP_LEGACY_TOOLS: readonly string[] = [
+  'company_landscape', 'task_current', 'task_accept', 'task_context', 'company_ops', 'company_job',
+  'task_submit', 'task_review', 'task_block', ...COORDINATION, ...DOCS_READ, ...DOCS_WRITE,
+];
+
+export interface McpAccess {
+  /** legacy：旧 company.work 全量工具（不含 work_next）；scenario：按场景交集裁剪。 */
+  mode: 'legacy' | 'scenario';
+  /** 令牌里实际生效的场景 scope（legacy 为空）。 */
+  scenarioScopes: McpScenarioScope[];
+  /** 路径别名要求的场景（基础 /api/mcp 为 undefined）。 */
+  pathScope?: McpScenarioScope;
+  /** scenario 模式下允许的工具集合；legacy 模式下为 undefined（表示全部旧工具）。 */
+  allowedTools?: ReadonlySet<string>;
+}
+
+export class McpScopeError extends Error {
+  constructor(readonly status: 401 | 403, message: string) {
+    super(message);
+    this.name = 'McpScopeError';
+  }
+}
+
+/**
+ * 由已验签令牌 scope 与请求路径解析本次访问：
+ * - 别名路径必须由令牌自身携带对应场景 scope（否则 403，不因路径/旧 scope 扩权）；
+ * - 场景模式取所有场景 scope 工具集的交集（保守）；
+ * - 无场景 scope 时只接受旧 company.work（旧全量工具，不含 work_next）；
+ * - 没有任何受支持 scope → 401（验签层通常已拦，这里兜底）。
+ */
+export function resolveMcpAccess(scopes: readonly string[], pathname: string): McpAccess {
+  const pathScope = MCP_PATH_ALIASES[pathname];
+  const scenarioScopes = [...new Set(scopes.filter(isMcpScenarioScope))];
+  if (pathScope !== undefined) {
+    if (!scenarioScopes.includes(pathScope)) {
+      throw new McpScopeError(403, '请求路径与令牌场景 scope 不匹配');
+    }
+    return { mode: 'scenario', scenarioScopes, pathScope, allowedTools: intersectionTools(scenarioScopes) };
+  }
+  if (scenarioScopes.length > 0) {
+    return { mode: 'scenario', scenarioScopes, allowedTools: intersectionTools(scenarioScopes) };
+  }
+  if (scopes.includes(MCP_LEGACY_SCOPE)) return { mode: 'legacy', scenarioScopes: [] };
+  throw new McpScopeError(401, '令牌缺少受支持的 scope');
+}
+
+/** 多场景 scope 交集：组合 scope 只收窄，不并集扩权。 */
+export function intersectionTools(scopes: readonly McpScenarioScope[]): Set<string> {
+  if (scopes.length === 0) return new Set();
+  let allowed = new Set(MCP_SCOPE_TOOLS[scopes[0]!]);
+  for (const scope of scopes.slice(1)) {
+    const next = new Set(MCP_SCOPE_TOOLS[scope]);
+    allowed = new Set([...allowed].filter((tool) => next.has(tool)));
+  }
+  return allowed;
+}
+
+/** 本次访问是否允许注册/直接调用某个公开工具名。 */
+export function mcpAccessAllows(access: McpAccess, toolName: string): boolean {
+  if (access.mode === 'legacy') return MCP_LEGACY_TOOLS.includes(toolName);
+  return access.allowedTools?.has(toolName) === true;
+}
