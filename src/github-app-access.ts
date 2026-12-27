@@ -14,8 +14,8 @@
  *   交付后无法代为撤销，残留窗口以供应商为准。
  */
 import { createPrivateKey, createSign, type KeyObject } from 'node:crypto';
-import { readSecretFile } from './cloud/secret.ts';
 import { CompanyError } from './core-errors.ts';
+import { hostIO } from './host-io.ts';
 
 /** 本仓请求的最小仓库权限；缺一不可，也不申请更宽。 */
 export const REPO_ACCESS_PERMISSIONS = {
@@ -317,7 +317,10 @@ export function createGithubAppClient(fetchImpl: GithubFetch = fetch): GithubApp
   };
 }
 
-/** 从配置的私钥文件读取 PEM；缺失/权限不对 → not_configured。 */
+/**
+ * 经执行宿主读取私钥 PEM（hostIO.fs.readSecretText：600 普通文件）。
+ * 不直接 import node:fs，保持 Worker 依赖图干净；无宿主 → not_configured。
+ */
 export function readGithubAppPrivateKey(config: GithubAppConfig): string {
   if (typeof config.privateKeyFile !== 'string' || !config.privateKeyFile.trim()) {
     fail('not_configured', '未配置 GitHub App 私钥文件路径（privateKeyFile）');
@@ -325,11 +328,22 @@ export function readGithubAppPrivateKey(config: GithubAppConfig): string {
   if (!config.privateKeyFile.startsWith('/')) {
     fail('not_configured', 'privateKeyFile 必须是绝对路径');
   }
+  let host;
   try {
-    return readSecretFile(config.privateKeyFile);
+    host = hostIO();
+  } catch (error) {
+    if (error instanceof CompanyError && error.code === 'unavailable') {
+      fail('not_configured', '当前运行环境无法读取 GitHub App 私钥文件（需要执行宿主）', {
+        need: ['privateKeyFile', 'execution_host'],
+      });
+    }
+    throw error;
+  }
+  try {
+    return host.fs.readSecretText(config.privateKeyFile);
   } catch (error) {
     const message = error instanceof Error ? error.message : '私钥文件不可用';
-    fail('not_configured', `GitHub App 私钥不可用：${message.replace(config.privateKeyFile, '[path]')}`, {
+    fail('not_configured', `GitHub App 私钥不可用：${message.replaceAll(config.privateKeyFile, '[path]')}`, {
       need: ['privateKeyFile'],
     });
   }

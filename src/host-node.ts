@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync, spawn } from 'node:child_process';
 import {
-  chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync,
+  chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { lstat, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -106,6 +106,16 @@ const nodeHost: HostIO = {
     realpathAsync: path => realpath(path),
     readText: path => readFileSync(path, 'utf8'),
     readTextAsync: path => readFile(path, 'utf8'),
+    readSecretText: path => {
+      let stat;
+      try { stat = statSync(path); } catch { throw new Error(`凭证文件不存在或不可读：${path}`); }
+      if (!stat.isFile()) throw new Error(`凭证路径不是普通文件：${path}`);
+      const mode = stat.mode & 0o777;
+      if (mode !== 0o600) throw new Error(`凭证文件权限必须是 600：${path}（当前 ${mode.toString(8)}）`);
+      const value = readFileSync(path, 'utf8').trim();
+      if (value === '') throw new Error(`凭证文件为空：${path}`);
+      return value;
+    },
     readdirTree: path => readdirSync(path, { recursive: true }) as string[],
     readdirAsync: path => readdir(path),
     lstatAsync: path => lstat(path),

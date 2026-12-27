@@ -29,6 +29,11 @@ export interface HostFs {
   /** UTF-8 text; throws when the file does not exist. */
   readText(path: string): string;
   readTextAsync(path: string): Promise<string>;
+  /**
+   * 读取凭证文件：必须是普通文件、权限恰好 600、非空；返回去首尾空白的正文。
+   * 错误信息不得含文件内容。无执行宿主时由 hostIO() 先抛 unavailable。
+   */
+  readSecretText(path: string): string;
   /** Every entry below a directory, recursively, as paths relative to it. */
   readdirTree(path: string): string[];
   readdirAsync(path: string): Promise<string[]>;
