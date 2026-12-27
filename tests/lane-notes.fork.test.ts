@@ -686,3 +686,33 @@ run('完工分析：越过首批 60 条、失败冷却与三次封顶，不重�
     'SELECT attempts, error FROM turn_analysis WHERE task=$task AND summary=NONE;', { task: ref });
   expect(rows).toEqual([{ attempts: 3, error: 'model: error' }]);
 });
+
+run('分析失败登记：提交前冲突或提交后丢回执，只计一次且不重调模型', async () => {
+  const { analyzeTurns } = await import('../src/turn-analysis.ts');
+  const { CompanyError } = await import('../src/core-errors.ts');
+  for (const committed of [false, true]) {
+    const ref = new RecordId('task', (await task('诊断补写')).id);
+    await db.db.query("CREATE audit SET task=$task, action='submit', evidence='diagnostic', at=time::now()", { task: ref });
+    let writes = 0, models = 0;
+    const proxy = new Proxy(db.db, {
+      get(target, key) {
+        if (key !== 'query') return Reflect.get(target, key);
+        return async (sql: string, vars: Record<string, unknown>) => {
+          if (sql.includes('attempts = $nextAttempt') && ++writes === 1) {
+            if (committed) await target.query(sql, vars);
+            throw new Error(committed ? 'connection closed' : 'transaction conflict');
+          }
+          return target.query(sql, vars);
+        };
+      },
+    });
+    await analyzeTurns(proxy, async () => {
+      models++;
+      throw Object.assign(new CompanyError('upstream_error', '译文服务返回 403'), { fallbackAttempted: committed });
+    });
+    expect(writes).toBe(2);
+    expect(models).toBe(1);
+    const [rows] = await db.db.query('SELECT attempts, error FROM turn_analysis WHERE task=$task', { task: ref });
+    expect(rows).toEqual([{ attempts: 1, error: 'model/' + (committed ? 'backup' : 'primary') + ': upstream_error 译文服务返回 403' }]);
+  }
+});

@@ -134,13 +134,37 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
       result.analyzed++;
     } catch (error) {
       // 记下哪一步失败、错误类别与耗时；CompanyError 的文字是本模块自己写的形态描述，其它错误只留类别，模型正文与员工输出不进库也不进日志。
-      const reason = `${stage}: ${error instanceof CompanyError ? `${error.code} ${error.message}` : error instanceof SyntaxError ? 'invalid_json' : stage === 'persist' || stage === 'load' ? 'database_error' : 'error'}`.slice(0, 300);
-      await db.query('UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, attempts = (attempts ?? 0) + 1, failed_at = time::now(), error = $error, elapsed_ms = $elapsed, at = time::now();',
-        { rid, source: row.id, task: row.task, action: row.action, hash, error: reason, elapsed: Date.now() - started }).catch(() => {
-        // 诊断本身写入失败时不伪装成已退避；不输出原始错误、键或正文。
-        console.error('turn_analysis: failure_record_write_failed', { stage });
-        throw new Error('turn_analysis: failure_record_write_failed');
-      });
+      const lane = stage === 'model' && error instanceof CompanyError
+        ? ((error as { fallbackAttempted?: boolean }).fallbackAttempted ? 'backup' : 'primary') : '';
+      const reason = `${stage}${lane ? "/" + lane : ""}: ${error instanceof CompanyError ? `${error.code} ${error.message}` : error instanceof SyntaxError ? 'invalid_json' : stage === 'persist' || stage === 'load' ? 'database_error' : 'error'}`.slice(0, 300);
+      const previous = prior.get(String(row.id.id))?.attempts ?? 0;
+      const params = { rid, source: row.id, task: row.task, action: row.action, hash, error: reason,
+        elapsed: Date.now() - started, previous, nextAttempt: previous + 1 };
+      // 仅重试诊断写入。第一次已提交但响应丢失时，条件阻止再计数及覆盖更新的结果。
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const [changed] = await db.query<[{ attempts: number }[]]>(
+            `UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash,
+              attempts = $nextAttempt, failed_at = time::now(), error = $error, elapsed_ms = $elapsed, at = time::now()
+              WHERE summary = NONE AND (attempts ?? 0) = $previous AND (source = NONE OR source = $source) RETURN AFTER;`, params);
+          if (!changed?.length) {
+            const [existing] = await db.query<[unknown[]]>(
+              'SELECT id FROM $rid WHERE source = $source AND (summary != NONE OR attempts >= $nextAttempt);', params);
+            if (!existing?.length) throw new Error('diagnostic_unconfirmed');
+          }
+          break;
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : '';
+          const category = /transaction conflict|resource busy/i.test(message) ? 'conflict'
+            : /timed? ?out|deadline/i.test(message) ? 'timeout'
+            : /session|token|expired/i.test(message) ? 'session'
+            : /network|connection|socket/i.test(message) ? 'transport'
+            : /field|schema/i.test(message) ? 'schema' : 'unknown';
+          console.error('turn_analysis: failure_record_write_failed', JSON.stringify({ stage, lane, attempt, category }));
+          if (attempt === 2) throw new Error('turn_analysis: failure_record_write_failed');
+          await new Promise(resolve => setTimeout(resolve, 50 + Math.floor(Math.random() * 100)));
+        }
+      }
       result.failed++;
     }
   }
