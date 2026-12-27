@@ -80,6 +80,7 @@
 | 列出 MCP 授权（脱敏 ID/前缀/范围/状态；不含完整地址） | `sck owner mcp.grant.list '{}'` |
 | 按非秘密 ID 撤销 MCP 授权（旧会话与新连接立即 401） | `sck owner mcp.grant.revoke '{"id":"g_…"}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
+| 查看/设置隔离合成验证账号映射（仅老板；别名须 `MCP_SYNTH_` 前缀；不含密码） | `sck owner mcp.verify_auth.get '{}'` / `sck owner mcp.verify_auth.set '{"project":"ops","alias":"MCP_SYNTH_VERIFY"}'` |
 | 配置 GitHub App（仅老板；App ID / Installation ID / 私钥绝对路径，文件须 600；私钥正文不入库） | `sck owner github.app.configure '{"appId":123,"installationId":456,"privateKeyFile":"/abs/path/app.pem"}'` |
 | 查看 GitHub App 配置状态（不含私钥；列出待配置项） | `sck owner github.app.status '{}'` |
 | 清除 GitHub App 配置（不删除私钥文件） | `sck owner github.app.clear '{}'` |
@@ -139,9 +140,9 @@
 | scope | 工具清单（另有配置时才注册的 `docs_*`） | 说明 |
 |---|---|---|
 | `company.work`（旧） | 全部旧工具，不含 `work_next` | 与 v0.13.146 相同；Dot/Devin 不受影响 |
-| `company.self_upgrade` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`company_ops`、`coordination_progress`、`coordination_seat`、`coordination_takeover`、`coordination_unblock`、`coordination_resolutions`、`coordination_create`、`coordination_dispatch`、`coordination_return`、`coordination_task`、`docs_search`、`docs_get`、`docs_put`、`repo_access` | 仅既有 sck_company 协调 grant 内生效；不含 Dot 专用 `task_accept`；`repo_access` 另需 codeProjects（v0.13.150） |
-| `product.iterate` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`docs_search`、`docs_get`、`docs_put`、`repo_access` | 仅已授权产品项目；不含 `company_ops` 与 `coordination_*`，不会自动获得 sck_company 自升级/协调权；`repo_access` 另需 codeProjects（v0.13.150） |
-| `product.ops` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`company_ops`、`docs_search`、`docs_get` | 最小安全只读集合；无任务写结论、无 `docs_put`、无 `coordination_*`、无 `repo_access`，不新增运维写权（`company_ops` 仍限既有 `MCP_OPS_ALLOW` 只读白名单） |
+| `company.self_upgrade` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`company_ops`、`coordination_progress`、`coordination_seat`、`coordination_takeover`、`coordination_unblock`、`coordination_resolutions`、`coordination_create`、`coordination_dispatch`、`coordination_return`、`coordination_task`、`docs_search`、`docs_get`、`docs_put`、`repo_access`、`verify_auth_ticket`、`cloud_diagnose` | 仅既有 sck_company 协调 grant 内生效；不含 Dot 专用 `task_accept`；`repo_access` 另需 codeProjects（v0.13.150）；`verify_auth_ticket`/`cloud_diagnose` 不要求员工租约（v0.13.152） |
+| `product.iterate` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`docs_search`、`docs_get`、`docs_put`、`repo_access`、`verify_auth_ticket`、`cloud_diagnose` | 仅已授权产品项目；不含 `company_ops` 与 `coordination_*`，不会自动获得 sck_company 自升级/协调权；`repo_access` 另需 codeProjects（v0.13.150）；`verify_auth_ticket`/`cloud_diagnose` 不要求员工租约（v0.13.152） |
+| `product.ops` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`company_ops`、`docs_search`、`docs_get`、`verify_auth_ticket`、`cloud_diagnose` | 最小安全只读集合；无任务写结论、无 `docs_put`、无 `coordination_*`、无 `repo_access`，不新增运维写权（`company_ops` 仍限既有 `MCP_OPS_ALLOW` 只读白名单）；另含 `verify_auth_ticket`/`cloud_diagnose`（v0.13.152） |
 
 组合与路径规则（保守）：
 - 令牌带多个场景 scope 时，生效工具 = 各场景工具集的**交集**，不并集扩权；旧 `company.work` 不扩大场景工具集。未知 scope 名忽略；没有任何受支持 scope 的令牌仍 401。
@@ -170,6 +171,13 @@
 - 签发前置：主体启用、项目 ∈ grant.projects、项目 ∈ codeProjects、App 已配置。向 GitHub 请求 `contents/pull_requests/actions/checks/workflows:write` + `metadata:read`；响应仓库或权限宽于请求 → fail-closed 不交付。
 - 回执含供应商实际 `expires_at`（通常约 1 小时）与 `token`；两小时作业窗口靠再次调用重新签发。审计/日志经 `repoAccessAuditSafe` 剥离 token；私钥只读 600 文件路径，不入库。
 - 生产开通：私钥 PEM 放在 **VPS Bun 老板端**（`owner-end/src/server.ts` 启动时 `installNodeHost`）可读的绝对路径且权限 600（例 `/var/lib/sck/private/github-app.pem`）；CF Worker 无执行宿主，不能读盘。老板 `github.app.configure` 填该路径 + 确认 landscape/`github.repo_map` + 给主体 `codeProjects`；缺配时工具返回脱敏 `need` 清单。验证：根目录 `bun test tests/github-repo-access.test.ts`；`cd owner-end && bun test tests/mcp-repo-access.test.ts tests/mcp-scopes.test.ts`（单测自备 host，不依赖根 preload）。
+
+## 隔离验证登录票据与受控云诊断（v0.13.152）
+
+- 仅新增模型 MCP 工具 `verify_auth_ticket` 与 `cloud_diagnose`；三场景均可发现并直调；旧 `company.work` 不可见且直调拒绝。两工具**不要求**员工任务租约，也不伪造员工身份；每次调用仍核主体启用/未撤销与 grant 的 projects/roles。
+- `verify_auth_ticket`：入参仅 `project`（可选 `env`）。合成账号别名来自 `company_meta:mcp_verify_auth`（老板 `mcp.verify_auth.set`，须 `MCP_SYNTH_` 前缀）；禁止调用方自报邮箱/密码/用户名/真实身份。实际登录经注入的 runner 复用 `ops_account_ensure`/`ops_login`；未注入或未配置 → `not_configured`。`ticket` 仅本次回执可见，审计经 `verifyAuthTicketAuditSafe` 剥离。
+- `cloud_diagnose`：入参 `project` + 固定 `action`（`origin_status|origin_health|origin_logs|origin_backup_summary|release_diagnose|health`）与有限只读参数。映射既有 origin/health/release 只读 ops；目标由服务端项目绑定解析，禁止 host/IP/命令/shell/路径/密钥。未注入诊断宿主 → `not_configured`。
+- 生产开通：老板先 `mcp.verify_auth.set` 配合成别名；VPS Bun 入口需注入具备 broker/origin 能力的 runner（CF Worker 不注入，依赖图保持无 `node:fs`/`child_process`）。缺配时工具返回脱敏 `need`。验证：`cd owner-end && bun test tests/mcp-verify-diagnose.test.ts tests/mcp-scopes.test.ts`。
 
 ## MCP OAuth resource discovery 与一次授权回执（v0.13.148）
 

@@ -1,12 +1,17 @@
 {
-  "version": "0.13.151",
-  "title": "恢复完工分析写入和失败退避",
+  "version": "0.13.152",
+  "title": "隔离验证登录票据与受控云诊断",
   "changes": [
-    "成功和失败均只写现有分析表支持的字段，保留失败阶段、耗时和重试计数。",
-    "取候选前排除已完成、冷却中及耗尽次数的记录，让窗口内较早的积压继续处理。",
-    "诊断写入失败时记录脱敏阶段并向上报告。"
+    "MCP 仅新增 verify_auth_ticket / cloud_diagnose：三场景可发现并直调；旧 company.work 工具集与语义不变。",
+    "verify_auth_ticket 按 company_meta 合成账号（MCP_SYNTH_）复用 ensure/login；拒绝自报邮箱密码与真实身份。",
+    "cloud_diagnose 固定动作映射 origin/health/logs/backup/release/health；目标由服务端项目绑定解析。",
+    "两工具不要求员工任务租约；未注入签发/诊断宿主时 fail-closed；老板命令 mcp.verify_auth.* 仅映射别名。"
   ],
-  "impact": ["保持每轮至多两条、失败后十分钟再试、三次封顶。任务流转与派工权限不变。"],
-  "migration": "沿用 schema 078，无表结构或数据迁移。",
-  "rollback": "必要时按既有流程回退到 v0.13.150，旧版的分析写入问题会复现。"
+  "impact": [
+    "已授权独立主体可在所属项目内直接取合成验证票据与只读云诊断，不扩大员工/老板权限。",
+    "缺合成账号映射、broker/origin 宿主或跨项目请求时明确拒绝；ticket 只回执调用方，审计脱敏。",
+    "生产真实签发与日志诊断依赖老板配置与宿主注入；未配齐时实测拒绝，不冒充通过。"
+  ],
+  "migration": "沿用 schema 078，无表结构或数据迁移；合成账号映射写入既有 company_meta。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.151；新工具与老板命令在旧版不可用，既有 OAuth/授权事实不变。"
 }

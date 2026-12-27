@@ -48,6 +48,8 @@ import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 export { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
 import { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
 import { issueRepoAccess, repoAccessAuditSafe } from '../../src/github-repo-access.ts';
+import { issueVerifyAuthTicket, verifyAuthTicketAuditSafe, type VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
+import { runCloudDiagnose, cloudDiagnoseAuditSafe, CLOUD_DIAGNOSE_ACTION_NAMES, type CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
 /** company_ops 每 (task, delivery, tool) 的默认次数上限；任务可用 mcp_budget 覆盖（0=禁止）。 */
 export const MCP_OPS_DEFAULT_BUDGET = 3;
 
@@ -110,6 +112,16 @@ export interface McpDeps {
   fetch?: typeof fetch;
   /** 测试可注入的 GitHub App 客户端；缺省走真实 HTTPS。 */
   githubApp?: import('../../src/github-app-access.ts').GithubAppClient;
+  /**
+   * v0.13.152：独立场景 verify_auth_ticket 的实际登录签发端口。
+   * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入，保持依赖图干净。
+   */
+  verifyAuthTicket?: VerifyAuthTicketRunner;
+  /**
+   * v0.13.152：独立场景 cloud_diagnose 的只读诊断端口。
+   * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
+   */
+  cloudDiagnose?: CloudDiagnoseRunner;
 }
 
 /** 本请求的 MCP 受保护资源标识：规范端点 <origin>/api/mcp，薄别名 <origin>/api/mcp/<alias>。 */
@@ -410,8 +422,11 @@ async function auditCall(
   entry: { actor: string; task?: string; command: string; args: unknown; outcome: 'ok' | 'denied' | 'error'; reason?: string; result?: unknown },
 ): Promise<void> {
   const safeArgs = isRecord(entry.args) ? Object.fromEntries(Object.entries(entry.args).filter(([k])=>k !== 'offer' && k !== 'roundHandle')) : {};
-  // repo_access 的 token 只回执调用方；审计只留仓库/权限/到期等非秘密字段。
-  const safeResult = entry.command === 'mcp.repo_access' ? repoAccessAuditSafe(entry.result) : entry.result;
+  // 含秘密的工具回执只回执调用方；审计剥除 token/ticket 等字段。
+  const safeResult = entry.command === 'mcp.repo_access' ? repoAccessAuditSafe(entry.result)
+    : entry.command === 'mcp.verify_auth_ticket' ? verifyAuthTicketAuditSafe(entry.result)
+    : entry.command === 'mcp.cloud_diagnose' ? cloudDiagnoseAuditSafe(entry.result)
+    : entry.result;
   await audit(ctx.db, {
     actorKind: 'agent',
     actor: entry.actor,
@@ -1104,6 +1119,54 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       projects: grant.projects,
       codeProjects: grant.codeProjects ?? [],
     }, { client: ctx.deps.githubApp, now: ctx.nowSeconds * 1000 });
+    return { actor: `mcp:${ctx.token.sub}`, value };
+  }));
+
+  register('verify_auth_ticket', {
+    title: '隔离合成账号登录验证票据',
+    description: '在当前主体已授权项目内，按服务端配置的 MCP_SYNTH_ 隔离合成账号经既有 ops_account_ensure/ops_login 签发短效登录验证票据。不要求员工任务租约；禁止调用方自报邮箱/密码/用户名/真实客户或老板身份。ticket 仅本次回执可见，不得写入报告/审计/日志/聊天。缺合成账号配置或签发能力时明确 not_configured。',
+    inputSchema: z.object({
+      project: z.string().min(1).max(41),
+      env: z.string().min(1).max(41).optional(),
+    }).strict(),
+  }, guard<Record<string, unknown>>(ctx, 'mcp.verify_auth_ticket', async (args) => {
+    const principal = await workPrincipalOf(ctx);
+    const grant = await workGrantOf(ctx);
+    if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+    const value = await issueVerifyAuthTicket(ctx.db, args, {
+      subject: ctx.token.sub,
+      enabled: principal.enabled && grant.enabled,
+      projects: grant.projects,
+      roles: grant.roles,
+    }, { runner: ctx.deps.verifyAuthTicket });
+    return { actor: `mcp:${ctx.token.sub}`, value };
+  }));
+
+  register('cloud_diagnose', {
+    title: '项目内受控只读云诊断',
+    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），映射既有 ops_origin_status/health/logs/backup_summary、ops_release_diagnose、ops_health。目标节点/服务由服务端项目绑定解析；禁止任意 host/IP/命令/shell/路径/密钥转储。不要求员工任务租约；不放宽原运维授权。缺诊断能力时明确 not_configured。`,
+    inputSchema: z.object({
+      project: z.string().min(1).max(41),
+      action: z.enum([...CLOUD_DIAGNOSE_ACTION_NAMES] as [string, ...string[]]),
+      env: z.string().min(1).max(41).optional(),
+      service: z.string().min(1).max(64).optional(),
+      since: z.string().min(2).max(8).optional(),
+      lines: z.number().int().min(1).max(500).optional(),
+      grep: z.string().min(1).max(100).optional(),
+      priority: z.enum(['err', 'warning', 'info']).optional(),
+      limit: z.number().int().min(1).max(10).optional(),
+      sha: z.string().length(40).optional(),
+    }).strict(),
+  }, guard<Record<string, unknown>>(ctx, 'mcp.cloud_diagnose', async (args) => {
+    const principal = await workPrincipalOf(ctx);
+    const grant = await workGrantOf(ctx);
+    if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+    const value = await runCloudDiagnose(args, {
+      subject: ctx.token.sub,
+      enabled: principal.enabled && grant.enabled,
+      projects: grant.projects,
+      roles: grant.roles,
+    }, { runner: ctx.deps.cloudDiagnose });
     return { actor: `mcp:${ctx.token.sub}`, value };
   }));
 
