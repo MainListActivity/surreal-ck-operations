@@ -64,6 +64,10 @@ try {
     // v0.13.149 老板签发独立 MCP 授权接入（真实 fork + 老板命令 + HTTP/MCP，合成资料；不打印授权码）。
     'owner-end/tests/mcp-grants.fork.test.ts',
     'owner-end/tests/mcp-grants.test.ts',
+    // v0.13.150 项目限定 GitHub App repo_access（合成密钥/受控 fetch；MCP 场景守卫与审计脱敏）。
+    'tests/github-repo-access.test.ts',
+    'owner-end/tests/mcp-repo-access.test.ts',
+    'owner-end/tests/mcp-scopes.test.ts',
     // #2365 协调身份：真实 fork 库上的读、写、裁决与真实 CLI 入口（RUN_SCK_OWNER_COMMANDS_TESTS）。
     'tests/coordinator.fork.test.ts', 'tests/coord-cli.fork.test.ts',
     // 同一组：令牌过期降为匿名、服务端会话到期（4 秒会话）两种真实服务端行为，并与“任务确实不存在”对照。

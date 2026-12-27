@@ -13,6 +13,7 @@ const READ_ONLY = new Set([
   'cmd.catalog',
   'docs.list_drafts',
   'requirement.execution',
+  'github.app.status',
 ]);
 const READ_SUFFIX = /\.(list|get|detail|preview|plan|consolidations|records)$/;
 export const isReadOnlyCommand = (command: string): boolean =>

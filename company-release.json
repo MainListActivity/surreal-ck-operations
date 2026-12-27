@@ -1,17 +1,17 @@
 {
-  "version": "0.13.149",
-  "title": "老板签发独立场景 MCP 授权接入地址",
+  "version": "0.13.150",
+  "title": "项目限定 GitHub App repo_access 短期仓访问",
   "changes": [
-    "新增老板端命令 mcp.grant.issue / list / revoke：指定 label、单一场景 scope、明确项目与可选岗位/代码项目/有效期，签发独立主体接入地址。",
-    "接入路径固定前缀 /api/mcp/g/<code>；≥256 位密码学安全随机授权码只在签发成功的老板直接回执显示完整 URL 一次，库只存 SHA-256 哈希与短脱敏前缀。",
-    "每次 MCP 请求实时核对授权状态与有效期；撤销/过期后旧会话与新连接均 401，不挑战 OAuth、不缓存旧权限、不冒充老板或员工。",
-    "沿用 schema 078（company_meta:mcp_grants），三场景工具发现与 work_next 只读、原 company.work OAuth 与别名 discovery 保持兼容。"
+    "MCP 仅新增 repo_access：company.self_upgrade/product.iterate 可发现并调用，product.ops 隐藏且直调拒绝；旧 company.work 工具集不扩大。",
+    "项目→仓从 landscape 绑定读取，缺口用老板命令 github.repo_map.* 追加确切 owner/repo；禁止通配/组织级/调用者自报。",
+    "老板命令 github.app.configure/status/clear：App ID、Installation ID、私钥绝对路径（600）；按官方 API 签发最小权限安装凭据并核对响应。",
+    "记录供应商实际 expires_at（通常约 1h）；两小时窗口再次调用重新签发；审计/日志剥离 token，沿用 schema 078。"
   ],
   "impact": [
-    "云端 Agent 可用老板签发的独立 URL 接入单场景 MCP，无需 OAuth 跳转或手工登记主体；范围仍受项目/岗位/代码项目与既有租约/独立 QA 守卫约束。",
-    "列表与后续回执只含脱敏 ID/前缀与非秘密元数据；完整地址不得进入审计明文、日志或二次响应。",
-    "CDN/边缘平台访问日志对完整授权路径的脱敏能力待生产核验；第三方客户端本地保存敏感 URL 的风险需老板按密码保护并可随时撤销。"
+    "已授权且具备 codeProjects 的独立主体可获短期安装凭据（contents/pull_requests/actions/checks/workflows:write + metadata:read），范围仅限批准仓。",
+    "缺 App 配置、仓映射、代码写权或供应商返回更宽权限/仓库时 fail-closed，并回传脱敏待配置项。",
+    "生产只做授权读取核验与撤销说明；私钥与真实凭据不进工单/源码/审计明文；专用报告仓仍靠老板明示映射，不为此新建 .152 仓。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移；授权元数据写入既有 company_meta。",
-  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.148；新授权路径在旧版不可用，既有 OAuth 主体/授权事实不变。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；App 配置与仓映射写入既有 company_meta。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.149；新工具与老板命令在旧版不可用，既有 OAuth/授权事实不变。"
 }

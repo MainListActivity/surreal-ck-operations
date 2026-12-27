@@ -9,6 +9,7 @@ import { fakeSessions, keyFixture, signToken, testConfig, type FakeCall, type Ke
 import worker from '../src/worker.ts';
 import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
 import { MCP_LEGACY_TOOLS, MCP_SCOPE_TOOLS, resolveMcpAccess } from '../../src/mcp-scopes.ts';
+// v0.13.150：repo_access 仅 self_upgrade/iterate；本文件顺带锁住矩阵与直调拒绝。
 
 const ORIGIN = 'https://company.test.invalid';
 const RESOURCE = `${ORIGIN}/api/mcp`;
@@ -110,23 +111,34 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(iterate.mode).toBe('scenario');
     expect([...iterate.allowedTools!].sort()).toEqual([...MCP_SCOPE_TOOLS['product.iterate']].sort());
     expect(iterate.allowedTools!.has('work_next')).toBe(true);
+    expect(iterate.allowedTools!.has('repo_access')).toBe(true);
     expect(iterate.allowedTools!.has('company_ops')).toBe(false);
     expect(iterate.allowedTools!.has('coordination_create')).toBe(false);
+
+    const selfUpgrade = resolveMcpAccess(['company.self_upgrade'], '/api/mcp');
+    expect(selfUpgrade.allowedTools!.has('repo_access')).toBe(true);
 
     const ops = resolveMcpAccess(['product.ops'], '/api/mcp');
     expect(ops.allowedTools!.has('work_next')).toBe(true);
     expect(ops.allowedTools!.has('company_ops')).toBe(true);
     expect(ops.allowedTools!.has('task_submit')).toBe(false);
     expect(ops.allowedTools!.has('docs_put')).toBe(false);
+    expect(ops.allowedTools!.has('repo_access')).toBe(false);
 
     const both = resolveMcpAccess(['product.iterate', 'product.ops'], '/api/mcp');
     expect([...both.allowedTools!].sort()).toEqual(['company_job', 'company_landscape', 'docs_get', 'docs_search', 'task_context', 'task_current', 'work_next']);
+    expect(both.allowedTools!.has('repo_access')).toBe(false);
 
     const mixedLegacy = resolveMcpAccess(['company.work', 'product.ops'], '/api/mcp');
     expect(mixedLegacy.mode).toBe('scenario');
     expect(mixedLegacy.allowedTools!.has('work_next')).toBe(true);
     expect(mixedLegacy.allowedTools!.has('company_ops')).toBe(true);
     expect(mixedLegacy.allowedTools!.has('task_accept')).toBe(false);
+    expect(mixedLegacy.allowedTools!.has('repo_access')).toBe(false);
+
+    const legacyOnly = resolveMcpAccess(['company.work'], '/api/mcp');
+    expect(legacyOnly.mode).toBe('legacy');
+    expect(MCP_LEGACY_TOOLS.includes('repo_access')).toBe(false);
   });
 
   test('路径别名各自独立资源标识与精确 audience；scope/路径不匹配保守拒绝', async () => {
@@ -205,11 +217,13 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     const cases: Array<[string, string, Record<string, unknown>]> = [
       ['product.ops', 'task_submit', { taskId: 't1', summary: 'x'.repeat(30) }],
       ['product.ops', 'coordination_progress', {}],
+      ['product.ops', 'repo_access', { project: 'ops' }],
       ['product.iterate', 'company_ops', { taskId: 't1', tool: 'ops_origin_status', args: {} }],
       ['product.iterate', 'coordination_create', {}],
       ['product.iterate', 'task_accept', { taskId: 't1', offer: crypto.randomUUID() }],
       ['company.self_upgrade', 'task_accept', { taskId: 't1', offer: crypto.randomUUID() }],
       ['company.work', 'work_next', {}],
+      ['company.work', 'repo_access', { project: 'ops' }],
     ];
     for (const [scope, tool, args] of cases) {
       const value = await token(scope);

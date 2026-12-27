@@ -47,6 +47,7 @@ import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 /** 公司 MCP 白名单（唯一权威在 src/mcp-ops.ts，owner-api 的 mcp.budget.set 也要用它）：company_ops 只允许这几个只读运维命令。 */
 export { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
 import { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
+import { issueRepoAccess, repoAccessAuditSafe } from '../../src/github-repo-access.ts';
 /** company_ops 每 (task, delivery, tool) 的默认次数上限；任务可用 mcp_budget 覆盖（0=禁止）。 */
 export const MCP_OPS_DEFAULT_BUDGET = 3;
 
@@ -107,6 +108,8 @@ export interface McpDeps {
   /** 执行端作业的等待毫秒数；缺省与网关相同（25 秒）。 */
   waitMs?: number;
   fetch?: typeof fetch;
+  /** 测试可注入的 GitHub App 客户端；缺省走真实 HTTPS。 */
+  githubApp?: import('../../src/github-app-access.ts').GithubAppClient;
 }
 
 /** 本请求的 MCP 受保护资源标识：规范端点 <origin>/api/mcp，薄别名 <origin>/api/mcp/<alias>。 */
@@ -407,6 +410,8 @@ async function auditCall(
   entry: { actor: string; task?: string; command: string; args: unknown; outcome: 'ok' | 'denied' | 'error'; reason?: string; result?: unknown },
 ): Promise<void> {
   const safeArgs = isRecord(entry.args) ? Object.fromEntries(Object.entries(entry.args).filter(([k])=>k !== 'offer' && k !== 'roundHandle')) : {};
+  // repo_access 的 token 只回执调用方；审计只留仓库/权限/到期等非秘密字段。
+  const safeResult = entry.command === 'mcp.repo_access' ? repoAccessAuditSafe(entry.result) : entry.result;
   await audit(ctx.db, {
     actorKind: 'agent',
     actor: entry.actor,
@@ -415,7 +420,7 @@ async function auditCall(
     args: safeArgs,
     outcome: entry.outcome,
     ...(entry.reason ? { reason: `mcp:${entry.reason}` } : {}),
-    ...(entry.result !== undefined && !['mcp.task_accept','mcp.task_current'].includes(entry.command) ? { result: entry.result } : {}),
+    ...(safeResult !== undefined && !['mcp.task_accept','mcp.task_current'].includes(entry.command) ? { result: safeResult } : {}),
     summary: auditSummary(entry.command, safeArgs),
   }).catch(() => undefined);
 }
@@ -1081,6 +1086,26 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       return { actor: employee, task: taskId, value: { recorded: true, kind: 'block' } };
     }),
   );
+
+  register('repo_access', {
+    title: '项目限定 GitHub 仓库短期访问',
+    description: '在当前主体已授权项目且具备显式 codeProjects 写权时，经老板配置的 GitHub App 向已批准的确切仓库签发短期安装凭据（contents/pull_requests/actions/checks/workflows:write + metadata:read）。仓库来自 landscape 绑定与 github.repo_map 追加白名单，禁止通配/组织级/调用者自报扩大。返回供应商实际 expires_at（通常约 1 小时）；两小时作业窗口请再次调用本工具重新签发。token 仅本次回执可见，不得写入报告/审计/日志。',
+    inputSchema: z.object({
+      project: z.string().min(1).max(41),
+      repositories: z.array(z.string().min(3).max(200)).min(1).max(100).optional(),
+    }).strict(),
+  }, guard<Record<string, unknown>>(ctx, 'mcp.repo_access', async (args) => {
+    const principal = await workPrincipalOf(ctx);
+    const grant = await workGrantOf(ctx);
+    if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+    const value = await issueRepoAccess(ctx.db, args, {
+      subject: ctx.token.sub,
+      enabled: principal.enabled && grant.enabled,
+      projects: grant.projects,
+      codeProjects: grant.codeProjects ?? [],
+    }, { client: ctx.deps.githubApp, now: ctx.nowSeconds * 1000 });
+    return { actor: `mcp:${ctx.token.sub}`, value };
+  }));
 
   register('work_next', {
     title: '下一件可做的事（只读）',

@@ -80,6 +80,12 @@
 | 列出 MCP 授权（脱敏 ID/前缀/范围/状态；不含完整地址） | `sck owner mcp.grant.list '{}'` |
 | 按非秘密 ID 撤销 MCP 授权（旧会话与新连接立即 401） | `sck owner mcp.grant.revoke '{"id":"g_…"}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
+| 配置 GitHub App（仅老板；App ID / Installation ID / 私钥绝对路径，文件须 600；私钥正文不入库） | `sck owner github.app.configure '{"appId":123,"installationId":456,"privateKeyFile":"/abs/path/app.pem"}'` |
+| 查看 GitHub App 配置状态（不含私钥；列出待配置项） | `sck owner github.app.status '{}'` |
+| 清除 GitHub App 配置（不删除私钥文件） | `sck owner github.app.clear '{}'` |
+| 为项目追加确切 GitHub 仓库白名单（owner/repo；空数组清除该项目追加；禁止通配/组织级） | `sck owner github.repo_map.set '{"project":"ops","repositories":["org/report-private"]}'` |
+| 读取项目已批准仓库（landscape ∪ 追加映射） | `sck owner github.repo_map.get '{"project":"ops"}'` |
+| 清除项目追加映射或整表（landscape 绑定不受影响） | `sck owner github.repo_map.clear '{"project":"ops"}'` |
 | 签发协调身份（仅老板；一次完成：令牌只写入 `private/coord/<sub>.token`（0600），结果只返回路径） | `sck owner coord.principal.issue '{"sub":"coord-01","label":"协调席","projects":["surreal_ck"],"tasks":[],"roles":[],"capabilities":["read"],"ttlDays":30}'` |
 | 协调身份登记（仅老板；不含令牌） | `sck owner coord.principal.list '{}'` |
 | 撤销协调身份（仅老板；令牌立即失效，登记保留供审计） | `sck owner coord.principal.revoke '{"sub":"coord-01"}'` |
@@ -133,9 +139,9 @@
 | scope | 工具清单（另有配置时才注册的 `docs_*`） | 说明 |
 |---|---|---|
 | `company.work`（旧） | 全部旧工具，不含 `work_next` | 与 v0.13.146 相同；Dot/Devin 不受影响 |
-| `company.self_upgrade` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`company_ops`、`coordination_progress`、`coordination_seat`、`coordination_takeover`、`coordination_unblock`、`coordination_resolutions`、`coordination_create`、`coordination_dispatch`、`coordination_return`、`coordination_task`、`docs_search`、`docs_get`、`docs_put` | 仅既有 sck_company 协调 grant 内生效；不含 Dot 专用 `task_accept` |
-| `product.iterate` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`docs_search`、`docs_get`、`docs_put` | 仅已授权产品项目；不含 `company_ops` 与 `coordination_*`，不会自动获得 sck_company 自升级/协调权 |
-| `product.ops` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`company_ops`、`docs_search`、`docs_get` | 最小安全只读集合；无任务写结论、无 `docs_put`、无 `coordination_*`，不新增运维写权（`company_ops` 仍限既有 `MCP_OPS_ALLOW` 只读白名单） |
+| `company.self_upgrade` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`company_ops`、`coordination_progress`、`coordination_seat`、`coordination_takeover`、`coordination_unblock`、`coordination_resolutions`、`coordination_create`、`coordination_dispatch`、`coordination_return`、`coordination_task`、`docs_search`、`docs_get`、`docs_put`、`repo_access` | 仅既有 sck_company 协调 grant 内生效；不含 Dot 专用 `task_accept`；`repo_access` 另需 codeProjects（v0.13.150） |
+| `product.iterate` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`task_submit`、`task_review`、`task_block`、`docs_search`、`docs_get`、`docs_put`、`repo_access` | 仅已授权产品项目；不含 `company_ops` 与 `coordination_*`，不会自动获得 sck_company 自升级/协调权；`repo_access` 另需 codeProjects（v0.13.150） |
+| `product.ops` | `work_next`、`task_current`、`task_context`、`company_landscape`、`company_job`、`company_ops`、`docs_search`、`docs_get` | 最小安全只读集合；无任务写结论、无 `docs_put`、无 `coordination_*`、无 `repo_access`，不新增运维写权（`company_ops` 仍限既有 `MCP_OPS_ALLOW` 只读白名单） |
 
 组合与路径规则（保守）：
 - 令牌带多个场景 scope 时，生效工具 = 各场景工具集的**交集**，不并集扩权；旧 `company.work` 不扩大场景工具集。未知 scope 名忽略；没有任何受支持 scope 的令牌仍 401。
@@ -156,6 +162,14 @@
 
 生产开通最小必要参数（不改 OAuth UI/全局路由、不给自己提权）：由老板用既有 `mcp.principal.set` 登记主体并绑定既有协调 grant（`providers: ["company-coordinator"]`、`coordination: { projects: [...], tasks: [], roles: [...] }`，代码工单再给 `codeProjects` 子集），再以受控发行方给同一 `sub` 的令牌 `scope` 加上对应场景 scope（如 `product.iterate`）；`product.ops` 需既有只读运维授权。`work_next` 的范围完全来自该既有 grant。
 
+
+## 项目限定 GitHub App repo_access（v0.13.150）
+
+- 仅新增模型 MCP 工具 `repo_access`（见上表）；`product.ops` 与旧 `company.work` 不可见且直调拒绝。入参：`project`（稳定项目 ID）与可选 `repositories`（已批准清单内的子集）。
+- 仓库白名单 = landscape 中 `project` 绑定且 `status=active` 的确切 `github` slug ∪ 老板 `github.repo_map.set` 追加；调用者自报/通配/组织级/安装级全仓一律拒绝。
+- 签发前置：主体启用、项目 ∈ grant.projects、项目 ∈ codeProjects、App 已配置。向 GitHub 请求 `contents/pull_requests/actions/checks/workflows:write` + `metadata:read`；响应仓库或权限宽于请求 → fail-closed 不交付。
+- 回执含供应商实际 `expires_at`（通常约 1 小时）与 `token`；两小时作业窗口靠再次调用重新签发。审计/日志经 `repoAccessAuditSafe` 剥离 token；私钥只读 600 文件路径，不入库。
+- 生产开通：老板 `github.app.configure` + 确认 landscape/`github.repo_map` + 给主体 `codeProjects`；缺配时工具返回脱敏 `need` 清单。验证：`bun test tests/github-repo-access.test.ts owner-end/tests/mcp-repo-access.test.ts owner-end/tests/mcp-scopes.test.ts`。
 
 ## MCP OAuth resource discovery 与一次授权回执（v0.13.148）
 
