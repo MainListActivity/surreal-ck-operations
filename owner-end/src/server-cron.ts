@@ -23,10 +23,20 @@ export function shouldRelayDocsAudit(now: Date): boolean {
   return now.getUTCMinutes() % 5 === 0;
 }
 
+export function readCronEnvironment(source: Record<string, string | undefined>): Env {
+  return {
+    ...readServerEnvironment(source),
+    MAGPIE_ANALYSIS_MODEL: source.MAGPIE_ANALYSIS_MODEL,
+    MAGPIE_FALLBACK_MODEL: source.MAGPIE_FALLBACK_MODEL,
+  };
+}
+
 /** 仅供服务管理器单次调用，不开放定时任务 HTTP 入口。 */
 export async function runServerCron(cron: string, env: Env, run: typeof runScheduled = runScheduled, now: Date = new Date()) {
   if (cron !== MINUTE_CRON && cron !== DAILY_CRON) throw Error('仅支持已配置的分钟和每日 cron');
-  const config = readConfig(env);
+  // 仅把新读到的备用配置用于分析，避免其他任务在单轮内增加调用。
+  const { MAGPIE_FALLBACK_MODEL, ...rest } = env;
+  const config = readConfig(rest);
   const stateDirectory = process.env.STATE_DIRECTORY;
   const sessions = sessionsOf(config, stateDirectory === undefined || stateDirectory.length === 0 ? {} : {
     machineTokenStore: ({ tokenUrl, clientId }) => createFileMachineTokenStore(
@@ -34,7 +44,7 @@ export async function runServerCron(cron: string, env: Env, run: typeof runSched
       `${tokenUrl}\n${clientId}`,
     ),
   });
-  const result = await run(config, sessions, cron, { exec: hostExec, fetch });
+  const result = await run(config, sessions, cron, { exec: hostExec, fetch, analysisFallback: MAGPIE_FALLBACK_MODEL?.trim() || undefined });
   if (cron !== MINUTE_CRON || !shouldRelayDocsAudit(now)) return result;
   const docsAudit = await relayDocsAuditOf(config, sessions);
   return docsAudit === 'disabled' ? result : { ...result, docsAudit };
@@ -45,7 +55,7 @@ if (import.meta.main) {
   try {
     const args = process.argv.slice(2);
     if (args.length !== 1) throw Error('需要唯一的 cron 表达式参数');
-    const result = await runServerCron(args[0]!, readServerEnvironment(process.env));
+    const result = await runServerCron(args[0]!, readCronEnvironment(process.env));
     console.log(JSON.stringify({ cron: args[0], result }));
     if (result.trialRetention?.failed || result.consolidated === 'failed') process.exitCode = 1;
   } catch {

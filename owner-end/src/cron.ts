@@ -48,6 +48,7 @@ export interface TranslationSync {
 }
 
 export interface CronOptions {
+  analysisFallback?: string;
   fetch?: typeof fetch;
   now?: Date;
   /** 实机核对用的本机命令执行（VPS 的 systemd 任务注入；Worker 等无本机宿主环境不注入）。 */
@@ -184,7 +185,7 @@ export async function runScheduled(cfg: Config, sessions: Sessions, cron: string
       : { skipped: 'not_configured' };
     const planning = cfg.magpie ? await planRequirements(db, planRequirementWith(cfg.magpie, options.fetch), now.getTime()).catch(() => ({ failed: true })) : { skipped: 'not_configured' };
     // 完工分析排在最后：补译和规划先用这一分钟，分析每轮最多两条，只记录不改消息。
-    const analyses = cfg.magpie ? await analyzeTurns(db, analyzeTurnWith(cfg.magpie, options.fetch, cfg.analysisModel), now.getTime()).catch(() => ({ failed: true })) : { skipped: 'not_configured' };
+    const analyses = cfg.magpie ? await analyzeTurns(db, analyzeTurnWith({ ...cfg.magpie, fallbackModel: options.analysisFallback ?? cfg.magpie.fallbackModel }, options.fetch, cfg.analysisModel), now.getTime()).catch(() => ({ failed: true })) : { skipped: 'not_configured' };
     // 公司服务全景核对（VPS 实机）：只读采集，60 分钟一轮；没有本机宿主（Worker）或出错都不影响上面的分钟任务。
     const landscape = options.exec && options.fetch
       ? await runVpsLandscapeCheck(db, { exec: options.exec, fetch: options.fetch, now })
