@@ -1,13 +1,18 @@
 {
-  "version": "0.13.156",
-  "title": "保留完工分析模型拒绝记录",
+  "version": "0.13.157",
+  "title": "设备真机验证、不可变报告引用与 repo_access 精确仓库映射",
   "changes": [
-    "模型返回 403 时独立记录主备线路与尝试序号。",
-    "后续分析成功不清除该条日志，不记录原文与身份。"
+    "新增唯一 MCP 工具 device_verify：仅 QA 在批准隔离设备对固定发布源执行下载/安装/启动/合成登录校验/清理；缺执行端或配置如实 not_configured。",
+    "task_submit / coordination_task 支持成对 reportUrl/reportSha：仅接受已批准私有报告仓的不可变 blob 40 位 SHA 与固定任务目录，旧交卷兼容。",
+    "repo_access 优先按 installation 内唯一 repository_ids 签发；沿用短名须核对安装 owner 一致且无重名；返回仓库与权限精确核验。",
+    "cloud_diagnose 缺 project_env.health_url 时返回明确 not_configured 与脱敏 need，不再被通用 upstream_error 掩盖。",
+    "company_ops / coordination_task 增补有界脱敏 Magpie 请求与 runner 健康摘要，缺失或陈旧如实 unknown/forbidden/not_configured。"
   ],
   "impact": [
-    "保持每轮至多两条、失败后十分钟再试、三次封顶。任务流转与派工权限不变。"
+    "设备与报告只在既有项目/任务/角色权限内可见；凭据与报告正文不外传，审计零明文。",
+    "运维可观测字段有界、脱敏、带来源与新鲜度；缺数据不报 0，失败与未计价分列。",
+    "合并后随 .156→.157 自然排空；不提前改动外部授权或全局模型。"
   ],
-  "migration": "沿用 schema 078，无表结构或数据迁移。",
-  "rollback": "按发布流程回退至 v0.13.155。"
+  "migration": "沿用 schema 078，无表结构或数据迁移；配置写既有 company_meta，报告引用写 audit.report_reference。",
+  "rollback": "必要时按既有发行流程回退到兼容 schema 078 的上一实际发行包 v0.13.156；旧版无 device_verify/报告引用与 repository_ids 收窄。"
 }

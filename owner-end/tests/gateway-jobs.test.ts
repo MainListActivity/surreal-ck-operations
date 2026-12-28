@@ -118,6 +118,37 @@ describe('等待结果（waitForJob）', () => {
     expect(outcome).toEqual({ state: 'error', code: 'forbidden', message: '不允许' });
   });
 
+  test('执行端写回的一句话错误（含 need 后缀）还原为确切错误码与脱敏 need（AC-H1）', async () => {
+    const encoded = 'not_configured: project sck_company has no healthUrl for cloud_diagnose health\nneed: ["project_env.health_url（显式健康 JSON 端点）"]';
+    const { db } = fakeDb(() => [{ id: 'j2s', command: 'x', state: 'error', error: encoded }]);
+    const outcome = await waitForJob(db, 'j2s', 5_000);
+    expect(outcome).toEqual({
+      state: 'error', code: 'not_configured',
+      message: 'project sck_company has no healthUrl for cloud_diagnose health',
+      need: ['project_env.health_url（显式健康 JSON 端点）'],
+    });
+    const error = jobFailure(outcome as { code: string; message: string; need?: string[] });
+    expect(error.code).toBe('not_configured');
+    expect(error.details).toEqual({ need: ['project_env.health_url（显式健康 JSON 端点）'] });
+  });
+
+  test('一句话错误无 need 后缀：仍还原 code 与 message；unknown 码按上游失败', async () => {
+    const { db } = fakeDb(() => [{ id: 'j2p', command: 'x', state: 'error', error: 'not_configured: project p has no healthUrl' }]);
+    expect(await waitForJob(db, 'j2p', 5_000)).toEqual({
+      state: 'error', code: 'not_configured', message: 'project p has no healthUrl',
+    });
+    const { db: db2 } = fakeDb(() => [{ id: 'j2u', command: 'x', state: 'error', error: 'weird: 未知类别' }]);
+    expect(await waitForJob(db2, 'j2u', 5_000)).toEqual({ state: 'error', code: 'weird', message: '未知类别' });
+  });
+
+  test('need 后缀不合法（截断 JSON、非字符串项）时不会被猜测出来', async () => {
+    const { db } = fakeDb(() => [
+      { id: 'j2b', command: 'x', state: 'error', error: 'not_configured: 缺 healthUrl\nneed: ["截断' },
+    ]);
+    const outcome = await waitForJob(db, 'j2b', 5_000);
+    expect(outcome).toEqual({ state: 'error', code: 'not_configured', message: '缺 healthUrl\nneed: ["截断' });
+  });
+
   test('一直排队且等待 0 毫秒：立即返回 pending', async () => {
     const { db } = fakeDb(() => [{ id: 'j3', command: 'x', state: 'queued' }]);
     const started = Date.now();

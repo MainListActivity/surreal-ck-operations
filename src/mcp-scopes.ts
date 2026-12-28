@@ -94,6 +94,12 @@ const REPO_ACCESS = ['repo_access'] as const;
  * 三场景均可发现与直调；旧 company.work 不纳入。
  */
 const VERIFY_AND_DIAGNOSE = ['verify_auth_ticket', 'cloud_diagnose'] as const;
+/**
+ * v0.13.157：唯一新增的模型 MCP 工具 device_verify（受控隔离设备验证）。
+ * 最小场景矩阵：只在产品迭代/产品运维两个场景开放，且仅对 QA 岗位（见 src/mcp-device-verify.ts）；
+ * 不进 company.self_upgrade（自升级不做终端设备验收），不进旧 company.work。
+ */
+const DEVICE_VERIFY = ['device_verify'] as const;
 
 /**
  * 实际 Scope → 工具清单矩阵（注册与直接调用都按此校验）：
@@ -108,8 +114,8 @@ const VERIFY_AND_DIAGNOSE = ['verify_auth_ticket', 'cloud_diagnose'] as const;
  */
 export const MCP_SCOPE_TOOLS: Readonly<Record<McpScenarioScope, readonly string[]>> = {
   'company.self_upgrade': [...CORE_READ, ...TASK_WRITE, ...OPS, ...COORDINATION, ...DOCS_READ, ...DOCS_WRITE, ...REPO_ACCESS, ...VERIFY_AND_DIAGNOSE],
-  'product.iterate': [...CORE_READ, ...TASK_WRITE, ...DOCS_READ, ...DOCS_WRITE, ...REPO_ACCESS, ...VERIFY_AND_DIAGNOSE],
-  'product.ops': [...CORE_READ, ...OPS, ...DOCS_READ, ...VERIFY_AND_DIAGNOSE],
+  'product.iterate': [...CORE_READ, ...TASK_WRITE, ...DOCS_READ, ...DOCS_WRITE, ...REPO_ACCESS, ...VERIFY_AND_DIAGNOSE, ...DEVICE_VERIFY],
+  'product.ops': [...CORE_READ, ...OPS, ...DOCS_READ, ...VERIFY_AND_DIAGNOSE, ...DEVICE_VERIFY],
 };
 
 /** 旧 company.work 的完整工具清单（与 v0.13.146 一致；不含 work_next，保持 tools/list 向后兼容）。 */

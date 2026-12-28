@@ -22,6 +22,7 @@ import { createOwnerHttp } from './owner-http.ts';
 import { createCoordHttp } from './coord-http.ts';
 import { remapLegacyRuntimePaths } from './legacy-layout.ts';
 import { drainProjectionFingerprint, readDrainProjection, writeDrainProjection } from './drain-projection.ts';
+import { noteRunnerDrainState, startRunnerHealthObservation } from './health-state.ts';
 
 installNodeHost();
 loadServiceEnv();
@@ -198,6 +199,7 @@ const runtimeIdle = async () => {
   return claims.inFlight() === 0 && ![...agents.values()].some(a => ['running', 'starting', 'unknown'].includes(a.status));
 };
 try {
+  startRunnerHealthObservation();
   ctx = await company();
   // 运维作业执行器与 drain 投影共用同一受控恢复：首次会话失权触发单飞重连（authenticate → use → probe），
   // 之后只重发幂等读与幂等写（固定 SELECT、条件认领/写回、同主键覆盖的 drain UPSERT），绝不重放真实运维作业。
@@ -218,6 +220,7 @@ try {
     const blockedTasks = (held ?? []).map(row => String(row.id ?? '')).filter(Boolean).sort();
     const drainReason = localDrainReason();
     const draining = drainReason !== 'none';
+    noteRunnerDrainState({ drain: draining, reason: drainReason });
     const state = {
       drain: draining, reason: drainReason, blockedSessions, blockedTasks,
       version: release?.version ?? 'unknown', sha: release?.sha ?? 'unknown',

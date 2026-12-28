@@ -155,15 +155,35 @@ function hostExecInput(value: unknown): HostExecInput {
 }
 
 /**
+ * 执行端错误 details 里唯一允许跨作业边界保留的脱敏事实：need 列表（修复建议，如 project_env.health_url）。
+ * 不携带 project 之外的任何结构化字段，杜绝秘密/路径/主机经作业 error 外泄；每项先脱敏再截断到 200 字符。
+ */
+function boundaryNeed(err: unknown): string[] | undefined {
+  const details = (err as { details?: unknown } | null | undefined)?.details;
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return undefined;
+  const raw = (details as { need?: unknown }).need;
+  if (!Array.isArray(raw)) return undefined;
+  const items = raw
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .slice(0, 8)
+    .map((item) => clipChars(scrub(item), 200));
+  return items.length ? items : undefined;
+}
+
+/**
  * 把任意错误转为作业 error 字符串：`${code}: ${message}`。
- * code 为字符串时沿用，否则为 upstream_error；message 先脱敏再截断到 200 字符，整体再脱敏并截断到 500 字符。
+ * code 为字符串时沿用，否则为 upstream_error；message 先脱敏再截断到 200 字符（空白折叠成单空格），
+ * 整体再脱敏并截断到 500 字符。
+ * 带 need 的失败在行尾追加机器可读后缀 `\nneed: [...]`（正文空白已折叠，后缀必为最后一次出现），
+ * 网关据此还原确切错误类别（如 not_configured）与脱敏修复建议，不再被通用 upstream 错误掩盖。
  */
 export function failure(err: unknown): string {
   const code = (err as { code?: unknown } | null | undefined)?.code;
   const raw = err instanceof Error ? err.message : String(err);
   const name = typeof code === 'string' ? code : 'upstream_error';
-  const message = scrub(clipChars(scrub(raw), MESSAGE_LIMIT_CHARS));
-  return clipChars(scrub(`${name}: ${message}`), ERROR_LIMIT_CHARS);
+  const message = scrub(clipChars(scrub(raw), MESSAGE_LIMIT_CHARS)).replace(/\s+/g, ' ').trim();
+  const need = boundaryNeed(err);
+  return clipChars(scrub(`${name}: ${message}${need ? `\nneed: ${JSON.stringify(need)}` : ''}`), ERROR_LIMIT_CHARS);
 }
 
 /**
@@ -360,7 +380,7 @@ export class OpsJobRunner {
       return this.deps.opsCall({ actor, task, tool: command, args });
     }
     // MCP 绑定作业：无 task/租约；执行器内再次核验主体与 grant。
-    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run') {
+    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run' || command === 'mcp.device_verify.run') {
       if (!this.deps.mcpBound) throw invalid('当前执行端未注入 MCP 绑定执行器');
       return this.deps.mcpBound({
         command,

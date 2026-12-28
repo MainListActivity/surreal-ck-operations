@@ -36,6 +36,7 @@ import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-pr
 import { mcpGrantIssue, mcpGrantList, mcpGrantRevoke } from './mcp-grants.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { verifyAuthConfigOf, verifyAuthConfigSet } from './mcp-verify-auth-ticket.ts';
+import { deviceVerifyConfigOf, deviceVerifyConfigSet } from './mcp-device-verify.ts';
 import {
   githubAppClear, githubAppConfigure, githubAppStatus,
   githubRepoMapClear, githubRepoMapGet, githubRepoMapSet,
@@ -416,6 +417,9 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     // ---- 隔离合成验证账号映射（v0.13.152；仅别名，不含密码） ----
     case 'mcp.verify_auth.get': return verifyAuthConfigOf(db);
     case 'mcp.verify_auth.set': return verifyAuthConfigSet(db, input, a);
+    // ---- 隔离设备验证配置（v0.13.157；发布源/摘要/隔离设备；老板专属） ----
+    case 'mcp.device_verify.get': return deviceVerifyConfigOf(db);
+    case 'mcp.device_verify.set': return deviceVerifyConfigSet(db, input, a);
 
     // ---- GitHub App repo_access 配置（v0.13.150；老板专属；私钥只存路径） ----
     case 'github.app.configure': return githubAppConfigure(db, input, a);

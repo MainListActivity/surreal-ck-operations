@@ -36,7 +36,7 @@ export interface JobRecord {
 
 export type JobOutcome =
   | { state: 'done'; result: unknown }
-  | { state: 'error'; code: string; message: string }
+  | { state: 'error'; code: string; message: string; need?: string[] }
   | { state: 'pending' };
 
 /** 等待超时：任务仍在队列或执行中，调用方应返回 202 并附 jobId。 */
@@ -93,18 +93,48 @@ export { CORE_ERROR_CODES };
 
 const KNOWN_CODES: ReadonlySet<string> = new Set<string>(CORE_ERROR_CODES);
 
-function errorFields(value: unknown): { code: string; message: string } {
-  const record = typeof value === 'object' && value !== null ? value as { code?: unknown; message?: unknown } : {};
+/** 执行端把失败写成 `${code}: ${message}`，带修复建议时行尾再挂机器可读的 `\nneed: [...]` 后缀。 */
+const JOB_FAILURE_LINE = /^([A-Za-z_][A-Za-z0-9_]*): ([\s\S]*?)(?:\nneed: (\[[\s\S]*\]))?$/;
+/** need 后缀解析：JSON 数组，元素限于字符串，最多 8 项，异常即放弃（不猜）。 */
+const NEED_LIMIT = 8;
+
+function needOf(raw: unknown): string[] | undefined {
+  if (typeof raw !== 'string' || !raw.startsWith('[')) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > NEED_LIMIT) return undefined;
+    if (!parsed.every((item) => typeof item === 'string' && item.length > 0)) return undefined;
+    return parsed as string[];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 还原执行端记录的失败：优先对象形态（历史行），其次解析 `${code}: ${message}`（+\nneed: [...]）字符串形态，
+ * 都不匹配则按通用上游失败处理（不猜测类别，不把执行端未写的内容编造出来）。
+ */
+function errorFields(value: unknown): { code: string; message: string; need?: string[] } {
+  if (typeof value === 'string') {
+    const match = JOB_FAILURE_LINE.exec(value);
+    if (match) {
+      const [, code = '', message = '', need = ''] = match;
+      return { code, message: message.trim() || '执行端任务失败', ...(needOf(need) ? { need: needOf(need)! } : {}) };
+    }
+    return { code: 'upstream_error', message: '执行端任务失败' };
+  }
+  const record = typeof value === 'object' && value !== null ? value as { code?: unknown; message?: unknown; need?: unknown } : {};
   return {
     code: typeof record.code === 'string' ? record.code : 'upstream_error',
     message: typeof record.message === 'string' ? record.message : '执行端任务失败',
+    ...(needOf(record.need) ? { need: needOf(record.need)! } : {}),
   };
 }
 
-/** 把执行端记录的失败还原为 CompanyError，供接口统一映射。未知错误码按上游失败处理。 */
-export function jobFailure(outcome: { code: string; message: string }): CompanyError {
+/** 把执行端记录的失败还原为 CompanyError，供接口统一映射。未知错误码按上游失败处理；need 作为脱敏 details 保留。 */
+export function jobFailure(outcome: { code: string; message: string; need?: string[] }): CompanyError {
   const code = KNOWN_CODES.has(outcome.code) ? outcome.code as ErrorCode : 'upstream_error';
-  return new CompanyError(code, outcome.message);
+  return new CompanyError(code, outcome.message, false, outcome.need ? { need: outcome.need } : undefined);
 }
 
 /** 等待任务结束，最多 waitMs 毫秒。 */

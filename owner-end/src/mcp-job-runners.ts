@@ -10,10 +10,12 @@ import type { Surreal } from 'surrealdb';
 import { CompanyError } from '../../src/core-errors.ts';
 import {
   MCP_CLOUD_DIAGNOSE_JOB,
+  MCP_DEVICE_VERIFY_JOB,
   MCP_VERIFY_AUTH_JOB,
   mcpBoundJobResultAuditSafe,
 } from '../../src/mcp-bound-jobs.ts';
 import type { CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { deviceVerifyEvidenceSafe, type DeviceVerifyRunner } from '../../src/mcp-device-verify.ts';
 import { createMcpTicketSealKeypair, isMcpSealedTicket } from '../../src/mcp-ticket-seal.ts';
 import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
 import { enqueueJob, scrubJobResult, waitForJob, jobFailure, JOB_WAIT_MS } from './jobs.ts';
@@ -55,10 +57,11 @@ async function runBoundJob(
   return { jobId, result: outcome.result };
 }
 
-/** 构造可注入 McpDeps 的一对真实执行器。 */
+/** 构造可注入 McpDeps 的真实执行器（verify_auth / cloud_diagnose / device_verify）。 */
 export function createMcpJobRunners(deps: McpJobRunnerDeps): {
   verifyAuthTicket: VerifyAuthTicketRunner;
   cloudDiagnose: CloudDiagnoseRunner;
+  deviceVerify: DeviceVerifyRunner;
 } {
   return {
     verifyAuthTicket: {
@@ -138,6 +141,31 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
           env: typeof row.env === 'string' && row.env ? row.env : (input.env ?? 'production'),
           summary: row.summary ?? row,
           status: row.status === 'unknown' ? 'unknown' : 'ok',
+        };
+      },
+    },
+    // v0.13.157：隔离设备验证。发布源与设备由执行端从 company_meta 重读，VPS 侧只做透传与结果形态校验。
+    deviceVerify: {
+      async run(input) {
+        const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();
+        const { result } = await runBoundJob(deps, MCP_DEVICE_VERIFY_JOB, {
+          subject: input.subject,
+          projects: [input.project],
+          roles: [...input.roles],
+          expiresAt,
+          project: input.project,
+          action: input.action,
+          ...(input.env ? { env: input.env } : {}),
+        }, input.subject);
+        const row = asRecord(result);
+        const status = row.status === 'verified' || row.status === 'pending' || row.status === 'unknown'
+          ? row.status
+          : 'pending';
+        // 证据形状在 VPS 侧再收紧一次：执行端若回传了截图/秘密等字段，这里直接剥掉。
+        return {
+          env: typeof row.env === 'string' && row.env ? row.env : (input.env ?? 'production'),
+          status,
+          evidence: deviceVerifyEvidenceSafe(row.evidence),
         };
       },
     },

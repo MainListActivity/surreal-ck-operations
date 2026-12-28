@@ -8,9 +8,11 @@
  */
 import { RecordId, type Surreal } from 'surrealdb';
 import { MAGPIE_BASE, sessionKey } from './model-routing/magpie-contract.ts';
+import { summarizeMagpieRequests, type MagpieRequestsSummary } from './magpie-summary.ts';
 
 export interface UsageRow {
-  session?: string; t?: string; model?: string; in?: number; out?: number; cache_read?: number; cache_write?: number;
+  session?: string; t?: string; model?: string; provider?: string; handed_on?: string | number;
+  in?: number; out?: number; cache_read?: number; cache_write?: number;
   ms?: number; status?: number; cost?: number; priced?: boolean;
 }
 
@@ -33,6 +35,8 @@ export interface TaskCost extends CostTotals {
   /** Sessions Magpie's window no longer covered (older than its retention): the totals are a lower bound then. */
   complete: boolean;
   source: 'magpie-requests';
+  /** v0.13.157：有界脱敏的逐请求摘要（最多 20 行；未知字段为 null，不补 0）。 */
+  requestSummary?: MagpieRequestsSummary;
 }
 
 export const emptyTotals = (): CostTotals => ({ requests: 0, failed: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0, unpriced: 0, modelMs: 0 });
@@ -132,7 +136,10 @@ export async function recordTaskCost(db: Surreal, taskId: string, fetchRows: Usa
   if (!rows.length) return undefined;
   const end = time?.accepted ?? time?.submitted;
   const elapsed = time?.created && end && end >= time.created ? end - time.created : undefined;
-  const cost = { ...rollUp(taskId, sessions, rows, elapsed, complete), settled: time?.state === 'done' };
+  const requestSummary = summarizeMagpieRequests(rows as unknown as Array<Record<string, unknown>>, {
+    limit: 20, observedAt: new Date().toISOString(),
+  });
+  const cost = { ...rollUp(taskId, sessions, rows, elapsed, complete), requestSummary, settled: time?.state === 'done' };
   await db.query('UPSERT $id CONTENT { task: $task, cost: $cost, at: time::now() } RETURN NONE;',
     { id: new RecordId('task_cost', taskId), task, cost });
   return cost;

@@ -1,6 +1,7 @@
 import { scopedTick } from './tick-scope.ts';
 import { DispatchHealth } from './dispatch-health.ts';
 import { dispatchCause, dispatchCategory, publishRunnerAlert, runnerScopeRejected, type DispatchPhase, type DispatchFault } from './health-alert.ts';
+import { noteRunnerScopeRejection, runnerHealthSnapshot } from './health-state.ts';
 import { joinSessionRecovery, retryAfterSessionRecovery } from '../db-session-error.ts';
 import { createHostSampler, writeHostTelemetry, writeRuntimeObservation, type DispatchTelemetry } from './telemetry.ts';
 import { writeAgentActivity, expireAgentActivity } from './activity-store.ts';
@@ -53,6 +54,7 @@ export async function stopRequested(ctx: Pick<Company, "db" | "runtime" | "sidec
       console.log(`owner stop: stopped ${instId}${row.stop_requested?.task ? ` on ${row.stop_requested.task}` : ''}`);
     } catch (error) {
       if (runnerScopeRejected(error)) {
+        noteRunnerScopeRejection();
         await joinSessionRecovery(ctx.db.writeScopeRecovery?.(), error).catch(() => undefined);
       }
       console.warn(`owner stop failed for ${instId}: ${(error as Error).message}`);
@@ -75,6 +77,7 @@ export function watchStops(run: () => Promise<void>, intervalMs = STOP_WATCH_MS)
     void scopedTick(run, () => {}).catch(async error => {
       // 首次失权加入共享单飞恢复；不重放 stop 副作用，下一轮计时器在已验证会话上重跑。
       if (runnerScopeRejected(error)) {
+        noteRunnerScopeRejection();
         try {
           const ctx = await company();
           const joined = await joinSessionRecovery(ctx.db.writeScopeRecovery?.(), error);
@@ -432,6 +435,7 @@ export async function persistBoardView(ctx: Company): Promise<void> {
 }
 
 const sampleHost = createHostSampler();
+const PROCESS_STARTED_AT = Math.floor(Date.now() / 1000 - process.uptime());
 let beatBusy = false;
 let lastBeatAt: number | undefined;
 /** Last scheduler gate state is included in the next node telemetry beat for owner/coordinator visibility. */
@@ -476,6 +480,7 @@ function beatRunner(): void {
     }, () => {}))
     .catch(async error => {
       if (runnerScopeRejected(error)) {
+        noteRunnerScopeRejection();
         try {
           const ctx = await company();
           const joined = await joinSessionRecovery(ctx.db.writeScopeRecovery?.(), error);
@@ -540,6 +545,7 @@ export function startDispatch(server: PluginServerContext): RunnerControl {
     } catch (error) {
       // 升级评估含条件写与去重审计：失权时加入共享恢复，不在本轮盲目重放整段评估。
       if (runnerScopeRejected(error)) {
+        noteRunnerScopeRejection();
         const joined = await joinSessionRecovery(recover(), error).catch(() => false);
         if (joined) return;
       }
@@ -550,6 +556,7 @@ export function startDispatch(server: PluginServerContext): RunnerControl {
       await replayPendingIncidentRecoveries(ctx.db.db);
     } catch (error) {
       if (runnerScopeRejected(error)) {
+        noteRunnerScopeRejection();
         const joined = await joinSessionRecovery(recover(), error).catch(() => false);
         if (joined) return;
       }
@@ -667,6 +674,7 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           // Paseo handle too: magpie is the source for the providers Paseo never lists.
           const refreshFailed = (kind: 'quota' | 'model', error: unknown) => {
             if (ctx.db.config.cloud && runnerScopeRejected(error)) {
+              noteRunnerScopeRejection();
               // End this pass and let its existing backoff/reconnect own the recovery.
               // Refresh from source next pass; do not replay this pass's side effects.
               if (kind === 'quota') quotaRefreshedAt = 0;
@@ -708,8 +716,17 @@ async function runLifecycleGc(ctx: Company): Promise<void> {
           else { skippedStreak = 0; passSignal = {}; }
           const resourceSample = hostResources(serviceHome());
           const resourceConfig = await ctx.workforce.config();
+          const health = runnerHealthSnapshot({ windowMinutes: 60, now: Date.now() });
           lastDispatchTelemetry = {
             at: Date.now(), skipped: report.skipped ?? null,
+            startedAt: PROCESS_STARTED_AT,
+            scopeRejected: {
+              windowMinutes: health.scopeRejected.windowMinutes,
+              count: health.scopeRejected.count,
+              firstAt: health.scopeRejected.firstAt ? Date.parse(health.scopeRejected.firstAt) : null,
+              lastAt: health.scopeRejected.lastAt ? Date.parse(health.scopeRejected.lastAt) : null,
+              observedFrom: health.scopeRejected.observedFrom ? Date.parse(health.scopeRejected.observedFrom) : null,
+            },
             resources: {
               freeMemMb: resourceSample.freeMemMb, freeDiskMb: resourceSample.freeDiskMb,
               ...(resourceSample.memoryPressure === undefined ? {} : { memoryPressure: resourceSample.memoryPressure }),

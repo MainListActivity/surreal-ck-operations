@@ -3,11 +3,13 @@
  * 与 installNodeHost 同模式：模块级登记，worker.fetch 组装 McpDeps 时读取。
  */
 import type { CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import type { DeviceVerifyRunner } from '../../src/mcp-device-verify.ts';
 import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
 
 export interface InstalledMcpRunners {
   verifyAuthTicket?: VerifyAuthTicketRunner;
   cloudDiagnose?: CloudDiagnoseRunner;
+  deviceVerify?: DeviceVerifyRunner;
 }
 
 let installed: InstalledMcpRunners = {};

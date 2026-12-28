@@ -60,6 +60,10 @@ export interface DispatchTelemetry {
   /** The last scheduler gate observed by this node; null means the pass was not gated. */
   skipped: string | null;
   version?: string;
+  /** v0.13.157：本进程启动时刻（unix 秒），近似最近一次发行切换后的启动时间。 */
+  startedAt?: number;
+  /** v0.13.157：有限窗口内实际发生的 runner_scope_rejected 事件；未记录时字段缺席而非 0。 */
+  scopeRejected?: { windowMinutes: number; count: number | null; firstAt: number | null; lastAt: number | null; observedFrom: number | null };
   /** Numeric host measurements captured with the dispatch gate, including the configured floors. */
   resources?: {
     freeMemMb: number;
