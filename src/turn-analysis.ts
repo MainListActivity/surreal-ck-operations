@@ -18,6 +18,8 @@ const SUMMARY_LIMIT = 400, NEXT_LIMIT = 800, NEED_LIMIT = 200, NEEDS_MAX = 5;
 const WINDOW_DAYS = 3;
 const MAX_ATTEMPTS = 3;
 const RETRY_MS = 10 * 60_000;
+// 第三次留到另一个时段，避开同一波上游故障。
+const RECOVERY_MS = 8 * 60 * 60_000;
 
 export interface TurnAnalysisInput {
   /** 这次结果是什么：提交、退回、老板驳回还是受阻。 */
@@ -40,7 +42,7 @@ export interface TurnAnalysis {
   confidence: 'high' | 'low';
 }
 
-export type AnalyzeTurn = (input: TurnAnalysisInput) => Promise<unknown>;
+export type AnalyzeTurn = (input: TurnAnalysisInput, retry?: { previous: number; error?: string }) => Promise<unknown>;
 
 /**
  * 校验模型输出。完成情况与把握必须在枚举内、摘要必须有，否则抛错由调用方记失败。长度和条数不靠模型自己数：
@@ -68,7 +70,7 @@ const clipped = (text: string): { text: string; cut: boolean } =>
 interface AuditRow { id: RecordId; task: RecordId; action: string; evidence: string; at: unknown }
 
 /**
- * 分析最近还没分析过的结果，每轮最多 ANALYSES_PER_RUN 条（与补译共用老板端的一分钟）。先分析没失败过的；失败过的隔 RETRY_MS 再试，
+ * 分析最近还没分析过的结果，每轮最多 ANALYSES_PER_RUN 条（与补译共用老板端的一分钟）。先分析没失败过的；失败后分别隔 10 分钟、8 小时再试，
  * 三次后放弃。写库用审计行做键，同一条结果只有一条分析。
  */
 export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date.now()): Promise<{ analyzed: number; failed: number }> {
@@ -80,16 +82,16 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
     `SELECT id, at FROM audit WHERE at > time::now() - ${WINDOW_DAYS}d AND action IN $actions
       AND type::is_string(evidence) AND evidence != '' AND !string::starts_with(evidence, '【通道回滚】')
       AND id NOT IN (SELECT VALUE source FROM turn_analysis WHERE at > time::now() - ${WINDOW_DAYS}d
-        AND (summary != NONE OR attempts >= $max OR failed_at >= <datetime>$cutoff))
-      ORDER BY at DESC LIMIT 60;`, { actions: [...ANALYSIS_ACTIONS], max: MAX_ATTEMPTS, cutoff: new Date(now - RETRY_MS).toISOString() });
+        AND (summary != NONE OR attempts >= $max OR failed_at >= <datetime>$cutoff OR (attempts = 2 AND failed_at >= <datetime>$recovery)))
+      ORDER BY at DESC LIMIT 60;`, { actions: [...ANALYSIS_ACTIONS], max: MAX_ATTEMPTS, recovery: new Date(now - RECOVERY_MS).toISOString(), cutoff: new Date(now - RETRY_MS).toISOString() });
   if (!candidates?.length) return result;
-  const [done] = await db.query<[Array<{ source: RecordId; summary?: string; attempts?: number; failed_at?: unknown }>]>(
-    'SELECT source, summary, attempts, failed_at FROM turn_analysis WHERE source IN $ids;', { ids: candidates.map(row => row.id) });
+  const [done] = await db.query<[Array<{ source: RecordId; summary?: string; attempts?: number; error?: string; failed_at?: unknown }>]>(
+    'SELECT source, summary, attempts, error, failed_at FROM turn_analysis WHERE source IN $ids;', { ids: candidates.map(row => row.id) });
   const prior = new Map((done ?? []).map(row => [String(row.source.id), row]));
   const failedAt = (row: { id: RecordId }) => { const at = prior.get(String(row.id.id))?.failed_at; return at ? new Date(at as string).getTime() || 0 : 0; };
   const pending = candidates.filter(row => {
     const seen = prior.get(String(row.id.id));
-    return !seen || (!seen.summary && (seen.attempts ?? 0) < MAX_ATTEMPTS && failedAt(row) < now - RETRY_MS);
+    return !seen || (!seen.summary && (seen.attempts ?? 0) < MAX_ATTEMPTS && failedAt(row) < now - (seen.attempts === 2 ? RECOVERY_MS : RETRY_MS));
   }).sort((a, b) => failedAt(a) - failedAt(b)).slice(0, ANALYSES_PER_RUN);
   if (!pending.length) return result;
   const [rows] = await db.query<[AuditRow[]]>('SELECT id, task, action, evidence, at FROM audit WHERE id IN $ids;', { ids: pending.map(row => row.id) });
@@ -115,13 +117,14 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
           "SELECT evidence, at FROM audit WHERE task = $task AND action IN ['submit', 'owner_submit'] AND at < $at ORDER BY at DESC LIMIT 1;", { task: row.task, at: row.at });
         if (typeof subs?.[0]?.evidence === 'string' && subs[0].evidence) submitted = clip(subs[0].evidence);
       }
+      const last = prior.get(String(row.id.id));
       stage = 'model';
       const answerRaw = await analyze({
         action: row.action,
         task: { title: String(task.title ?? ''), requirement: clip(task.requirement?.trim() || requirementOf(task.context ?? '')).text,
           ...(task.resources ? { resources: task.resources } : {}), ...(task.acceptance_text ? { acceptance: clip(task.acceptance_text).text } : {}) },
         result: shown.text, ...(submitted ? { submitted: submitted.text } : {}),
-      });
+      }, { previous: last?.attempts ?? 0, error: last?.error });
       stage = 'validate';
       const parsed = turnAnalysis(answerRaw);
       stage = 'persist';

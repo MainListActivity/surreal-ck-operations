@@ -681,6 +681,10 @@ run('完工分析：越过首批 60 条、失败冷却与三次封顶，不重�
   expect(calls).toBe(62);
   expect(failures).toBe(1);
   for (let i=0; i<4; i++) await analyzeTurns(db.db, model, Date.now()+11*60_000);
+  expect(failures).toBe(2);
+  await analyzeTurns(db.db, model, Date.now()+7*3600_000);
+  expect(failures).toBe(2);
+  for (let i=0; i<4; i++) await analyzeTurns(db.db, model, Date.now()+9*3600_000);
   expect(failures).toBe(3);
   const [rows] = await db.db.query<[Array<{ attempts: number; error: string }>]>(
     'SELECT attempts, error FROM turn_analysis WHERE task=$task AND summary=NONE;', { task: ref });
