@@ -249,17 +249,16 @@ try {
   assert.equal(writes,1); assert.equal(await field(),newSig); assert.equal(await state(),77); await legacyEvidence();
   assert.equal(attempts,5);
   // Leave the clean case on 078, reset the synthetic marker only for the legacy fixture.
-  let deltaWrites = 0;
-  const probe = () => certified078(plan, async (sql, vars, signal) => {
+  const probe = (startVersion: 77 | 78, mutations: string[]) => certified078(plan, async (sql, vars, signal) => {
     if (!/^(?:RETURN |SELECT VALUE schema_version )/.test(sql)) {
       assert(sql.startsWith('BEGIN TRANSACTION;\nIF (SELECT VALUE schema_version FROM ONLY company_meta:installation) = 77 '));
       assert(!/^\s*(?:DEFINE |UPDATE employee|DELETE |REMOVE TABLE)/im.test(sql));
-      deltaWrites++;
+      mutations.push('077_to_078');
     }
     const request = db.query(sql, vars).retry(false);
     return await (signal ? request.signal(signal) : request);
   }, releaseVersion, startVersion, 78, required);
-  let startVersion = 77;
+  const rejected: string[] = [], upgrade: string[] = [], replay: string[] = [], drift: string[] = [];
   if (legacy) {
     await q('CREATE employee:restart_probe SET retired=false;');
     for (const table of ['employee','employee_def']) {
@@ -268,26 +267,26 @@ try {
     }
     await assert.rejects(q('UPDATE employee:restart_probe SET idle_since=NONE;'), /scored/);
     await q('DEFINE FIELD OVERWRITE scored ON employee_def TYPE string;');
-    await assert.rejects(probe());
+    await assert.rejects(probe(77, rejected));
+    assert.equal(rejected.length, 1, 'drift rejected in migration transaction');
     assert.equal(await state(),77);
     assert.deepEqual(await q('RETURN (INFO FOR TABLE employee).fields.scored != NONE;'),[true]);
     await q('DEFINE FIELD OVERWRITE scored ON employee_def TYPE int DEFAULT 0;');
-    deltaWrites = 0;
   }
-  await probe();
+  await probe(77, upgrade);
   assert.equal(await state(),78);
-  startVersion = 78;
-  await probe();
-  assert.equal(deltaWrites,1,'only one 078 mutation, rerun is read-only');
+  assert.equal(upgrade.length, 1, 'only one 078 mutation');
+  await probe(78, replay);
+  assert.equal(replay.length, 0, '078 rerun is read-only');
   if (legacy) {
     await q('UPDATE employee:restart_probe SET idle_since=42;');
     assert.deepEqual(await q('SELECT VALUE idle_since FROM ONLY employee:restart_probe;'),[42]);
     await q('DEFINE FIELD scored ON employee TYPE int DEFAULT 0;');
-    await assert.rejects(probe(),/retired_score_fields_remain/);
-    assert.equal(deltaWrites,1,'078 drift fails closed without repair');
+    await assert.rejects(probe(78, drift),/retired_score_fields_remain/);
+    assert.equal(drift.length,0,'078 drift fails closed without repair');
   }
   await legacyEvidence();
-  console.log(JSON.stringify({forward078:'pass',legacy,mutationTransactions:deltaWrites,rerunMutations:0}));
+  console.log(JSON.stringify({forward078:'pass',legacy,mutationTransactions:upgrade.length,rerunMutations:replay.length}));
   console.log(JSON.stringify({forward077:'pass',legacy,actualTiKVRowConflict:true,injectedConflictBeforeDDL:true,exhaustionAttempts:3,recoveryAttempts:2,actualMigrationWrites:writes,lostAckInjected:legacy,currentRerunMutations:0}));
   }
   console.log(JSON.stringify({ result: 'pass', backend: 'tikv', drain: true,
