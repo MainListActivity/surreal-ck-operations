@@ -33,7 +33,7 @@ import type { AgentAction, AgentActivity } from './agent-activity.ts';
 import { redactSecrets } from './ops/redact.ts';
 import { deploymentLandscape } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
-import { mcpGrantIssue, mcpGrantList, mcpGrantRevoke } from './mcp-grants.ts';
+import { mcpAgentOwnerCommand, type McpAgentAdminConfig } from './mcp-agent-access.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { verifyAuthConfigOf, verifyAuthConfigSet } from './mcp-verify-auth-ticket.ts';
 import { deviceVerifyConfigOf, deviceVerifyConfigSet } from './mcp-device-verify.ts';
@@ -49,7 +49,7 @@ export type OwnerVia = string;
 export interface OwnerApiContext { db: CompanyDatabase; core: CompanyCore & {
   contributorDryRun(credential: string, input: { taskIds: string[] }): Promise<unknown>;
 }; owner: OwnerDesk; workforce: Workforce; messages: OutboundMessageStore; opsRepo: string;
-  steward?: Pick<NodeSteward, 'draft'> }
+  steward?: Pick<NodeSteward, 'draft'>; mcpAgent?: McpAgentAdminConfig }
 
 const actor = (via: string) => `owner:${via || 'web'}`;
 const text = (value: unknown, field: string, min = 1, max = 20000): string => {
@@ -188,6 +188,7 @@ async function taskDetail(db: import('surrealdb').Surreal, taskId: string): Prom
 
 export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unknown>, via: OwnerVia): Promise<unknown> {
   const command = String(input.command ?? '');
+  if (command.startsWith('mcp.grant.')) throw new CompanyError('not_found', '静态 MCP 授权已退役（not found）');
   if (RUNNER_ONLY_COMMANDS.has(command) && hostIOOrUndefined() === undefined) {
     throw new CompanyError('unavailable', `${command} 需要执行端（本机服务或 owner CLI），当前运行环境没有本机宿主`);
   }
@@ -410,9 +411,9 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       return { principals: await mcpPrincipalUpsert(db, parseMcpPrincipal(input), grant, a) };
     }
     case 'mcp.principal.pending': return { pending: await mcpPendingPrincipals(db) };
-    case 'mcp.grant.issue': return mcpGrantIssue(db, input, a);
-    case 'mcp.grant.list': return mcpGrantList(db);
-    case 'mcp.grant.revoke': return mcpGrantRevoke(db, input, a);
+    case 'mcp.agent.onboard':
+    case 'mcp.session.list':
+    case 'mcp.session.revoke': return mcpAgentOwnerCommand(db, command, input, ctx.mcpAgent, a);
     case 'mcp.budget.set': return mcpBudgetSet(db, input);
     // ---- 隔离合成验证账号映射（v0.13.152；仅别名，不含密码） ----
     case 'mcp.verify_auth.get': return verifyAuthConfigOf(db);

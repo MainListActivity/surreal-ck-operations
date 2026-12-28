@@ -6,6 +6,7 @@
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord, type CoordinationGrant } from './coordination.ts';
+import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
 export interface McpPrincipal {
   sub: string;
@@ -13,6 +14,7 @@ export interface McpPrincipal {
   label: string;
   enabled: boolean;
   updated_at?: string;
+  cloudAgent?: { identityKey: string; tenantId: string; scope: McpScenarioScope };
 }
 
 export const MCP_PRINCIPALS_RECORD = new RecordId('company_meta', 'mcp_principals');
@@ -23,11 +25,17 @@ const row = (value: unknown): McpPrincipal | undefined => {
   if (typeof value !== 'object' || value === null) return undefined;
   const item = value as Record<string, unknown>;
   if (typeof item.sub !== 'string' || !Array.isArray(item.providers)) return undefined;
+  const agent = item.cloudAgent as Record<string,unknown> | undefined;
+  // Malformed enrollment metadata must not silently make an enrolled agent a legacy principal.
+  const cloudAgent = agent && typeof agent.identityKey === 'string' && typeof agent.tenantId === 'string' &&
+    typeof agent.scope === 'string' && isMcpScenarioScope(agent.scope)
+    ? {identityKey:agent.identityKey,tenantId:agent.tenantId,scope:agent.scope} : undefined;
   return {
     sub: item.sub,
     providers: item.providers.filter((provider): provider is string => typeof provider === 'string'),
     label: typeof item.label === 'string' ? item.label : '',
-    enabled: item.enabled === true,
+    enabled: item.enabled === true && (item.cloudAgent === undefined || cloudAgent !== undefined),
+    ...(cloudAgent ? {cloudAgent} : {}),
     ...(typeof item.updated_at === 'string' ? { updated_at: item.updated_at } : {}),
   };
 };
@@ -68,7 +76,8 @@ export async function mcpPrincipalUpsert(db: Surreal, principal: McpPrincipal, c
   }
   const principals = await mcpPrincipalsOf(db);
   const rest = principals.filter((item) => item.sub !== principal.sub);
-  const next = [...rest, { ...principal, updated_at: new Date().toISOString() }];
+  const cloudAgent = principals.find(p=>p.sub===principal.sub)?.cloudAgent;
+  const next = [...rest, { ...principal, ...(cloudAgent ? {cloudAgent} : {}), updated_at: new Date().toISOString() }];
   try {
     await db.query(`BEGIN;
       LET $current = SELECT * FROM ONLY $record;

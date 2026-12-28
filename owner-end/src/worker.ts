@@ -15,14 +15,14 @@ import { sessionsOf, withSession } from './db.ts';
 import { readConfig, type Env } from './env.ts';
 import { failureOf } from './errors.ts';
 import { runScheduled } from './cron.ts';
-import { handleCompanyMcp, mcpResourceOf, type McpDeps } from './mcp.ts';
+import { handleCompanyMcp, mcpResourceOf, retiredGrantResponse, type McpDeps } from './mcp.ts';
 import { handleMcpAuthorization } from './mcp-authorization.ts';
 import { MCP_CANONICAL_PATH, MCP_PATH_ALIASES, mcpResourceForPath } from '../../src/mcp-scopes.ts';
 import { docsRuntimeOf } from './knowledge/docs-runtime.ts';
 import { mcpRunnersOf } from './mcp-runner-host.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
-const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy':'no-referrer' };
 
 const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
 
@@ -134,7 +134,7 @@ function protectedResourceMetadata(resource: string, issuer: string): Record<str
     return {
       resource,
       authorization_servers: [issuer],
-      scopes_supported: ['openid', 'company.work'],
+      scopes_supported: ['openid', 'company.work', 'company.self_upgrade', 'product.iterate', 'product.ops'],
       bearer_methods_supported: ['header'],
     };
   }
@@ -196,35 +196,9 @@ app.all('/api/mcp', async (c) => {
   }
 });
 
-/**
- * 老板签发的独立授权接入：`/api/mcp/g/<code>`。
- * 与 /api/mcp 共享同一 MCP 实现；鉴权靠路径随机码实时核验（见 src/mcp-grants.ts），不走 OAuth。
- * 必须注册在 catch-all `/api/*` 之前；空段/畸形码由 handleCompanyMcp 统一 401，不重定向、不回显。
- */
-app.all('/api/mcp/g', async (c) => {
-  try {
-    const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
-  } catch (error) {
-    return failed(error);
-  }
-});
-app.all('/api/mcp/g/:code', async (c) => {
-  try {
-    const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
-  } catch (error) {
-    return failed(error);
-  }
-});
-app.all('/api/mcp/g/:code/*', async (c) => {
-  try {
-    const cfg = readConfig(c.env);
-    return await handleCompanyMcp(c.req.raw, mcpDepsOf(cfg));
-  } catch (error) {
-    return failed(error);
-  }
-});
+// 静态授权 URL 全部退役，不读取配置/库/随机码，始终 fail-closed。
+app.all('/api/mcp/g', () => retiredGrantResponse());
+app.all('/api/mcp/g/*', () => retiredGrantResponse());
 
 /** 一次授权回执后端合同：可信签名回执登记主体与范围；无回执 pending；不新增权限工具。 */
 app.post('/api/mcp/authorization', async (c) => {

@@ -30,7 +30,7 @@ let privateKey: CryptoKey, kid: string;
 let origin: string, resource: string;
 
 async function startFork() {
-  surreal = Bun.spawn([join(homedir(), '.surrealdb/surreal'), 'start', '--bind', `127.0.0.1:${dbPort}`,
+  surreal = Bun.spawn([process.env.SCK_TEST_SURREAL_BIN ?? join(homedir(), '.surrealdb/surreal'), 'start', '--bind', `127.0.0.1:${dbPort}`,
     '--user', 'root', '--pass', rootPass, '--log', 'error', `rocksdb:${dir}/db`], { stdout: 'ignore', stderr: 'ignore' });
   let ready = false;
   for (let n = 0; n < 200; n++) {
@@ -213,85 +213,21 @@ run('AC-G1：签发/列表/撤销；库只存哈希；非法范围拒绝；完�
   expect(after.find((p) => p.sub === `mcp-grant:${issued.id}`)?.enabled).toBe(false);
 });
 
-run('AC-G2：三场景路径接入、tools/list 与 work_next；畸形/撤销/过期 401；OAuth 兼容', async () => {
-  const scopes = ['company.self_upgrade', 'product.iterate', 'product.ops'] as const;
-  const issued = [];
-  for (const scope of scopes) {
-    const projects = scope === 'company.self_upgrade' ? ['ops', 'prod'] : scope === 'product.iterate' ? ['prod'] : ['ops'];
-    const roles = scope === 'product.ops' ? ['engineering'] : ['engineering', 'qa'];
-    issued.push(await mcpGrantIssue(company.db, {
-      label: `scene-${scope}`, scope, projects, roles, origin, ttlSeconds: 7200,
-    }, 'owner:test'));
+run('历史有效静态授权、畸形、撤销与过期均不可接入；OAuth 兼容', async () => {
+  const historical = await mcpGrantIssue(company.db,{ label:'historical', scope:'product.ops', projects:['ops'], roles:['engineering'], origin, ttlSeconds:7200 },'owner:fixture');
+  for (const url of [historical.url, origin+'/api/mcp/g', origin+'/api/mcp/g/', origin+'/api/mcp/g/short', historical.url+'/extra', historical.url+'?x=y']) {
+    const result = await rpcGrant(url,'tools/list');
+    expect(result.status).toBe(410);
+    expect(result.headers.get('cache-control')).toBe('no-store');
+    expect(result.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(result.headers.get('www-authenticate')).toBeNull();
+    expect(result.headers.get('location')).toBeNull();
+    expect(result.text.includes(historical.url.split('/').pop()!)).toBe(false);
   }
-
-  for (const grant of issued) {
-    const init = await rpcGrant(grant.url, 'initialize', {
-      protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'grant-fixture', version: '1' },
-    });
-    expect(init.status, grant.scope).toBe(200);
-    expect(init.headers.get('cache-control')).toBe('no-store');
-    expect(init.headers.get('referrer-policy')).toBe('no-referrer');
-    expect(init.headers.get('www-authenticate')).toBeNull();
-
-    const list = await rpcGrant(grant.url, 'tools/list');
-    expect(list.status, grant.scope).toBe(200);
-    const expected = MCP_SCOPE_TOOLS[grant.scope].filter((name) => !name.startsWith('docs_')).sort();
-    expect(toolNames(list.body), grant.scope).toEqual(expected);
-
-    const work = await rpcGrant(grant.url, 'tools/call', { name: 'work_next', arguments: {} });
-    expect(work.status, grant.scope).toBe(200);
-    const data = toolData(work.body)!;
-    expect(data.status === 'actionable' || data.status === 'idle').toBe(true);
-    expect((data.scope as { kind?: string }).kind).toBe('grant');
-    expect((data.scope as { projects: string[] }).projects).toEqual(grant.projects);
-    // 跨项目不得出现 other
-    const queue = (data.queue as Array<{ project?: string }> | undefined) ?? [];
-    expect(queue.every((item) => item.project !== 'other')).toBe(true);
-
-    // 隐藏/越权工具：直接调用未注册工具应失败
-    const hidden = await rpcGrant(grant.url, 'tools/call', { name: 'task_accept', arguments: { taskId: 'g-ready-ops' } });
-    expect(hidden.status === 200 || hidden.status >= 400).toBe(true);
-    if (hidden.status === 200) {
-      expect((hidden.body.result as { isError?: boolean } | undefined)?.isError === true
-        || hidden.body.error !== undefined).toBe(true);
-    }
-  }
-
-  // 畸形路径 / 附加段 / 未知码 → 401，不重定向
-  for (const bad of [
-    `${origin}/api/mcp/g/`,
-    `${origin}/api/mcp/g/short`,
-    `${origin}/api/mcp/g/${'a'.repeat(43)}`,
-    `${origin}/api/mcp/g/${issued[0]!.url.split('/').pop()}/extra`,
-  ]) {
-    const response = await fetch(bad, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'x', version: '1' } } }),
-      redirect: 'manual',
-    });
-    expect([401, 404].includes(response.status), redactUrl(bad)).toBe(true);
-    expect(response.headers.get('location')).toBeNull();
-    const text = await response.text();
-    expect(text).not.toMatch(/[A-Za-z0-9_-]{43}/);
-  }
-
-  // 撤销后旧 URL 立即 401
-  const target = issued[1]!;
-  await mcpGrantRevoke(company.db, { id: target.id }, 'owner:test');
-  const afterRevoke = await rpcGrant(target.url, 'tools/list');
-  expect(afterRevoke.status).toBe(401);
-  expect(afterRevoke.headers.get('www-authenticate')).toBeNull();
-
-  // 过期：签发已过期授权（ttl 用 now 回拨写入）
-  const expired = await mcpGrantIssue(company.db, {
-    label: 'expired', scope: 'product.ops', projects: ['ops'], roles: ['engineering'], origin, ttlSeconds: 60,
-  }, 'owner:test', Date.now() - 120_000);
-  const expiredHit = await rpcGrant(expired.url, 'initialize', {
-    protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'x', version: '1' },
-  });
-  expect(expiredHit.status).toBe(401);
-
+  await mcpGrantRevoke(company.db,{id:historical.id},'owner:fixture');
+  expect((await rpcGrant(historical.url,'tools/list')).status).toBe(410);
+  const expired=await mcpGrantIssue(company.db,{label:'expired',scope:'product.ops',projects:['ops'],origin,ttlSeconds:60},'owner:fixture',Date.now()-120000);
+  expect((await rpcGrant(expired.url,'tools/list')).status).toBe(410);
   // 原 company.work OAuth 仍可用
   const legacy = await oauthToken('oauth-compat-sub', 'openid company.work');
   // 未登记主体调工具会被拒，但握手/令牌验签应 200 或工具层 forbidden——先登记一个兼容主体。
@@ -321,5 +257,5 @@ run('AC-S1：列表/二次读取不回显完整地址；redactText 命中授权�
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     redirect: 'manual',
   });
-  expect(withQuery.status).toBe(401);
+  expect(withQuery.status).toBe(410);
 });

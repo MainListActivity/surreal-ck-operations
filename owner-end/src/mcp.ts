@@ -17,7 +17,8 @@ import { audit, decide } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
-import { isMcpGrantPath, mcpGrantAuthOf, parseMcpGrantPath } from '../../src/mcp-grants.ts';
+import { isMcpGrantPath } from '../../src/mcp-grants.ts';
+import { mcpAccessActive, mcpIntrospection, mcpAgentSessionAllowed } from '../../src/mcp-agent-access.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
 import { acceptanceMatrix } from '../../src/dispatcher/acceptance-matrix.ts';
@@ -25,7 +26,7 @@ import { coordinationDecisionsOf } from '../../src/coordination-decisions.ts';
 import { coordinationRecord, type CoordinationGrant } from '../../src/coordination.ts';
 import { isoDateTimeOf } from '../../src/iso-time.ts';
 import {
-  MCP_LEGACY_SCOPE, McpScopeError, intersectionTools, isMcpScenarioScope, mcpAccessAllows,
+  MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows,
   mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, type McpAccess,
 } from '../../src/mcp-scopes.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
@@ -154,25 +155,11 @@ export const unauthorized = (resource: string): Response => Response.json(
   },
 );
 
-/** 授权路径 401：不挑战 OAuth、不回显秘密、禁止缓存与来源引用传播。 */
-export const grantUnauthorized = (): Response => Response.json(
-  { error: { code: 'unauthorized', message: '授权无效、已过期或已撤销' } },
-  {
-    status: 401,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      'x-content-type-options': 'nosniff',
-    },
-  },
+ /** 静态授权已退役：包括历史有效授权；不读取路径秘密、不查库、不挑战 OAuth。 */
+export const retiredGrantResponse = (): Response => Response.json(
+  { error: {code:'not_found',message:'静态 MCP 授权已退役，请使用 OAuth 统一入口'} },
+  {status:410,headers:{'cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}},
 );
-
-const GRANT_SECURITY_HEADERS: Record<string, string> = {
-  'cache-control': 'no-store',
-  'referrer-policy': 'no-referrer',
-  'x-content-type-options': 'nosniff',
-};
 
 function jsonSafe(value: unknown): string {
   try {
@@ -442,6 +429,9 @@ async function principalOf(ctx: ToolContext, coordination = false): Promise<McpP
   const principals = await mcpPrincipalsOf(ctx.db);
   const principal = principals.find((item) => item.sub === ctx.token.sub);
   if (!principal || !principal.enabled) throw forbidden('该主体没有登记或已停用');
+  // Onboarded OAuth agents are independent subjects, never holders of a shared employee provider/lease.
+  // Project/role-scoped tools use workPrincipalOf + the bound grant; the self-upgrade coordinator path stays separate.
+  if (principal.cloudAgent && !coordination) throw forbidden('云 Agent 仅可使用已绑定的项目权限，不继承员工租约或共享 provider 权限');
   const dedicated = principal.providers.length === 1 && principal.providers[0] === 'company-coordinator';
   if (coordination ? !dedicated : principal.providers.includes('company-coordinator')) throw forbidden('该身份只能使用已授权的协调工具');
   if (principal.providers.includes(DOT_PROVIDER) && (principal.providers.length !== 1 || principals.filter(p=>p.enabled && p.providers.includes(DOT_PROVIDER)).length !== 1)) throw forbidden('Dot 须使用专属主体');
@@ -902,8 +892,26 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       inputSchema: z.object({ host: z.string().optional(), repo: z.string().optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.company_landscape', async (args) => {
-      const principal = await principalOf(ctx);
-      if (principal.providers.includes(DOT_PROVIDER)) throw forbidden('此工具不在一期范围');
+      const candidate = await workPrincipalOf(ctx);
+      if (candidate.cloudAgent) {
+        const grant = await workGrantOf(ctx);
+        if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+        const landscape = optionalDeploymentLandscape();
+        if (!landscape) throw new CompanyError('not_configured','项目服务登记不可用');
+        const repos = landscape.repos.filter(repo => repo.project !== undefined && grant.projects.includes(repo.project) &&
+          (args.repo === undefined || args.repo === repo.id));
+        const allowedRepos = new Set(repos.map(repo=>repo.id));
+        const services = landscape.services.filter(service=>allowedRepos.has(service.repo) &&
+          (args.host === undefined || args.host === service.host));
+        // No shared host inventory, observations, localPath, deployment commands or unrelated project names.
+        return {actor:`mcp:${ctx.token.sub}`,value:{scope:{projects:grant.projects},landscape:{
+          version:landscape.version,updatedAt:landscape.updatedAt,
+          repos:repos.map(repo=>({id:repo.id,github:repo.github,project:repo.project,status:repo.status})),
+          services:services.map(service=>({id:service.id,repo:service.repo,kind:service.kind,status:service.status,verified:service.verified})),
+        },observations:[]}};
+      }
+      if (candidate.providers.includes('company-coordinator')) throw forbidden('该身份只能使用已授权的协调工具');
+      if (candidate.providers.includes(DOT_PROVIDER)) throw forbidden('此工具不在一期范围');
       const value = await runOwnerApi(ctx.db, 'landscape.get', args, 'mcp');
       return { actor: `mcp:${ctx.token.sub}`, value };
     }),
@@ -1298,58 +1306,12 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
 /**
  * /api/mcp 的请求处理器：
  * - OAuth 路径：先验签（401 带 resource_metadata 挑战），再无状态跑 SDK 传输；
- * - `/api/mcp/g/<code>` 授权路径：路径密钥实时核对（未知/过期/撤销 → 401，不挑战 OAuth、不回显秘密）。
+ * - 静态授权路径已退役（410），不再读取凭据。
  * 主体登记与任务绑定在每个工具内判定，被拒调用写 ops_audit。
  */
 export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise<Response> {
   const url = new URL(request.url);
-  // 授权路径拒绝查询串/片段/用户信息，避免秘密进日志或被附加参数绕过。
-  if (isMcpGrantPath(url.pathname)) {
-    if (url.search || url.hash || url.username || url.password) return grantUnauthorized();
-    const parsed = parseMcpGrantPath(url.pathname);
-    if (!parsed) return grantUnauthorized();
-
-    const body = await request.clone().arrayBuffer().catch(() => null);
-    if (body !== null && body.byteLength > MAX_BODY_BYTES) {
-      return Response.json({ error: { code: 'invalid', message: '请求体过大' } }, {
-        status: 400, headers: { ...GRANT_SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' },
-      });
-    }
-
-    const db = await deps.sessions.gateway();
-    const nowMs = (deps.now?.() ?? new Date()).getTime();
-    const nowSeconds = Math.floor(nowMs / 1000);
-    try {
-      // 每次请求（含已建会话继续）都实时查库；不缓存旧权限，不借 OAuth 兜底。
-      const auth = await mcpGrantAuthOf(db, parsed.code, nowMs);
-      if (!auth) return grantUnauthorized();
-      const token: McpToken = {
-        sub: auth.grant.subject,
-        scopes: auth.scopes,
-        exp: Math.floor(Date.parse(auth.grant.expiresAt) / 1000),
-      };
-      const access: McpAccess = {
-        mode: 'scenario',
-        scenarioScopes: [auth.grant.scope],
-        allowedTools: intersectionTools([auth.grant.scope]),
-      };
-      const server = buildServer({ db, deps, token, nowSeconds, access }, access);
-      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-      await server.connect(transport);
-      try {
-        const result = await transport.handleRequest(request);
-        const headers = new Headers(result.headers);
-        for (const [name, value] of Object.entries(GRANT_SECURITY_HEADERS)) headers.set(name, value);
-        headers.delete('etag');
-        headers.delete('last-modified');
-        return new Response(result.body, { status: result.status, statusText: result.statusText, headers });
-      } finally {
-        await server.close();
-      }
-    } finally {
-      await db.close().catch(() => undefined);
-    }
-  }
+  if (isMcpGrantPath(url.pathname)) return retiredGrantResponse();
 
   const resource = mcpResourceOf(request.url);
   const header = request.headers.get('authorization');
@@ -1393,6 +1355,15 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
   const db = await deps.sessions.gateway();
   const nowSeconds = Math.floor((deps.now?.() ?? new Date()).getTime() / 1000);
   try {
+    const principal = (await mcpPrincipalsOf(db)).find(p=>p.sub===token.sub);
+    if (principal?.cloudAgent) {
+      if (!principal.enabled || access.mode !== 'scenario' || access.scenarioScopes.length !== 1 ||
+          access.scenarioScopes[0] !== principal.cloudAgent.scope || principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
+        return unauthorized(resource);
+      const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
+      if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
+    } else if (access.mode === 'scenario' && deps.cfg.gateway &&
+      !await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
     const server = buildServer({ db, deps, token, nowSeconds, access }, access);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);

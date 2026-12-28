@@ -11,7 +11,7 @@ import {
 import { redactText } from '../../src/ops/redact.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import { HARD_OWNER_ONLY, OWNER_API_COMMANDS, matchesCommand } from '../../src/command-guard.ts';
-import { grantUnauthorized } from '../src/mcp.ts';
+import { retiredGrantResponse } from '../src/mcp.ts';
 import { auditSummary } from '../src/audit.ts';
 
 describe('mcp.grant 路径与随机码', () => {
@@ -91,10 +91,10 @@ describe('mcp.grant.issue 输入校验', () => {
 });
 
 describe('mcp.grant 安全面', () => {
-  test('仅老板命令：HARD_OWNER_ONLY 的 mcp.* 覆盖 grant.*，且列入 OWNER_API_COMMANDS', () => {
+  test('仅老板命令：HARD_OWNER_ONLY 的 mcp.* 覆盖 grant.*，且已退出 OWNER_API_COMMANDS 目录', () => {
     for (const command of ['mcp.grant.issue', 'mcp.grant.list', 'mcp.grant.revoke']) {
       expect(HARD_OWNER_ONLY.some((pattern) => matchesCommand(pattern, command))).toBe(true);
-      expect(OWNER_API_COMMANDS).toContain(command);
+      expect(OWNER_API_COMMANDS).not.toContain(command);
     }
   });
 
@@ -119,14 +119,14 @@ describe('mcp.grant 安全面', () => {
     expect(safe.id).toBe('g_0123456789abcdef');
   });
 
-  test('redactText 脱敏授权路径；grantUnauthorized 不挑战 OAuth、禁止缓存', () => {
+  test('redactText 脱敏授权路径；retiredGrantResponse 不挑战 OAuth、禁止缓存', () => {
     const code = generateMcpGrantCode();
     const scrubbed = redactText(`hit https://company.maplayer.top/api/mcp/g/${code} ok`);
     expect(scrubbed).toContain('/api/mcp/g/[redacted]');
     expect(scrubbed).not.toContain(code);
 
-    const response = grantUnauthorized();
-    expect(response.status).toBe(401);
+    const response = retiredGrantResponse();
+    expect(response.status).toBe(410);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(response.headers.get('referrer-policy')).toBe('no-referrer');
     expect(response.headers.get('www-authenticate')).toBeNull();

@@ -1,0 +1,187 @@
+import {afterAll, expect, test} from 'bun:test';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {RecordId,type Surreal} from 'surrealdb';
+import {createOwnerHttp} from '../../src/runner/owner-http.ts';
+import {installLandscapeSource} from '../../src/landscape.ts';
+import {installNodeHost} from '../../src/host-node.ts';
+import {mcpAgentOwnerCommand,mcpAccessActive, type McpAgentAdminConfig} from '../../src/mcp-agent-access.ts';
+import {mcpPrincipalUpsert, type McpPrincipal} from '../../src/mcp-principals.ts';
+import {handleCompanyMcp} from '../src/mcp.ts';
+import {runCommand, runOwnerCommandOn} from '../src/commands.ts';
+import {MCP_SCOPE_TOOLS} from '../../src/mcp-scopes.ts';
+import worker from '../src/worker.ts';
+import {testEnv,testConfig,keyFixture,signToken,fakeSessions} from './_support.ts';
+
+const origin='https://company.maplayer.top';
+const tenant='company-fixture';
+const fixtureCode='x'.repeat(43);
+const fixtureLink='https://auth.maplayer.top/api/agent-login?code='+fixtureCode;
+const sub='fixture-cloud-agent';
+const id='qa-cloud-fixture';
+const sessionId='fixture-session-id';
+const grantBase={identityKey:id,scope:'product.iterate',projects:['iteration_verify'],roles:['engineering','qa'],codeProjects:['iteration_verify']};
+const roots:string[]=[];
+afterAll(()=>{for(const root of roots)rmSync(root,{recursive:true,force:true});});
+function fixture() {
+ let principals:McpPrincipal[]=[];
+ let grant:Record<string,unknown>|undefined;
+ const fences=new Map<string,Record<string,unknown>>();
+ let active=true, broken=false, identity='agent', failedWrite=false;
+ const audit:unknown[]=[]; const paths:string[]=[];
+ const db={
+   async query(sql:string,vars:Record<string,unknown>={}) {
+     if(sql.startsWith('SELECT id FROM project')) return [[...(vars.ids as RecordId[]).filter(r=>r.id==='iteration_verify').map(id=>({id}))]];
+     if(sql.startsWith('SELECT principals FROM')) return [[{principals}]];
+     if(sql.includes('cloud agent registration conflict')) {
+       if(failedWrite)throw new Error('fixture db failed');
+       principals=vars.principals as McpPrincipal[]; grant=vars.coordination as Record<string,unknown>; return [];
+     }
+     if(sql.includes('principal registration conflict')) {
+       principals=vars.principals as McpPrincipal[]; if(!vars.enabled)grant={...grant,enabled:false}; return [];
+     }
+     if(sql.startsWith('UPSERT ONLY $record SET subject=')){fences.set(String(vars.record),{subject:vars.subject,state:'pending',attempt:vars.attempt});return [];}
+     if(sql.startsWith('UPDATE ONLY $record SET state=')){const row=fences.get(String(vars.record));if(row?.attempt===vars.attempt)row!.state=vars.state;return [];}
+     if(sql.startsWith('CREATE ops_audit')) audit.push(vars);
+     return [[]];
+   },
+   async select(record:RecordId){return String(record).includes('mcp_agent_revoke:')?fences.get(String(record)):String(record).startsWith('employee:')?undefined:grant;},
+   async close(){},
+ } as unknown as Surreal;
+ const fetcher=async (input:RequestInfo|URL, init?:RequestInit)=>{
+   const r=new Request(input,init); const u=new URL(r.url); paths.push(u.pathname);
+   if(u.pathname.endsWith('/introspect')) {
+     if(broken) return new Response('fixture outage',{status:503});
+     return Response.json({active,...(active?{session_id:sessionId}:{})});
+   }
+   if(u.pathname.endsWith('/agent-identities') && r.method==='POST')return Response.json({user:{id:sub,user_id:sub,tenant_id:tenant,identity_key:id,kind:identity,status:'active'},identity_key:id});
+   if(u.pathname.endsWith('/login-links')) {
+     const body=await r.json() as Record<string,string>;
+     if(body.destination!=='https://auth.maplayer.top/') throw new Error('unexpected destination');
+     return Response.json({user_id:sub,login_url:fixtureLink,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600});
+   }
+   const session={session_id:sessionId,tenant_id:tenant,user_id:sub,status:active?'active':'revoked',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z',unexpected:'not projected'};
+   if(u.pathname.endsWith('/sessions'))return Response.json({sessions:[session,{...session,user_id:'human-user'}]});
+   if(u.pathname.endsWith('/sessions/'+sessionId))return Response.json({session});
+   if(u.pathname.endsWith('/revoke-all')){active=false;return Response.json({revoked:true,user_id:sub,refresh_tokens_revoked:1,access_tokens_revoked:2});}
+   if(u.pathname.endsWith('/revoke')){active=false;return Response.json({revoked:true,session_id:sessionId,refresh_tokens_revoked:1,access_tokens_revoked:2});}
+   return new Response('not found',{status:404});
+ };
+ const admin:McpAgentAdminConfig={adminBase:'https://o.fixture.invalid',tenantId:tenant,adminToken:'fixture-only-admin',fetch:fetcher as typeof fetch};
+ return {db,admin,audit,paths,fetcher:fetcher as typeof fetch,principals:()=>principals,grant:()=>grant,
+   failWrite:()=>{failedWrite=true;}, outage:()=>{broken=true;}, human:()=>{identity='human';}};
+}
+async function rpc(f:ReturnType<typeof fixture>,scope:string,token?:string,method='tools/list',params?:unknown) {
+ const key=await keyFixture();
+ const access=token??await signToken(key,{sub,scope,client_id:'fixture-client'},{audience:origin+'/api/mcp'});
+ const cfg={...testConfig({IDP_TENANT_ID:tenant}),gateway:{clientId:'fixture',clientSecret:'fixture-secret'}};
+ return handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+access,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),{cfg,sessions:fakeSessions(f.db),keys:key.keys,fetch:f.fetcher});
+}
+test('cloud command dispatch enrollment, scope, list + revoke, no one-time material persisted, old command fails closed',async()=>{
+ const f=fixture(), cfg={...testConfig({IDP_TENANT_ID:tenant}),admin:f.admin};
+ const call=(command:string,input:Record<string,unknown>)=>runOwnerCommandOn({cfg,fetch:f.fetcher},f.db,'owner-user',command,input);
+ const result=await call('mcp.agent.onboard',grantBase) as Record<string,unknown>;
+ expect(result.mcpUrl).toBe(origin+'/api/mcp');expect(result.loginUrl===fixtureLink).toBe(true);
+ expect(f.principals()[0]?.cloudAgent?.scope).toBe('product.iterate');
+ expect(f.grant()?.codeProjects).toEqual(['iteration_verify']);
+ expect(JSON.stringify([f.principals(),f.grant(),f.audit]).includes(fixtureCode)).toBe(false);
+ expect((await rpc(f,'openid product.iterate')).status).toBe(200);
+ expect((await rpc(f,'openid company.work')).status).toBe(401);
+ expect((await rpc(f,'openid product.ops')).status).toBe(401);
+ const list=await call('mcp.session.list',{}) as {sessions:unknown[]};expect(list.sessions).toHaveLength(1);
+ expect(JSON.stringify(list).includes('unexpected')).toBe(false);
+ await expect(call('mcp.session.revoke',{sub:'human-user'})).rejects.toMatchObject({code:'not_found'});
+ await expect(call('mcp.agent.onboard',{...grantBase,roles:['engineering','qa','product']})).rejects.toMatchObject({code:'conflict'});
+ const revoke=await call('mcp.session.revoke',{sessionId});
+ expect(revoke).toMatchObject({revoked:true,sessionId});
+ expect((await rpc(f,'openid product.iterate')).status).toBe(401);
+ await expect(call('mcp.grant.issue',{})).rejects.toMatchObject({code:'not_found'});
+});
+test('each enrolled scene advertises exactly its existing tool matrix; no scope expansion',async()=>{
+ for(const scope of ['company.self_upgrade','product.iterate','product.ops'] as const) {
+  const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,scope,codeProjects:scope==='product.ops'?[]:grantBase.codeProjects},f.admin,'owner:fixture');
+  const accepted=await rpc(f,'openid '+scope);
+  expect(accepted.status).toBe(200);
+  const body=await accepted.json() as {result:{tools:{name:string}[]}};
+  expect(body.result.tools.map(x=>x.name).sort()).toEqual(MCP_SCOPE_TOOLS[scope].filter(x=>!x.startsWith('docs_')).sort());
+  const other=scope==='product.ops'?'product.iterate':'product.ops';
+  expect((await rpc(f,'openid '+other)).status).toBe(401);
+ }
+});
+test('new cloud subject has no shared employee lease and sees only its approved landscape',async()=>{
+ const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ installLandscapeSource(()=>({version:1,updatedAt:'synthetic',rules:[],
+  hosts:[{id:'host01',kind:'vps',address:'outside-address-fixture',baselineUnits:[]}],
+  repos:[{id:'prod-repo',github:'fixture/prod',project:'iteration_verify',localPath:'/private/path',purpose:'fixture',status:'active'},
+         {id:'outside-repo',github:'fixture/outside',project:'outside',purpose:'outside-project-fixture',status:'active'}],
+  services:[{id:'prod-svc',repo:'prod-repo',host:'host01',kind:'systemd',unit:'prod.service',deploy:'private-command',rollback:'fixture',status:'active',verified:true},
+            {id:'outside-svc',repo:'outside-repo',host:'host01',kind:'systemd',unit:'outside.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true}]}));
+ try{
+  const response=await rpc(f,'openid product.iterate',undefined,'tools/call',{name:'company_landscape',arguments:{}});
+  const body=await response.json() as any;
+  expect(response.status).toBe(200);expect(body.result.isError).not.toBe(true);
+  const raw=JSON.stringify(body);
+  expect(raw.includes('prod-repo')).toBe(true);
+  for(const forbidden of ['outside-repo','outside-project-fixture','outside-address-fixture','/private/path','private-command','outside-svc'])expect(raw.includes(forbidden)).toBe(false);
+  const shared=await rpc(f,'openid product.iterate',undefined,'tools/call',{name:'task_current',arguments:{}});
+  expect((await shared.json() as any).result.isError).toBe(true);
+ }finally{installLandscapeSource(undefined);}
+});
+test('registration failure, substituted human identity, missing project and invalid ops code fail before login issuance',async()=>{
+ for(const mode of ['write','human','project','ops']) {
+  const f=fixture();
+  const input=mode==='project'?{...grantBase,projects:['unknown'],codeProjects:[]}:mode==='ops'?{...grantBase,scope:'product.ops'}:grantBase;
+  if(mode==='write')f.failWrite();if(mode==='human')f.human();
+  await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',input,f.admin,'owner:fixture')).rejects.toBeDefined();
+  expect(f.paths.some(x=>x.endsWith('/login-links'))).toBe(false);
+ }
+});
+test('same-head IdP logout is online-checked, outage fail-closed; legacy unrelated remains compatible',async()=>{
+ const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ f.outage();
+ expect((await rpc(f,'openid product.iterate')).status).toBe(401);
+ expect(await mcpAccessActive('https://o.fixture.invalid',undefined,'fixture-only')).toBe(false);
+ const key=await keyFixture();
+ const legacy=await signToken(key,{sub:'existing-legacy',scope:'openid company.work'},{audience:origin+'/api/mcp'});
+ const cfg={...testConfig(),gateway:{clientId:'fixture',clientSecret:'fixture-secret'}};
+ const reply=await handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+legacy,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})}),{cfg,sessions:fakeSessions(f.db),keys:key.keys,fetch:f.fetcher});
+ expect(reply.status).toBe(200);
+});
+test('owner hard lock preserved: disable cannot be re-enabled by repeat enrollment',async()=>{
+ const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ await mcpPrincipalUpsert(f.db,{sub,label:'fixture',providers:['cloud-agent'],enabled:false});
+ expect(f.principals()[0]?.cloudAgent?.identityKey).toBe(id);
+ await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+ expect((await rpc(f,'openid product.iterate')).status).toBe(401);
+});
+test('real sck owner subprocess -> authenticated host HTTP -> shared IdP enrollment/list/revoke, unauthorized and retired fail closed',async()=>{
+ installNodeHost();
+ const f=fixture(), home=mkdtempSync(join(tmpdir(),'mcp-agent-cli-'));roots.push(home);
+ const handler=createOwnerHttp({home,mcpAgent:f.admin,company:async()=>({db:{db:f.db},core:{},opsRepo:'/fixture'}) as never});
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:handler});
+ try {
+   writeFileSync(join(home,'private/service.env'),'SCK_PREVIEW_PORT='+server.port+'\n');
+   const cli=async(command:string,input:unknown)=>{
+     const proc=Bun.spawn(['sh',resolve(import.meta.dir,'../../scripts/sck.sh'),'owner',command,JSON.stringify(input)],
+       {env:{PATH:process.env.PATH??'/usr/bin:/bin',HOME:home,SCK_SERVICE_HOME:home},stdout:'pipe',stderr:'pipe'});
+     const [raw,err,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);return {body:JSON.parse(raw),err,code};
+   };
+   const onboard=await cli('mcp.agent.onboard',grantBase);
+   expect(onboard.code).toBe(0);expect(onboard.body.loginUrl===fixtureLink).toBe(true);
+   expect(onboard.err.includes(fixtureCode)).toBe(false);
+   const list=await cli('mcp.session.list',{});expect(list.code).toBe(0);expect(list.body.sessions).toHaveLength(1);
+   const revoked=await cli('mcp.session.revoke',{sub});expect(revoked.code).toBe(0);expect(revoked.body.revoked).toBe(true);
+   expect((await rpc(f,'openid product.iterate')).status).toBe(401);
+   expect((await cli('mcp.grant.issue',{})).code).toBe(1);
+   expect((await fetch('http://127.0.0.1:'+server.port+'/api/owner/mcp.session.list',{method:'POST',body:'{}'})).status).toBe(401);
+ }finally{server.stop(true);}
+});
+test('actual Worker HTTP metadata and retired static paths: no config at retirement, no echo or OAuth challenge',async()=>{
+ const meta=await worker.fetch(new Request(origin+'/.well-known/oauth-protected-resource/api/mcp'),testEnv());
+ expect(await meta.json()).toMatchObject({resource:origin+'/api/mcp',scopes_supported:['openid','company.work','company.self_upgrade','product.iterate','product.ops']});
+ for(const path of ['/api/mcp/g','/api/mcp/g/','/api/mcp/g/'+fixtureCode,'/api/mcp/g/'+fixtureCode+'/extra']) {
+  const result=await worker.fetch(new Request(origin+path,{method:'POST',body:'{}'}),{} as never);
+  expect(result.status).toBe(410);expect(result.headers.get('referrer-policy')).toBe('no-referrer');expect((await result.text()).includes(fixtureCode)).toBe(false);
+ }
+});

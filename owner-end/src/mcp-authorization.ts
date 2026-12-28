@@ -15,7 +15,8 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { audit } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import { coordinationRecord } from '../../src/coordination.ts';
-import { MCP_PRINCIPALS_RECORD, type McpPrincipal } from '../../src/mcp-principals.ts';
+import { mcpIntrospection, mcpAgentSessionAllowed } from '../../src/mcp-agent-access.ts';
+import { MCP_PRINCIPALS_RECORD, mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import {
   MCP_AUTHORIZATION_RECEIPT_TYPE, MCP_RECEIPT_CLOCK_SKEW_SECONDS, MCP_RECEIPT_MAX_STORED,
   MCP_RECEIPT_MAX_TTL_SECONDS, isValidApprovalRef, isValidReceiptJti, parseAuthorizationReceiptGrant,
@@ -39,6 +40,7 @@ export interface McpAuthorizationDeps {
   sessions: Sessions;
   keys?: JWTVerifyGetKey;
   now?: () => Date;
+  fetch?: typeof fetch;
 }
 
 export interface VerifiedAuthorizationReceipt {
@@ -302,6 +304,18 @@ export async function handleMcpAuthorization(request: Request, deps: McpAuthoriz
   try {
     const keys = deps.keys ?? jwksFor(deps.cfg.idp.jwksUrl);
     const { token, clientId, resource, scenarioScopes } = await authorizeRequestToken(request, deps.cfg, keys);
+    const credential = BEARER.exec((request.headers.get('authorization') ?? '').trim())?.[1];
+    if (deps.cfg.gateway) {
+      const introspection=credential ? await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,credential,deps.fetch) : {active:false};
+      if (!introspection.active) return unauthorized(resource);
+      const guardDb=await deps.sessions.gateway();
+      try {
+        const principal=(await mcpPrincipalsOf(guardDb)).find(p=>p.sub===token.sub);
+        if (principal?.cloudAgent && (!principal.enabled || scenarioScopes.length!==1 || scenarioScopes[0]!==principal.cloudAgent.scope ||
+            principal.cloudAgent.tenantId!==deps.cfg.idp.tenantId || !await mcpAgentSessionAllowed(guardDb,token.sub,introspection.sessionId)))
+          return unauthorized(resource);
+      } finally { await guardDb.close().catch(()=>undefined); }
+    }
 
     let raw: string;
     try { raw = await request.text(); } catch { throw invalid('请求体不是合法的 JSON'); }

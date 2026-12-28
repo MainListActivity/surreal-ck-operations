@@ -266,7 +266,7 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(await canonicalMetadata.json()).toEqual({
       resource: `${ORIGIN}/api/mcp`,
       authorization_servers: ['https://o.test.invalid/t/company'],
-      scopes_supported: ['openid', 'company.work'],
+      scopes_supported: ['openid', 'company.work', 'company.self_upgrade', 'product.iterate', 'product.ops'],
       bearer_methods_supported: ['header'],
     });
     const standardCanonical = await worker.fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/api/mcp`), env);
