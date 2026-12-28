@@ -1,5 +1,5 @@
 import type { AnalyzeTurn } from '../../src/turn-analysis.ts';
-import { chatTextWithFallback, type Magpie } from './translate.ts';
+import { chatText, type Magpie } from './translate.ts';
 import { modelJson } from './model-json.ts';
 
 const SYSTEM = `你是派工复盘 agent。老板把一项任务派给了一名员工，员工交回了一次结果。读任务卡（做什么、可以用什么、如何验证）和这次结果，判断完成情况和员工接下来缺什么，并替老板起草下一条消息的开头一段。
@@ -19,9 +19,28 @@ export const ANALYSIS_TIMEOUT_MS = 40_000;
  * 缺省跟老板端的 MAGPIE_MODEL（与规划、补译同一个模型）；MAGPIE_ANALYSIS_MODEL 可单独指定。
  * 2026-11-15 实测同一条退回：auto/deepseek-v4.1-flash 4 次 2 到 9 秒全成，group/sck-haiku 4 次里 3 次超过 40 秒。
  */
-export const analyzeTurnWith = (config: Magpie, fetchImpl: typeof fetch = fetch, model: string = config.model): AnalyzeTurn => async input => {
-  const response = await chatTextWithFallback({ ...config, model }, [{ role: 'system', content: SYSTEM }, { role: 'user', content: JSON.stringify(input) }], fetchImpl, ANALYSIS_TIMEOUT_MS);
-  const output = modelJson(response.text);
-  if (output && typeof output === 'object' && !Array.isArray(output)) (output as { fallbackUsed?: boolean }).fallbackUsed = response.fallback;
-  return output;
+export const analyzeTurnWith = (config: Magpie, fetchImpl: typeof fetch = fetch, model: string = config.model): AnalyzeTurn => async (input, retry) => {
+  // 调度器分配一次调用，不在同一轮叠加第二次请求。只读既有配置，不另选模型。
+  const previous = retry?.error ?? '';
+  const transient = /^model\/primary: upstream_error 译文服务(超时|返回 (403|429|5\d\d))$/u.test(previous);
+  const backup = retry?.previous === 1 && transient && config.fallbackModel && config.fallbackModel !== model
+    ? config.fallbackModel : undefined;
+  const repair = previous.startsWith('validate:') || previous.includes(': invalid ');
+  const prompt = repair ? SYSTEM + '\n上一次输出格式不合要求。请重新生成完整 JSON，confidence 只能是 "high" 或 "low"，不要输出说明文字。' : SYSTEM;
+  const lane = backup ? 'backup' : 'primary';
+  try {
+    const response = await chatText({ ...config, model: backup ?? model }, [
+      { role: 'system', content: prompt }, { role: 'user', content: JSON.stringify(input) },
+    ], fetchImpl, ANALYSIS_TIMEOUT_MS);
+    const output = modelJson(response);
+    if (output && typeof output === 'object' && !Array.isArray(output)) (output as { fallbackUsed?: boolean }).fallbackUsed = !!backup;
+    return output;
+  } catch (error) {
+    if (backup && error instanceof Error) Object.assign(error, { fallbackAttempted: true });
+    throw error;
+  } finally {
+    if (retry?.previous) console.info('turn_analysis: retry', JSON.stringify({
+      attempt: retry.previous + 1, lane, repair, distinctBackup: !!config.fallbackModel && config.fallbackModel !== model,
+    }));
+  }
 };
