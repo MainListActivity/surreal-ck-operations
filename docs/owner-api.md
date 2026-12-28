@@ -81,6 +81,8 @@
 | 按非秘密 ID 撤销 MCP 授权（旧会话与新连接立即 401） | `sck owner mcp.grant.revoke '{"id":"g_…"}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
 | 查看/设置隔离合成验证账号映射（仅老板；别名须 `MCP_SYNTH_` 前缀；不含密码） | `sck owner mcp.verify_auth.get '{}'` / `sck owner mcp.verify_auth.set '{"project":"ops","alias":"MCP_SYNTH_VERIFY"}'` |
+| 查看各项目隔离设备验证配置（仅老板；发布源版本/摘要、隔离设备标识；不含凭据） | `sck owner mcp.device_verify.get '{}'` |
+| 设置某项目隔离设备验证配置（仅老板；https 发布源 + 64 位摘要 + dedicated_test 设备；clear=true 清除） | `sck owner mcp.device_verify.set '{"project":"ops","release":{"version":"1.2.3","artifactUrl":"https://dl.example/a.dmg","sha256":"…64位…"},"device":{"deviceId":"iso-mac-01","isolation":"dedicated_test"}}'` |
 | 配置 GitHub App（仅老板；App ID / Installation ID / 私钥绝对路径，文件须 600；私钥正文不入库） | `sck owner github.app.configure '{"appId":123,"installationId":456,"privateKeyFile":"/abs/path/app.pem"}'` |
 | 查看 GitHub App 配置状态（不含私钥；列出待配置项） | `sck owner github.app.status '{}'` |
 | 清除 GitHub App 配置（不删除私钥文件） | `sck owner github.app.clear '{}'` |
