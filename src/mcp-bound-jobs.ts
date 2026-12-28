@@ -19,7 +19,7 @@ import { ROLES, type Role } from './contracts.ts';
 /** 执行端认领的固定命令名（非 ops_*，不要求员工任务租约）。 */
 export const MCP_VERIFY_AUTH_JOB = 'mcp.verify_auth.issue';
 export const MCP_CLOUD_DIAGNOSE_JOB = 'mcp.cloud_diagnose.run';
-/** v0.13.155：隔离设备验证（下载/安装/启动/synthetic-登录验证/清理）经既有绑定作业通道交给执行端。 */
+/** v0.13.156：隔离设备验证（下载/安装/启动/synthetic-登录验证/清理）经既有绑定作业通道交给执行端。 */
 export const MCP_DEVICE_VERIFY_JOB = 'mcp.device_verify.run';
 
 export const MCP_BOUND_JOB_COMMANDS = [
@@ -175,7 +175,7 @@ export function parseMcpCloudDiagnoseJobInput(raw: unknown): McpCloudDiagnoseJob
 }
 
 /**
- * v0.13.155 device_verify 作业 input：动作与环境由服务端在已核验授权下绑定；
+ * v0.13.156 device_verify 作业 input：动作与环境由服务端在已核验授权下绑定；
  * 发布源/摘要/隔离设备由执行端从 company_meta:device_verify_config 重读，不接受调用方带来。
  */
 export interface McpDeviceVerifyJobInput extends McpBoundAuth {

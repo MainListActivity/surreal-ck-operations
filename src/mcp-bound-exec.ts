@@ -37,7 +37,7 @@ export interface McpBoundExecDeps {
   db: Surreal;
   ops: Pick<OpsBroker, 'mcpBoundCall'>;
   /**
-   * v0.13.155：受控隔离设备代理。未注入即如实 not_configured；
+   * v0.13.156：受控隔离设备代理。未注入即如实 not_configured；
    * 实现必须真实下载/安装/启动/登录并回传实测版本与摘要，不得仿真或伪造。
    */
   device?: DeviceVerifyRunner['run'];

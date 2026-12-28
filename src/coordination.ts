@@ -1059,7 +1059,7 @@ export class CoordinationDesk {
       },
       reports: (reports ?? []).map((item) => {
         const body = textOf(item.evidence);
-        // v0.13.155：报告引用只投影已校验的 url/sha（reportReferenceViewOf 对任意形状 fail-closed）；
+        // v0.13.156：报告引用只投影已校验的 url/sha（reportReferenceViewOf 对任意形状 fail-closed）；
         // 只在本次 submit/审计行真的带引用时出现，旧交卷没有该字段。
         const report = reportReferenceViewOf(item.report_reference);
         return { id: recordText(item.id), action: String(item.action ?? ''), actor: keyOf(item.actor) ?? '',

@@ -95,7 +95,7 @@ const REPO_ACCESS = ['repo_access'] as const;
  */
 const VERIFY_AND_DIAGNOSE = ['verify_auth_ticket', 'cloud_diagnose'] as const;
 /**
- * v0.13.155：唯一新增的模型 MCP 工具 device_verify（受控隔离设备验证）。
+ * v0.13.156：唯一新增的模型 MCP 工具 device_verify（受控隔离设备验证）。
  * 最小场景矩阵：只在产品迭代/产品运维两个场景开放，且仅对 QA 岗位（见 src/mcp-device-verify.ts）；
  * 不进 company.self_upgrade（自升级不做终端设备验收），不进旧 company.work。
  */

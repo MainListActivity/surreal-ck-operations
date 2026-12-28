@@ -1,5 +1,5 @@
 /**
- * MCP 报告引用（v0.13.155）：给现有 task_submit / coordination_task 增加可选的成对 reportUrl/reportSha。
+ * MCP 报告引用（v0.13.156）：给现有 task_submit / coordination_task 增加可选的成对 reportUrl/reportSha。
  *
  * 目的：让「独立 QA 结论」有一个可核对、不可变、且只在既有项目/任务/角色权限内可见的落点，
  * 而公司既不创建仓、也不改变可见性、更不抓取或转存报告正文。

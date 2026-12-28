@@ -140,52 +140,175 @@ describe('github-app-access 权限与仓库校验', () => {
     expect(safe.repositories).toEqual(['o/r']);
   });
 
-  test('受控 fetch：响应仓库超出请求或权限更宽 → fail-closed', async () => {
-    const client = createGithubAppClient(async () =>
-      new Response(JSON.stringify({
-        token: 'ghs_x',
+  test('受控 fetch：响应仓库超出请求/缺 ID/权限更宽 → fail-closed，且不回显 token', async () => {
+    const installation = async (url: string, init?: RequestInit) => {
+      if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/2')) {
+        return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        token: 'ghs_secret_never_echo',
         expires_at: new Date(NOW + 3600_000).toISOString(),
         permissions: { ...REPO_ACCESS_PERMISSIONS, administration: 'write' },
-        repositories: [{ full_name: 'acme/a' }, { full_name: 'acme/extra' }],
-      }), { status: 201 }));
-    await expect(client.createInstallationToken({
+        repositories: [{ id: 1, full_name: 'acme/a' }],
+      }), { status: 201 });
+    };
+    const widerPermission = createGithubAppClient(installation);
+    await expect(widerPermission.createInstallationToken({
       appId: 1, installationId: 2, privateKeyPem: PEM,
       repositories: ['acme/a'], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
     })).rejects.toMatchObject({ code: 'forbidden' });
 
-    const narrow = createGithubAppClient(async () =>
-      new Response(JSON.stringify({
+    const extra = createGithubAppClient(async (url, init) => {
+      if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/2')) {
+        return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
         token: 'ghs_x',
         expires_at: new Date(NOW + 3600_000).toISOString(),
         permissions: { ...REPO_ACCESS_PERMISSIONS },
-        repositories: [{ full_name: 'acme/a' }, { full_name: 'acme/extra' }],
-      }), { status: 201 }));
-    await expect(narrow.createInstallationToken({
+        repositories: [{ id: 1, full_name: 'acme/a' }, { id: 2, full_name: 'acme/extra' }],
+      }), { status: 201 });
+    });
+    await expect(extra.createInstallationToken({
+      appId: 1, installationId: 2, privateKeyPem: PEM,
+      repositories: ['acme/a'], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+    })).rejects.toMatchObject({ code: 'forbidden' });
+
+    // 缺 ID 的响应不得交付。
+    const noId = createGithubAppClient(async (url, init) => {
+      if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/2')) {
+        return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        token: 'ghs_x', expires_at: new Date(NOW + 3600_000).toISOString(),
+        permissions: { ...REPO_ACCESS_PERMISSIONS }, repositories: [{ full_name: 'acme/a' }],
+      }), { status: 201 });
+    });
+    await expect(noId.createInstallationToken({
       appId: 1, installationId: 2, privateKeyPem: PEM,
       repositories: ['acme/a'], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
     })).rejects.toMatchObject({ code: 'forbidden' });
   });
 
-  test('受控 fetch：精确仓库与权限成功；记录供应商 expires_at', async () => {
+  test('受控 fetch：短名回退需 owner 一致且短名无冲突；请求体只发短名', async () => {
     const expires = new Date(NOW + 3500_000).toISOString();
-    const client = createGithubAppClient(async (_url, init) => {
-      const body = JSON.parse(String(init?.body)) as { repositories: string[]; permissions: Record<string, string> };
-      expect(body.repositories).toEqual(['acme/a']);
-      expect(permissionsExactMatch(body.permissions)).toBe(true);
+    const seen: Array<Record<string, unknown>> = [];
+    const client = createGithubAppClient(async (url, init) => {
+      if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/8')) {
+        return new Response(JSON.stringify({ account: { login: 'Acme' } }), { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      seen.push(body);
+      expect(body.repositories).toEqual(['a']);
+      expect(body.repository_ids).toBeUndefined();
+      expect(permissionsExactMatch(body.permissions as Record<string, string>)).toBe(true);
       return new Response(JSON.stringify({
-        token: 'ghs_ok',
-        expires_at: expires,
+        token: 'ghs_ok', expires_at: expires,
         permissions: { ...REPO_ACCESS_PERMISSIONS },
-        repositories: [{ full_name: 'acme/a' }],
+        repositories: [{ id: 11, full_name: 'Acme/a' }],
       }), { status: 201 });
     });
     const result = await client.createInstallationToken({
       appId: 9, installationId: 8, privateKeyPem: PEM,
-      repositories: ['acme/a'], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+      repositories: ['Acme/a'], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
     });
     expect(result.token).toBe('ghs_ok');
     expect(result.expiresAt).toBe(new Date(expires).toISOString());
-    expect(result.repositories).toEqual(['acme/a']);
+    expect(result.repositories).toEqual(['Acme/a']);
+    expect(result.repositoryIds).toEqual([11]);
+    expect(seen).toHaveLength(1);
+
+    // 错 owner：安装归属 acme，但批准仓是 evil/a → forbidden，且不调用 access_tokens。
+    let tokensPosted = 0;
+    const wrongOwner = createGithubAppClient(async (url, init) => {
+      if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/8')) {
+        return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+      }
+      tokensPosted++;
+      return new Response('{}', { status: 201 });
+    });
+    await expect(wrongOwner.createInstallationToken({
+      appId: 9, installationId: 8, privateKeyPem: PEM,
+      repositories: ['evil/a'], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+    })).rejects.toMatchObject({ code: 'forbidden' });
+    expect(tokensPosted).toBe(0);
+
+    // 空列表 / 非法权限直接拒绝。
+    const noop = createGithubAppClient(async () => new Response('{}', { status: 200 }));
+    await expect(noop.createInstallationToken({
+      appId: 9, installationId: 8, privateKeyPem: PEM,
+      repositories: [], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+    })).rejects.toMatchObject({ code: 'invalid' });
+    await expect(noop.createInstallationToken({
+      appId: 9, installationId: 8, privateKeyPem: PEM,
+      repositories: ['Acme/a'], permissions: { contents: 'read' }, now: NOW,
+    })).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  test('repository_ids 优先路径：探测仅 metadata:read 短名并撤销；最终只发 repository_ids', async () => {
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown>; auth?: string }> = [];
+    const client = createGithubAppClient(async (url, init) => {
+      const method = String(init?.method ?? 'GET');
+      const headers = init?.headers as Record<string, string> | undefined;
+      const auth = headers?.authorization ?? headers?.Authorization;
+      calls.push({ url, method, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}), auth });
+      if (method === 'GET' && url.endsWith('/app/installations/8')) {
+        return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+      }
+      if (method === 'DELETE' && url.endsWith('/installation/token')) return new Response(null, { status: 204 });
+      if (method === 'POST' && url.endsWith('/app/installations/8/access_tokens')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (Array.isArray(body.repository_ids)) {
+          return new Response(JSON.stringify({
+            token: 'ghs_final_token_secret',
+            expires_at: new Date(NOW + 3600_000).toISOString(),
+            permissions: { ...REPO_ACCESS_PERMISSIONS },
+            repositories: [{ id: 101, full_name: 'acme/a' }, { id: 102, full_name: 'acme/b' }],
+          }), { status: 201 });
+        }
+        return new Response(JSON.stringify({
+          token: 'ghs_lookup_token_secret',
+          expires_at: new Date(NOW + 600_000).toISOString(),
+          permissions: { metadata: 'read' },
+          repositories: [{ id: 102, full_name: 'acme/b' }, { id: 101, full_name: 'acme/a' }],
+        }), { status: 201 });
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    });
+    const ids = await client.resolveRepositoryIds!({
+      appId: 9, installationId: 8, privateKeyPem: PEM, repositories: ['acme/a', 'acme/b'], now: NOW,
+    });
+    expect(ids).toEqual([101, 102]);
+    const posts = calls.filter((c) => c.method === 'POST');
+    expect(posts[0]!.body).toEqual({ repositories: ['a', 'b'], permissions: { metadata: 'read' } });
+    expect(posts[0]!.auth).toContain('Bearer ');
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/installation/token'))).toBe(true);
+    // 零明文：审计安全视图不含任何 token。
+    expect(repoAccessAuditSafe({ token: 'ghs_final_token_secret', repositories: ['acme/a'] })).not.toHaveProperty('token');
+  });
+
+  test('ID 路径响应 ID 不一致、重复或空 ID 均 fail-closed', async () => {
+    const withResponse = (repos: unknown[]) => createGithubAppClient(async (url, init) => {
+      if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/2')) {
+        return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        token: 'ghs_x', expires_at: new Date(NOW + 3600_000).toISOString(),
+        permissions: { ...REPO_ACCESS_PERMISSIONS }, repositories: repos,
+      }), { status: 201 });
+    });
+    await expect(withResponse([{ id: 999, full_name: 'acme/a' }]).createInstallationToken({
+      appId: 1, installationId: 2, privateKeyPem: PEM,
+      repositories: ['acme/a'], repositoryIds: [101], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+    })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(withResponse([{ id: 101, full_name: 'acme/a' }, { id: 101, full_name: 'acme/b' }]).createInstallationToken({
+      appId: 1, installationId: 2, privateKeyPem: PEM,
+      repositories: ['acme/a', 'acme/b'], repositoryIds: [101, 102], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+    })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(withResponse([{ id: 101, full_name: 'acme/a' }]).createInstallationToken({
+      appId: 1, installationId: 2, privateKeyPem: PEM,
+      repositories: ['acme/a'], repositoryIds: [], permissions: { ...REPO_ACCESS_PERMISSIONS }, now: NOW,
+    })).rejects.toMatchObject({ code: 'invalid' });
   });
 });
 

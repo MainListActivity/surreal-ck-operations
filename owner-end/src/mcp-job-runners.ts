@@ -144,7 +144,7 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
         };
       },
     },
-    // v0.13.155：隔离设备验证。发布源与设备由执行端从 company_meta 重读，VPS 侧只做透传与结果形态校验。
+    // v0.13.156：隔离设备验证。发布源与设备由执行端从 company_meta 重读，VPS 侧只做透传与结果形态校验。
     deviceVerify: {
       async run(input) {
         const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();

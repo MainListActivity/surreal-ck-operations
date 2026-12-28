@@ -130,7 +130,7 @@ export interface McpDeps {
    */
   cloudDiagnose?: CloudDiagnoseRunner;
   /**
-   * v0.13.155：独立场景 device_verify 的受控隔离设备执行端口。
+   * v0.13.156：独立场景 device_verify 的受控隔离设备执行端口。
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   deviceVerify?: DeviceVerifyRunner;

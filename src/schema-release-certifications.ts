@@ -84,6 +84,8 @@ const CERTIFICATIONS: Readonly<Record<string, SchemaReleaseCertification>> = {
   '0.13.154': SCHEMA_078,
   '0.13.155': SCHEMA_078,
   '0.13.156': SCHEMA_078,
+  // 设备真机验证、不可变报告引用、repo_access 精确 repository_ids 与脱敏可观测；不改 078 迁移计划。
+  '0.13.157': SCHEMA_078,
 };
 
 export function schemaReleaseCertification(release: string): SchemaReleaseCertification | undefined {

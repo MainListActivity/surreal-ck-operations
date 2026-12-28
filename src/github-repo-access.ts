@@ -18,6 +18,7 @@ import {
   assertExactRepoSlugs,
   createGithubAppClient,
   githubAppStatusOf,
+  permissionsExactMatch,
   readGithubAppPrivateKey,
   repoAccessAuditSafe,
   type GithubAppClient,
@@ -341,24 +342,62 @@ export async function issueRepoAccess(
 
   const privateKeyPem = readGithubAppPrivateKey(config);
   const client = deps.client ?? createGithubAppClient();
+
+  // v0.13.156：优先把服务端已批准确切 owner/repo 映射为该 installation 内唯一 repository_ids。
+  // 映射不可用/异常一律 fail-closed；映射成功但数量或 ID 非法同样拒绝。
+  let repositoryIds: number[] | undefined;
+  if (typeof client.resolveRepositoryIds === 'function') {
+    try {
+      repositoryIds = await client.resolveRepositoryIds({
+        appId: config.appId,
+        installationId: config.installationId,
+        privateKeyPem,
+        repositories: target,
+        now: deps.now,
+      });
+    } catch (error) {
+      if (error instanceof CompanyError) throw error;
+      fail('forbidden', 'GitHub 仓库 ID 映射失败，拒绝签发');
+    }
+    if (!Array.isArray(repositoryIds) || repositoryIds.length !== target.length
+      || repositoryIds.some((id) => typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)
+      || new Set(repositoryIds).size !== repositoryIds.length) {
+      fail('forbidden', 'GitHub 仓库 ID 映射与已批准集合不一致，拒绝签发');
+    }
+  }
+
   const issued: InstallationTokenResult = await client.createInstallationToken({
     appId: config.appId,
     installationId: config.installationId,
     privateKeyPem,
     repositories: target,
+    ...(repositoryIds !== undefined ? { repositoryIds } : {}),
     permissions: { ...REPO_ACCESS_PERMISSIONS },
     now: deps.now,
   });
 
-  // 再次核验返回仓 ⊆ 本次目标（客户端已核，这里兜底）。
+  // 再次核验返回仓与原批准集合精确一致（不缺不多），权限精确；映射到 ID 时 ID 集合也须一致。
   const allow = new Set(target.map((r) => r.toLowerCase()));
-  if (issued.repositories.some((r) => !allow.has(r.toLowerCase()))) {
-    fail('forbidden', '签发结果超出本次授权仓库，拒绝交付');
+  const returnedKeys = issued.repositories.map((r) => r.toLowerCase());
+  if (returnedKeys.length !== target.length || new Set(returnedKeys).size !== returnedKeys.length
+    || returnedKeys.some((r) => !allow.has(r))) {
+    fail('forbidden', '签发结果仓库集合与原批准集合不一致，拒绝交付');
+  }
+  if (!permissionsExactMatch(issued.permissions, REPO_ACCESS_PERMISSIONS)) {
+    fail('forbidden', '签发结果权限与请求不一致，拒绝交付');
+  }
+  if (repositoryIds !== undefined) {
+    const got = issued.repositoryIds;
+    if (!Array.isArray(got) || got.length !== repositoryIds.length
+      || new Set(got).size !== got.length || got.some((id) => !repositoryIds!.includes(id))) {
+      fail('forbidden', '签发结果仓库 ID 与原批准集合不一致，拒绝交付');
+    }
   }
 
   return {
     project,
     repositories: issued.repositories,
+    ...(issued.repositoryIds !== undefined ? { repositoryIds: issued.repositoryIds } : {}),
     permissions: issued.permissions,
     expiresAt: issued.expiresAt,
     installationId: issued.installationId,
