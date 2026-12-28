@@ -264,12 +264,12 @@ run('AC-D1 三别名 discovery：401 挑战头、标准 metadata URI 可达、�
   const canonicalMetadata = await fetch(`${origin}/api/mcp/.well-known/oauth-protected-resource`);
   expect(canonicalMetadata.status).toBe(200);
   expect(await canonicalMetadata.json()).toEqual({
-    resource, authorization_servers: [issuer], scopes_supported: ['openid', 'company.work'], bearer_methods_supported: ['header'],
+    resource, authorization_servers: [issuer], scopes_supported: ['openid', 'company.work', 'company.self_upgrade', 'product.iterate', 'product.ops'], bearer_methods_supported: ['header'],
   });
   const standardCanonical = await fetch(`${origin}/.well-known/oauth-protected-resource/api/mcp`);
   expect(standardCanonical.status).toBe(200);
   expect(await standardCanonical.json()).toEqual({
-    resource, authorization_servers: [issuer], scopes_supported: ['openid', 'company.work'], bearer_methods_supported: ['header'],
+    resource, authorization_servers: [issuer], scopes_supported: ['openid', 'company.work', 'company.self_upgrade', 'product.iterate', 'product.ops'], bearer_methods_supported: ['header'],
   });
 
   for (const [path, scope] of ALIASES) {

@@ -1,0 +1,180 @@
+/** Owner-only OAuth cloud Agent enrollment. No one-time URL or upstream credential is persisted. */
+import { RecordId, type Surreal } from 'surrealdb';
+import { CompanyError } from './core-errors.ts';
+import { ROLES } from './contracts.ts';
+import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
+import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal } from './mcp-principals.ts';
+import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
+
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.session.list', 'mcp.session.revoke']);
+export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
+export interface McpAgentAdminConfig {
+  adminBase: string;
+  adminToken: string;
+  tenantId: string;
+  fetch?: typeof fetch;
+}
+const KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
+const obj = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
+const requireId = (v: unknown, field: string): string => {
+  if (typeof v !== 'string' || !KEY.test(v)) throw new CompanyError('invalid', field + ' 无效');
+  return v;
+};
+const upstream = (): never => { throw new CompanyError('upstream_error', '身份服务响应不符合云 Agent 合同'); };
+const sorted = (v: unknown): string[] => Array.isArray(v) && v.every(x => typeof x === 'string') ? [...new Set(v as string[])].sort() : [];
+const same = (a: unknown, b: unknown) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+
+async function admin(cfg: McpAgentAdminConfig, method: 'GET' | 'POST', path: string, body?: unknown): Promise<Record<string, unknown>> {
+  let response: Response;
+  try {
+    response = await (cfg.fetch ?? fetch)(new URL('/admin/tenants/' + encodeURIComponent(cfg.tenantId) + path, cfg.adminBase), {
+      method, redirect: 'error', cache: 'no-store',
+      headers: { authorization: 'Bearer ' + cfg.adminToken, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch { throw new CompanyError('upstream_error', '云 Agent 身份服务连接失败'); }
+  if (!response.ok) {
+    const code = response.status === 404 ? 'not_found' : response.status === 409 ? 'conflict' : response.status === 401 || response.status === 403 ? 'forbidden' : 'upstream_error';
+    throw new CompanyError(code, '云 Agent 身份服务拒绝请求（HTTP ' + response.status + '）');
+  }
+  try { return obj(await response.json()); } catch { return upstream(); }
+}
+
+function binding(p: McpPrincipal, cfg: McpAgentAdminConfig) {
+  return p.cloudAgent && p.cloudAgent.tenantId === cfg.tenantId ? p.cloudAgent : undefined;
+}
+
+function configOf(cfg: McpAgentAdminConfig | undefined): McpAgentAdminConfig {
+  if (!cfg?.adminToken || !cfg.tenantId || !cfg.adminBase) throw new CompanyError('not_configured', '缺少云 Agent IdP 管理配置');
+  const u = new URL(cfg.adminBase);
+  if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) throw new CompanyError('not_configured', 'IdP 管理地址无效');
+  return cfg;
+}
+function loginUrlOf(raw: Record<string, unknown>, sub: string): string {
+  if (raw.user_id !== sub || raw.expires_in !== 600 || typeof raw.login_url !== 'string' ||
+      typeof raw.expires_at !== 'string' || !Number.isFinite(Date.parse(raw.expires_at))) return upstream();
+  try {
+    const u = new URL(raw.login_url);
+    if (u.origin !== 'https://auth.maplayer.top' || u.pathname !== '/api/agent-login' || u.hash || u.username || u.password ||
+      [...u.searchParams.keys()].length !== 1 || !/^[A-Za-z0-9_-]{32,256}$/.test(u.searchParams.get('code') ?? '')) return upstream();
+    return u.href;
+  } catch { return upstream(); }
+}
+
+/** Atomically bind new identity; existing enrollment can only be reissued with exactly the original permission set. */
+async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<string, unknown>, actor: string): Promise<unknown> {
+  const identityKey = requireId(input.identityKey, 'identityKey');
+  const scope = input.scope;
+  if (typeof scope !== 'string' || !isMcpScenarioScope(scope)) throw new CompanyError('invalid', '场景无效');
+  const label = typeof input.label === 'string' ? input.label.trim() : identityKey;
+  if (!label || label.length > 80 || /[\r\n]/.test(label)) throw new CompanyError('invalid', '标签无效');
+  const requested = parseCoordinationGrant({subject:'pending', enabled:true, projects:input.projects, tasks:[], roles:input.roles, codeProjects:input.codeProjects});
+  if (requested.roles.some(r => !(ROLES as readonly string[]).includes(r)) || requested.roles.includes('owner') ||
+      (scope === 'product.ops' && requested.codeProjects?.length)) throw new CompanyError('invalid', '岗位或代码权限越界');
+  const ids = requested.projects.map(p => new RecordId('project', p));
+  const [projects] = await db.query<[Array<{id: RecordId}>]>('SELECT id FROM project WHERE id IN $ids;', { ids });
+  if (projects?.length !== ids.length) throw new CompanyError('invalid', '存在未登记项目');
+  const providers = [scope === 'company.self_upgrade' ? 'company-coordinator' : 'cloud-agent'];
+  const provisioned = await admin(cfg,'POST','/agent-identities',{identity_key:identityKey, display_name:label});
+  const user = obj(provisioned.user);
+  const sub = user.id;
+  if (typeof sub !== 'string' || !MCP_PRINCIPAL_SUB.test(sub) || user.user_id !== sub || user.tenant_id !== cfg.tenantId ||
+      user.kind !== 'agent' || user.status !== 'active' || user.identity_key !== identityKey || provisioned.identity_key !== identityKey) return upstream();
+  const principals = await mcpPrincipalsOf(db);
+  const existing = principals.find(p => p.sub === sub);
+  const grantId = coordinationRecord('grant',sub);
+  const beforeGrant = await db.select<Record<string,unknown>>(grantId);
+  const grant = {...requested, subject:sub};
+  if (existing) {
+    const known = binding(existing,cfg);
+    if (!existing.enabled || !known || known.identityKey !== identityKey || known.scope !== scope ||
+        !beforeGrant || beforeGrant.enabled !== true || beforeGrant.subject !== sub || !same(existing.providers,providers) ||
+        !same(beforeGrant.projects,grant.projects) || !same(beforeGrant.roles,grant.roles) || !same(beforeGrant.codeProjects,grant.codeProjects) ||
+        !Array.isArray(beforeGrant.tasks) || beforeGrant.tasks.length !== 0) throw new CompanyError('conflict','已有主体、停用锁或授权不一致；拒绝重新入职覆盖');
+  } else {
+    if (beforeGrant || principals.some(p => p.cloudAgent?.identityKey === identityKey && p.cloudAgent?.tenantId === cfg.tenantId))
+      throw new CompanyError('conflict','主体已存在或授权登记不一致');
+    const principal: McpPrincipal = {sub, providers, label, enabled:true, updated_at:new Date().toISOString(),
+      cloudAgent:{identityKey,tenantId:cfg.tenantId,scope}};
+    try {
+      await db.query(`BEGIN;
+        LET $current = SELECT * FROM ONLY $record;
+        IF ($current.principals ?? []) != $before { THROW 'cloud agent registration conflict' };
+        IF (SELECT * FROM ONLY $grant) != NONE { THROW 'cloud agent registration conflict' };
+        UPSERT ONLY $record SET principals = $principals;
+        CREATE ONLY $grant CONTENT $coordination;
+        UPDATE ONLY $grant SET issuedBy = $issuer, issuedAt = time::now();
+        COMMIT;`, {record:MCP_PRINCIPALS_RECORD,before:principals,principals:[...principals,principal],
+        grant:grantId,coordination:grant,issuer:actor});
+    } catch { throw new CompanyError('conflict','云 Agent 授权登记失败或并发变化；不签发登录链接'); }
+  }
+  // Recheck after registration; permission disabling is checked on every MCP request as well.
+  const current = (await mcpPrincipalsOf(db)).find(p=>p.sub===sub);
+  if (!current?.enabled || binding(current,cfg)?.identityKey !== identityKey) throw new CompanyError('forbidden','主体已停用');
+  const issued = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
+  return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(issued,sub),expiresAt:issued.expires_at,
+    permissions:{sub,identityKey,label:current.label,scope,projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
+}
+
+function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string>) {
+  const s = obj(raw);
+  if (typeof s.session_id !== 'string' || !KEY.test(s.session_id) || typeof s.user_id !== 'string' || !allowed.has(s.user_id) ||
+      s.tenant_id !== cfg.tenantId || (s.status !== 'active' && s.status !== 'revoked') ||
+      typeof s.created_at !== 'string' || !Number.isFinite(Date.parse(s.created_at)) ||
+      typeof s.expires_at !== 'string' || !Number.isFinite(Date.parse(s.expires_at))) return undefined;
+  return {sessionId:s.session_id,sub:s.user_id,status:s.status,createdAt:s.created_at,expiresAt:s.expires_at};
+}
+
+export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string): Promise<unknown> {
+  const cfg = configOf(config);
+  if (command === 'mcp.agent.onboard') return onboard(db,cfg,input,actor);
+  const known = (await mcpPrincipalsOf(db)).filter(p=>binding(p,cfg));
+  const allowed = new Set(known.map(p=>p.sub));
+  if (command === 'mcp.session.list') {
+    const sub = input.sub === undefined ? undefined : requireId(input.sub,'sub');
+    if (sub && !allowed.has(sub)) throw new CompanyError('not_found','未登记云 Agent');
+    const data = await admin(cfg,'GET','/sessions'+(sub ? '?user_id='+encodeURIComponent(sub) : ''));
+    if (!Array.isArray(data.sessions)) return upstream();
+    return {sessions:data.sessions.map(s=>sessionView(s,cfg,allowed)).filter(s=>s?.status==='active' && (!sub || s.sub===sub)),limit:200};
+  }
+  if (command === 'mcp.session.revoke') {
+    if ((input.sub === undefined) === (input.sessionId === undefined)) throw new CompanyError('invalid','必须且只能指定 sub 或 sessionId');
+    let result: Record<string,unknown>, expected: string, field: string;
+    if (input.sub !== undefined) {
+      expected = requireId(input.sub,'sub'); field = 'user_id';
+      const agent = known.find(p=>p.sub===expected);
+      if (!agent?.cloudAgent) throw new CompanyError('not_found','未登记云 Agent');
+      result = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(agent.cloudAgent.identityKey)+'/sessions/revoke-all');
+    } else {
+      expected=requireId(input.sessionId,'sessionId'); field='session_id';
+      const path='/sessions/'+encodeURIComponent(expected);
+      const data=await admin(cfg,'GET',path);
+      const session=sessionView(data.session,cfg,allowed);
+      if (!session || session.sessionId!==expected) throw new CompanyError('not_found','未登记云 Agent 会话');
+      result=await admin(cfg,'POST',path+'/revoke');
+    }
+    if (result.revoked!==true || result[field]!==expected) return upstream();
+    return {revoked:true,[field==='user_id'?'sub':'sessionId']:expected,
+      ...Object.fromEntries(['sessions_revoked','refresh_tokens_revoked','access_tokens_revoked','login_grants_invalidated'].filter(k=>typeof result[k]==='number' && Number.isSafeInteger(result[k]) && Number(result[k])>=0).map(k=>[k,result[k]]))};
+  }
+  throw new CompanyError('not_found','未知云 Agent 管理命令');
+}
+
+/** Do not let the one-time browser credential enter generic command auditing. */
+export function mcpAgentAuditSafe(result: unknown): unknown {
+  const r=obj(result); return {mcpUrl:r.mcpUrl,expiresAt:r.expiresAt,permissions:r.permissions};
+}
+
+/** New-scene access is checked with the same-tenant confidential gateway, no positive cache.
+ * Introspection errors, status or malformed replies are authentication failure, never a local JWT fallback. */
+export async function mcpAccessActive(issuer: string, gateway: {clientId:string;clientSecret:string} | undefined, credential: string, doFetch: typeof fetch = fetch): Promise<boolean> {
+  if (!gateway) return false;
+  try {
+    const body = new URLSearchParams({token:credential});
+    const response=await doFetch(issuer.replace(/\/+$/,'')+'/introspect',{method:'POST',redirect:'error',cache:'no-store',
+      headers:{authorization:'Basic '+btoa(encodeURIComponent(gateway.clientId)+':'+encodeURIComponent(gateway.clientSecret)),
+        'content-type':'application/x-www-form-urlencoded'},body,signal:AbortSignal.timeout(8000)});
+    return response.ok && obj(await response.json()).active===true;
+  } catch { return false; }
+}

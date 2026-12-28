@@ -6,6 +6,9 @@ import { LocalEnrollmentAdmin } from '../enrollment.ts';
 import { OutboundMessageStore } from '../outbound-messages.ts';
 import { OwnerDesk } from '../owner.ts';
 import { ownerApi } from '../owner-api.ts';
+import { MCP_AGENT_COMMANDS, type McpAgentAdminConfig } from '../mcp-agent-access.ts';
+import { readSecretFile } from '../cloud/secret.ts';
+import { CompanyError } from '../core-errors.ts';
 import { ensureOwnerToken, OWNER_AGENT_HEADER } from '../owner-token.ts';
 import { Workforce } from '../workforce.ts';
 import { coordPrincipalHostCommand } from './coord-http.ts';
@@ -19,10 +22,12 @@ export interface OwnerHttpOptions {
   opsRepo?: string;
   /** 宿主专属命令（先于通用命令处理）；没有处理就交给 src/owner-api.ts。 */
   extra?: OwnerExtraCommand;
+  /** Host/test dependency; never forwarded to browser or persistence. */
+  mcpAgent?: McpAgentAdminConfig;
 }
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body),
-  { status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+  { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control':'no-store', 'Referrer-Policy':'no-referrer' } });
 
 const requiredText = (value: unknown, field: string): string => {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`invalid ${field}`);
@@ -80,10 +85,18 @@ export function createOwnerHttp(opts: OwnerHttpOptions): (req: Request) => Promi
       ownerReady ??= new LocalEnrollmentAdmin(c.db).ensureOwner(opts.home);
       await ownerReady;
       const opsRepo = opts.opsRepo ?? c.opsRepo;
+      let mcpAgent = opts.mcpAgent;
+      if (MCP_AGENT_COMMANDS.has(String(body.command)) && !mcpAgent) {
+        const cloud = c.db.config.cloud;
+        if (cloud?.idpTenantId && cloud.idpAdminTokenFile) {
+          try { mcpAgent = {adminBase:new URL(cloud.idpIssuer).origin,tenantId:cloud.idpTenantId,adminToken:readSecretFile(cloud.idpAdminTokenFile)}; }
+          catch { throw new CompanyError('not_configured','本机 IdP 管理凭据缺失或权限不符合 0600'); }
+        }
+      }
       const result = await ownerApi({
         db: c.db, core: c.core as never, owner: c.owner ?? new OwnerDesk(c.db, opsRepo),
         workforce: c.workforce ?? new Workforce(c.db), messages: c.messages ?? new OutboundMessageStore(c.db.db),
-        opsRepo, steward: c.steward,
+        opsRepo, steward: c.steward, mcpAgent,
       }, body, via);
       return json(result);
     } catch (error) {

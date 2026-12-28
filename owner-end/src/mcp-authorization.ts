@@ -15,6 +15,7 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { audit } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import { coordinationRecord } from '../../src/coordination.ts';
+import { mcpAccessActive } from '../../src/mcp-agent-access.ts';
 import { MCP_PRINCIPALS_RECORD, type McpPrincipal } from '../../src/mcp-principals.ts';
 import {
   MCP_AUTHORIZATION_RECEIPT_TYPE, MCP_RECEIPT_CLOCK_SKEW_SECONDS, MCP_RECEIPT_MAX_STORED,
@@ -39,6 +40,7 @@ export interface McpAuthorizationDeps {
   sessions: Sessions;
   keys?: JWTVerifyGetKey;
   now?: () => Date;
+  fetch?: typeof fetch;
 }
 
 export interface VerifiedAuthorizationReceipt {
@@ -302,6 +304,9 @@ export async function handleMcpAuthorization(request: Request, deps: McpAuthoriz
   try {
     const keys = deps.keys ?? jwksFor(deps.cfg.idp.jwksUrl);
     const { token, clientId, resource, scenarioScopes } = await authorizeRequestToken(request, deps.cfg, keys);
+    const credential = BEARER.exec((request.headers.get('authorization') ?? '').trim())?.[1];
+    if (deps.cfg.gateway && (!credential || !await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,credential,deps.fetch)))
+      return unauthorized(resource);
 
     let raw: string;
     try { raw = await request.text(); } catch { throw invalid('请求体不是合法的 JSON'); }

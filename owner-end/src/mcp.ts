@@ -17,7 +17,8 @@ import { audit, decide } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
-import { isMcpGrantPath, mcpGrantAuthOf, parseMcpGrantPath } from '../../src/mcp-grants.ts';
+import { isMcpGrantPath } from '../../src/mcp-grants.ts';
+import { mcpAccessActive } from '../../src/mcp-agent-access.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
 import { acceptanceMatrix } from '../../src/dispatcher/acceptance-matrix.ts';
@@ -25,7 +26,7 @@ import { coordinationDecisionsOf } from '../../src/coordination-decisions.ts';
 import { coordinationRecord, type CoordinationGrant } from '../../src/coordination.ts';
 import { isoDateTimeOf } from '../../src/iso-time.ts';
 import {
-  MCP_LEGACY_SCOPE, McpScopeError, intersectionTools, isMcpScenarioScope, mcpAccessAllows,
+  MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows,
   mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, type McpAccess,
 } from '../../src/mcp-scopes.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
@@ -154,25 +155,11 @@ export const unauthorized = (resource: string): Response => Response.json(
   },
 );
 
-/** 授权路径 401：不挑战 OAuth、不回显秘密、禁止缓存与来源引用传播。 */
-export const grantUnauthorized = (): Response => Response.json(
-  { error: { code: 'unauthorized', message: '授权无效、已过期或已撤销' } },
-  {
-    status: 401,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      'x-content-type-options': 'nosniff',
-    },
-  },
+ /** 静态授权已退役：包括历史有效授权；不读取路径秘密、不查库、不挑战 OAuth。 */
+export const retiredGrantResponse = (): Response => Response.json(
+  { error: {code:'not_found',message:'静态 MCP 授权已退役，请使用 OAuth 统一入口'} },
+  {status:410,headers:{'cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}},
 );
-
-const GRANT_SECURITY_HEADERS: Record<string, string> = {
-  'cache-control': 'no-store',
-  'referrer-policy': 'no-referrer',
-  'x-content-type-options': 'nosniff',
-};
 
 function jsonSafe(value: unknown): string {
   try {
@@ -1298,58 +1285,12 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
 /**
  * /api/mcp 的请求处理器：
  * - OAuth 路径：先验签（401 带 resource_metadata 挑战），再无状态跑 SDK 传输；
- * - `/api/mcp/g/<code>` 授权路径：路径密钥实时核对（未知/过期/撤销 → 401，不挑战 OAuth、不回显秘密）。
+ * - 静态授权路径已退役（410），不再读取凭据。
  * 主体登记与任务绑定在每个工具内判定，被拒调用写 ops_audit。
  */
 export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise<Response> {
   const url = new URL(request.url);
-  // 授权路径拒绝查询串/片段/用户信息，避免秘密进日志或被附加参数绕过。
-  if (isMcpGrantPath(url.pathname)) {
-    if (url.search || url.hash || url.username || url.password) return grantUnauthorized();
-    const parsed = parseMcpGrantPath(url.pathname);
-    if (!parsed) return grantUnauthorized();
-
-    const body = await request.clone().arrayBuffer().catch(() => null);
-    if (body !== null && body.byteLength > MAX_BODY_BYTES) {
-      return Response.json({ error: { code: 'invalid', message: '请求体过大' } }, {
-        status: 400, headers: { ...GRANT_SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' },
-      });
-    }
-
-    const db = await deps.sessions.gateway();
-    const nowMs = (deps.now?.() ?? new Date()).getTime();
-    const nowSeconds = Math.floor(nowMs / 1000);
-    try {
-      // 每次请求（含已建会话继续）都实时查库；不缓存旧权限，不借 OAuth 兜底。
-      const auth = await mcpGrantAuthOf(db, parsed.code, nowMs);
-      if (!auth) return grantUnauthorized();
-      const token: McpToken = {
-        sub: auth.grant.subject,
-        scopes: auth.scopes,
-        exp: Math.floor(Date.parse(auth.grant.expiresAt) / 1000),
-      };
-      const access: McpAccess = {
-        mode: 'scenario',
-        scenarioScopes: [auth.grant.scope],
-        allowedTools: intersectionTools([auth.grant.scope]),
-      };
-      const server = buildServer({ db, deps, token, nowSeconds, access }, access);
-      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-      await server.connect(transport);
-      try {
-        const result = await transport.handleRequest(request);
-        const headers = new Headers(result.headers);
-        for (const [name, value] of Object.entries(GRANT_SECURITY_HEADERS)) headers.set(name, value);
-        headers.delete('etag');
-        headers.delete('last-modified');
-        return new Response(result.body, { status: result.status, statusText: result.statusText, headers });
-      } finally {
-        await server.close();
-      }
-    } finally {
-      await db.close().catch(() => undefined);
-    }
-  }
+  if (isMcpGrantPath(url.pathname)) return retiredGrantResponse();
 
   const resource = mcpResourceOf(request.url);
   const header = request.headers.get('authorization');
@@ -1393,6 +1334,14 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
   const db = await deps.sessions.gateway();
   const nowSeconds = Math.floor((deps.now?.() ?? new Date()).getTime() / 1000);
   try {
+    const principal = (await mcpPrincipalsOf(db)).find(p=>p.sub===token.sub);
+    if (principal?.cloudAgent) {
+      if (!principal.enabled || access.mode !== 'scenario' || access.scenarioScopes.length !== 1 ||
+          access.scenarioScopes[0] !== principal.cloudAgent.scope || principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
+        return unauthorized(resource);
+      if (!await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
+    } else if (access.mode === 'scenario' && deps.cfg.gateway &&
+      !await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
     const server = buildServer({ db, deps, token, nowSeconds, access }, access);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);

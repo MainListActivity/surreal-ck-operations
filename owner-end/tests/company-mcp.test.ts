@@ -175,7 +175,7 @@ describe('公司 MCP 验签与元数据', () => {
     const body = await response.json() as Record<string, unknown>;
     expect(body.resource).toBe(RESOURCE);
     expect(body.authorization_servers).toEqual([ISSUER]);
-    expect(body.scopes_supported).toEqual(['openid', 'company.work']);
+    expect(body.scopes_supported).toEqual(['openid', 'company.work', 'company.self_upgrade', 'product.iterate', 'product.ops']);
     expect(body.bearer_methods_supported).toEqual(['header']);
   });
 

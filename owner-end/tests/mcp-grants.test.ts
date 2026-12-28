@@ -11,7 +11,7 @@ import {
 import { redactText } from '../../src/ops/redact.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import { HARD_OWNER_ONLY, OWNER_API_COMMANDS, matchesCommand } from '../../src/command-guard.ts';
-import { grantUnauthorized } from '../src/mcp.ts';
+import { retiredGrantResponse } from '../src/mcp.ts';
 import { auditSummary } from '../src/audit.ts';
 
 describe('mcp.grant 路径与随机码', () => {
@@ -119,14 +119,14 @@ describe('mcp.grant 安全面', () => {
     expect(safe.id).toBe('g_0123456789abcdef');
   });
 
-  test('redactText 脱敏授权路径；grantUnauthorized 不挑战 OAuth、禁止缓存', () => {
+  test('redactText 脱敏授权路径；retiredGrantResponse 不挑战 OAuth、禁止缓存', () => {
     const code = generateMcpGrantCode();
     const scrubbed = redactText(`hit https://company.maplayer.top/api/mcp/g/${code} ok`);
     expect(scrubbed).toContain('/api/mcp/g/[redacted]');
     expect(scrubbed).not.toContain(code);
 
-    const response = grantUnauthorized();
-    expect(response.status).toBe(401);
+    const response = retiredGrantResponse();
+    expect(response.status).toBe(410);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(response.headers.get('referrer-policy')).toBe('no-referrer');
     expect(response.headers.get('www-authenticate')).toBeNull();

@@ -26,6 +26,8 @@ export interface DatabaseConfig {
 export interface CloudConfig {
   /** 身份签发方，例如 https://o.maplayer.top/t/company；token 端点是 `${idpIssuer}/token`。 */
   idpIssuer: string;
+  idpTenantId?: string;
+  idpAdminTokenFile?: string;
   /** 执行端机密客户端的 id（RUNNER_CLIENT_ID）。 */
   runnerClientId?: string;
   /** 执行端 client secret 的凭证文件，固定为 <服务目录>/private/cloud/runner-client-secret。 */
@@ -145,6 +147,8 @@ export function loadDatabaseConfig(): DatabaseConfig {
       ownerSubjects: ownerSubjectsOf(),
       cloud: {
         idpIssuer,
+        idpTenantId: lookup('IDP_TENANT_ID'),
+        idpAdminTokenFile: join(home, 'private/cloud/idp-admin-token'),
         runnerClientId: lookup('RUNNER_CLIENT_ID'),
         runnerClientSecretFile: join(home, 'private/cloud/runner-client-secret'),
         gatewayUrl: lookup('GATEWAY_URL'),

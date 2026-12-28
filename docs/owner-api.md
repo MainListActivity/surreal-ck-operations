@@ -76,9 +76,12 @@
 | 公司 MCP 主体登记清单（仅老板） | `sck owner mcp.principal.list '{}'` |
 | 登记或更新一个 MCP 主体（仅老板；providers 为允许的员工 provider 列表，enabled=false 即停用） | `sck owner mcp.principal.set '{"sub":"devin-cloud-user","providers":["devin-cloud"],"label":"Devin Cloud","enabled":true}'` |
 | 近 7 天「令牌有效但主体未登记/已停用」的 MCP 尝试（仅老板；按 sub 聚合，最多 20 条） | `sck owner mcp.principal.pending '{}'` |
-| 签发独立场景 MCP 授权接入地址（仅老板；完整 URL 只回执一次，勿写入聊天/截图；库只存哈希） | `sck owner mcp.grant.issue '{"label":"ops-ro","scope":"product.ops","projects":["ops"],"origin":"https://company.maplayer.top"}'` |
-| 列出 MCP 授权（脱敏 ID/前缀/范围/状态；不含完整地址） | `sck owner mcp.grant.list '{}'` |
-| 按非秘密 ID 撤销 MCP 授权（旧会话与新连接立即 401） | `sck owner mcp.grant.revoke '{"id":"g_…"}'` |
+| 云 Agent 无密码入职 / 同权限重发单次浏览器登录 URL（仅老板，见 [入职文档](mcp-cloud-agent-onboarding.md)） | `sck owner mcp.agent.onboard '{"identityKey":"qa-cloud","scope":"product.iterate","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
+| 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
+| 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
+| 已退役：静态签发命令始终 404，不再创建授权 | `sck owner mcp.grant.issue '{}'` |
+| 已退役：静态列表命令始终 404 | `sck owner mcp.grant.list '{}'` |
+| 已退役：静态吊销命令始终 404；入口统一 410 | `sck owner mcp.grant.revoke '{}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
 | 查看/设置隔离合成验证账号映射（仅老板；别名须 `MCP_SYNTH_` 前缀；不含密码） | `sck owner mcp.verify_auth.get '{}'` / `sck owner mcp.verify_auth.set '{"project":"ops","alias":"MCP_SYNTH_VERIFY"}'` |
 | 查看各项目隔离设备验证配置（仅老板；发布源版本/摘要、隔离设备标识；不含凭据） | `sck owner mcp.device_verify.get '{}'` |
