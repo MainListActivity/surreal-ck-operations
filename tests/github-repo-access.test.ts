@@ -287,6 +287,74 @@ describe('github-app-access 权限与仓库校验', () => {
     expect(repoAccessAuditSafe({ token: 'ghs_final_token_secret', repositories: ['acme/a'] })).not.toHaveProperty('token');
   });
 
+  test('实际签发入口：探测权限或仓库不匹配、撤销未确认均禁止最终签发', async () => {
+    const key = tempKeyFile();
+    const { db } = memoryDb();
+    const probeToken = 'ghs_synthetic_probe_only';
+    const repo = { id: 101, full_name: 'acme/a' };
+    const cases = [
+      { permissions: { metadata: 'read', contents: 'write' }, repos: [repo], revoke: 204, code: 'forbidden' },
+      { permissions: { metadata: 'write' }, repos: [repo], revoke: 204, code: 'forbidden' },
+      { permissions: {}, repos: [repo], revoke: 204, code: 'forbidden' },
+      { permissions: { metadata: 'read', extra: null }, repos: [repo], revoke: 204, code: 'forbidden' },
+      { permissions: { metadata: 'read' }, repos: [{ id: 101, full_name: 'other/a' }], revoke: 204, code: 'forbidden' },
+      { permissions: { metadata: 'read' }, repos: [repo, { id: 102, full_name: 'acme/extra' }], revoke: 204, code: 'forbidden' },
+      { permissions: { metadata: 'read' }, repos: [repo], revoke: 500, code: 'unavailable' },
+      { permissions: { metadata: 'read' }, repos: [repo], revoke: 'network', code: 'unavailable' },
+    ] as const;
+    try {
+      await githubAppConfigure(db, {
+        appId: 9, installationId: 8, privateKeyFile: key.path,
+      }, 'owner:test', NOW);
+      await githubRepoMapSet(db, { project: 'probe_test', repositories: ['acme/a'] }, 'owner:test', NOW);
+      for (const scenario of cases) {
+        let probes = 0;
+        let finalPosts = 0;
+        let revokes = 0;
+        const client = createGithubAppClient(async (url, init) => {
+          const method = String(init?.method ?? 'GET');
+          if (method === 'GET' && url.endsWith('/app/installations/8')) {
+            return new Response(JSON.stringify({ account: { login: 'acme' } }), { status: 200 });
+          }
+          if (method === 'POST' && url.endsWith('/app/installations/8/access_tokens')) {
+            const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+            if (Array.isArray(body.repository_ids)) {
+              finalPosts++;
+              throw new Error('unexpected final signing');
+            }
+            probes++;
+            expect(body).toEqual({ repositories: ['a'], permissions: { metadata: 'read' } });
+            return new Response(JSON.stringify({
+              token: probeToken, permissions: scenario.permissions, repositories: scenario.repos,
+              expires_at: new Date(NOW + 600_000).toISOString(),
+            }), { status: 201 });
+          }
+          if (method === 'DELETE' && url.endsWith('/installation/token')) {
+            revokes++;
+            expect((init?.headers as Record<string, string>).authorization).toBe(`Bearer ${probeToken}`);
+            if (scenario.revoke === 'network') throw new Error(probeToken);
+            return scenario.revoke === 204 ? new Response(null, { status: 204 }) : new Response(probeToken, { status: scenario.revoke });
+          }
+          throw new Error('unexpected GitHub request');
+        });
+        let error: unknown;
+        try {
+          await issueRepoAccess(db, { project: 'probe_test' }, {
+            subject: 'synthetic', enabled: true, projects: ['probe_test'], codeProjects: ['probe_test'],
+          }, { client, now: NOW });
+        } catch (caught) { error = caught; }
+        expect(error).toMatchObject({ code: scenario.code });
+        expect(String(error)).not.toContain(probeToken);
+        expect(JSON.stringify(error)).not.toContain(probeToken);
+        expect(probes).toBe(1);
+        expect(revokes).toBe(1);
+        expect(finalPosts).toBe(0);
+      }
+    } finally {
+      key.cleanup();
+    }
+  });
+
   test('ID 路径响应 ID 不一致、重复或空 ID 均 fail-closed', async () => {
     const withResponse = (repos: unknown[]) => createGithubAppClient(async (url, init) => {
       if (String(init?.method ?? 'GET') === 'GET' && url.endsWith('/app/installations/2')) {

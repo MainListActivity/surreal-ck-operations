@@ -448,9 +448,10 @@ export function createGithubAppClient(fetchImpl: GithubFetch = fetch): GithubApp
       const shortNames = shortRepoNamesOf(repositories, owner);
       const jwt = signGithubAppJwt(input.appId, input.privateKeyPem, input.now);
       // 探测凭据：仅 metadata:read、仅这些短名的最小范围；只读回仓库 ID 后立即撤销，不交付。
+      const probePermissions = { metadata: 'read' } as const;
       const { status, ok, bodyText } = await postToken(jwt, input.installationId, {
         repositories: shortNames,
-        permissions: { metadata: 'read' },
+        permissions: probePermissions,
       });
       if (!ok) failTokenStatus(status, bodyText);
       let parsed: unknown;
@@ -459,14 +460,26 @@ export function createGithubAppClient(fetchImpl: GithubFetch = fetch): GithubApp
       const lookupToken = row.token;
       try {
         if (typeof lookupToken !== 'string' || !lookupToken.trim()) fail('unavailable', 'GitHub 仓库 ID 探测响应缺少 token');
+        const permissions = row.permissions;
+        if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)
+          || !permissionsExactMatch(permissions as Record<string, string>, probePermissions)) {
+          fail('forbidden', 'GitHub 仓库 ID 探测权限与请求不一致，拒绝签发');
+        }
         const repos = issuedRepositoriesOf(row.repositories, repositories);
         const byName = new Map(repos.map((r) => [r.fullName.toLowerCase(), r.id] as const));
         return repositories.map((slug) => byName.get(slug.toLowerCase())!);
       } finally {
         if (typeof lookupToken === 'string' && lookupToken.trim()) {
+          // 即使权限或仓库校验失败，也尝试撤销；未获 GitHub 204 回执不得继续最终签发。
+          let revoked: Response;
           try {
-            await fetchImpl(`${API}/installation/token`, { method: 'DELETE', headers: githubHeaders(`Bearer ${lookupToken}`) });
-          } catch { /* 尽力撤销；探测凭据仅 metadata:read 且不交付 */ }
+            revoked = await fetchImpl(`${API}/installation/token`, { method: 'DELETE', headers: githubHeaders(`Bearer ${lookupToken}`) });
+          } catch {
+            fail('unavailable', 'GitHub 仓库 ID 探测凭据撤销未确认，拒绝签发');
+          }
+          if (revoked.status !== 204) {
+            fail('unavailable', 'GitHub 仓库 ID 探测凭据撤销未确认，拒绝签发', { status: revoked.status });
+          }
         }
       }
     },
