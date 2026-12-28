@@ -83,6 +83,7 @@ const CERTIFICATIONS: Readonly<Record<string, SchemaReleaseCertification>> = {
   // MCP 健康诊断端到端认领 + 验证票据密封；不改 078 迁移计划。
   '0.13.154': SCHEMA_078,
   '0.13.155': SCHEMA_078,
+  '0.13.156': SCHEMA_078,
 };
 
 export function schemaReleaseCertification(release: string): SchemaReleaseCertification | undefined {

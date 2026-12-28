@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { spyOn, afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -706,10 +706,17 @@ run('分析失败登记：提交前冲突或提交后丢回执，只计一次且
         };
       },
     });
-    await analyzeTurns(proxy, async () => {
-      models++;
-      throw Object.assign(new CompanyError('upstream_error', '译文服务返回 403'), { fallbackAttempted: committed });
-    });
+    const warning = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await analyzeTurns(proxy, async () => {
+        models++;
+        throw Object.assign(new CompanyError('upstream_error', '译文服务返回 403'), { fallbackAttempted: committed });
+      });
+      expect(warning.mock.calls).toEqual([['turn_analysis: model_forbidden',
+        JSON.stringify({ lane: committed ? 'backup' : 'primary', status: 403, attempt: 1 })]]);
+    } finally {
+      warning.mockRestore();
+    }
     expect(writes).toBe(2);
     expect(models).toBe(1);
     const [rows] = await db.db.query('SELECT attempts, error FROM turn_analysis WHERE task=$task', { task: ref });
