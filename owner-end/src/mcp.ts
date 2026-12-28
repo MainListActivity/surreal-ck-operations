@@ -429,6 +429,9 @@ async function principalOf(ctx: ToolContext, coordination = false): Promise<McpP
   const principals = await mcpPrincipalsOf(ctx.db);
   const principal = principals.find((item) => item.sub === ctx.token.sub);
   if (!principal || !principal.enabled) throw forbidden('该主体没有登记或已停用');
+  // Onboarded OAuth agents are independent subjects, never holders of a shared employee provider/lease.
+  // Project/role-scoped tools use workPrincipalOf + the bound grant; the self-upgrade coordinator path stays separate.
+  if (principal.cloudAgent && !coordination) throw forbidden('云 Agent 仅可使用已绑定的项目权限，不继承员工租约或共享 provider 权限');
   const dedicated = principal.providers.length === 1 && principal.providers[0] === 'company-coordinator';
   if (coordination ? !dedicated : principal.providers.includes('company-coordinator')) throw forbidden('该身份只能使用已授权的协调工具');
   if (principal.providers.includes(DOT_PROVIDER) && (principal.providers.length !== 1 || principals.filter(p=>p.enabled && p.providers.includes(DOT_PROVIDER)).length !== 1)) throw forbidden('Dot 须使用专属主体');
@@ -889,8 +892,26 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       inputSchema: z.object({ host: z.string().optional(), repo: z.string().optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.company_landscape', async (args) => {
-      const principal = await principalOf(ctx);
-      if (principal.providers.includes(DOT_PROVIDER)) throw forbidden('此工具不在一期范围');
+      const candidate = await workPrincipalOf(ctx);
+      if (candidate.cloudAgent) {
+        const grant = await workGrantOf(ctx);
+        if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+        const landscape = optionalDeploymentLandscape();
+        if (!landscape) throw new CompanyError('not_configured','项目服务登记不可用');
+        const repos = landscape.repos.filter(repo => repo.project !== undefined && grant.projects.includes(repo.project) &&
+          (args.repo === undefined || args.repo === repo.id));
+        const allowedRepos = new Set(repos.map(repo=>repo.id));
+        const services = landscape.services.filter(service=>allowedRepos.has(service.repo) &&
+          (args.host === undefined || args.host === service.host));
+        // No shared host inventory, observations, localPath, deployment commands or unrelated project names.
+        return {actor:`mcp:${ctx.token.sub}`,value:{scope:{projects:grant.projects},landscape:{
+          version:landscape.version,updatedAt:landscape.updatedAt,
+          repos:repos.map(repo=>({id:repo.id,github:repo.github,project:repo.project,status:repo.status})),
+          services:services.map(service=>({id:service.id,repo:service.repo,kind:service.kind,status:service.status,verified:service.verified})),
+        },observations:[]}};
+      }
+      if (candidate.providers.includes('company-coordinator')) throw forbidden('该身份只能使用已授权的协调工具');
+      if (candidate.providers.includes(DOT_PROVIDER)) throw forbidden('此工具不在一期范围');
       const value = await runOwnerApi(ctx.db, 'landscape.get', args, 'mcp');
       return { actor: `mcp:${ctx.token.sub}`, value };
     }),

@@ -188,6 +188,7 @@ async function taskDetail(db: import('surrealdb').Surreal, taskId: string): Prom
 
 export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unknown>, via: OwnerVia): Promise<unknown> {
   const command = String(input.command ?? '');
+  if (command.startsWith('mcp.grant.')) throw new CompanyError('not_found', '静态 MCP 授权已退役（not found）');
   if (RUNNER_ONLY_COMMANDS.has(command) && hostIOOrUndefined() === undefined) {
     throw new CompanyError('unavailable', `${command} 需要执行端（本机服务或 owner CLI），当前运行环境没有本机宿主`);
   }
@@ -413,9 +414,6 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.agent.onboard':
     case 'mcp.session.list':
     case 'mcp.session.revoke': return mcpAgentOwnerCommand(db, command, input, ctx.mcpAgent, a);
-    case 'mcp.grant.issue':
-    case 'mcp.grant.list':
-    case 'mcp.grant.revoke': throw new CompanyError('not_found', '静态 MCP 授权已退役（not found）');
     case 'mcp.budget.set': return mcpBudgetSet(db, input);
     // ---- 隔离合成验证账号映射（v0.13.152；仅别名，不含密码） ----
     case 'mcp.verify_auth.get': return verifyAuthConfigOf(db);

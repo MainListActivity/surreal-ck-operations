@@ -79,9 +79,6 @@
 | 云 Agent 无密码入职 / 同权限重发单次浏览器登录 URL（仅老板，见 [入职文档](mcp-cloud-agent-onboarding.md)） | `sck owner mcp.agent.onboard '{"identityKey":"qa-cloud","scope":"product.iterate","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
 | 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
 | 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
-| 已退役：静态签发命令始终 404，不再创建授权 | `sck owner mcp.grant.issue '{}'` |
-| 已退役：静态列表命令始终 404 | `sck owner mcp.grant.list '{}'` |
-| 已退役：静态吊销命令始终 404；入口统一 410 | `sck owner mcp.grant.revoke '{}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
 | 查看/设置隔离合成验证账号映射（仅老板；别名须 `MCP_SYNTH_` 前缀；不含密码） | `sck owner mcp.verify_auth.get '{}'` / `sck owner mcp.verify_auth.set '{"project":"ops","alias":"MCP_SYNTH_VERIFY"}'` |
 | 查看各项目隔离设备验证配置（仅老板；发布源版本/摘要、隔离设备标识；不含凭据） | `sck owner mcp.device_verify.get '{}'` |

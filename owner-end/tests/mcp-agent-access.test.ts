@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {RecordId,type Surreal} from 'surrealdb';
 import {createOwnerHttp} from '../../src/runner/owner-http.ts';
+import {installLandscapeSource} from '../../src/landscape.ts';
 import {installNodeHost} from '../../src/host-node.ts';
 import {mcpAgentOwnerCommand,mcpAccessActive, type McpAgentAdminConfig} from '../../src/mcp-agent-access.ts';
 import {mcpPrincipalUpsert, type McpPrincipal} from '../../src/mcp-principals.ts';
@@ -68,11 +69,11 @@ function fixture() {
  return {db,admin,audit,paths,fetcher:fetcher as typeof fetch,principals:()=>principals,grant:()=>grant,
    failWrite:()=>{failedWrite=true;}, outage:()=>{broken=true;}, human:()=>{identity='human';}};
 }
-async function rpc(f:ReturnType<typeof fixture>,scope:string,token?:string) {
+async function rpc(f:ReturnType<typeof fixture>,scope:string,token?:string,method='tools/list',params?:unknown) {
  const key=await keyFixture();
  const access=token??await signToken(key,{sub,scope,client_id:'fixture-client'},{audience:origin+'/api/mcp'});
  const cfg={...testConfig({IDP_TENANT_ID:tenant}),gateway:{clientId:'fixture',clientSecret:'fixture-secret'}};
- return handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+access,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})}),{cfg,sessions:fakeSessions(f.db),keys:key.keys,fetch:f.fetcher});
+ return handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+access,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),{cfg,sessions:fakeSessions(f.db),keys:key.keys,fetch:f.fetcher});
 }
 test('cloud command dispatch enrollment, scope, list + revoke, no one-time material persisted, old command fails closed',async()=>{
  const f=fixture(), cfg={...testConfig({IDP_TENANT_ID:tenant}),admin:f.admin};
@@ -104,6 +105,25 @@ test('each enrolled scene advertises exactly its existing tool matrix; no scope 
   const other=scope==='product.ops'?'product.iterate':'product.ops';
   expect((await rpc(f,'openid '+other)).status).toBe(401);
  }
+});
+test('new cloud subject has no shared employee lease and sees only its approved landscape',async()=>{
+ const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ installLandscapeSource(()=>({version:1,updatedAt:'synthetic',rules:[],
+  hosts:[{id:'host01',kind:'vps',address:'outside-address-fixture',baselineUnits:[]}],
+  repos:[{id:'prod-repo',github:'fixture/prod',project:'iteration_verify',localPath:'/private/path',purpose:'fixture',status:'active'},
+         {id:'outside-repo',github:'fixture/outside',project:'outside',purpose:'outside-project-fixture',status:'active'}],
+  services:[{id:'prod-svc',repo:'prod-repo',host:'host01',kind:'systemd',unit:'prod.service',deploy:'private-command',rollback:'fixture',status:'active',verified:true},
+            {id:'outside-svc',repo:'outside-repo',host:'host01',kind:'systemd',unit:'outside.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true}]}));
+ try{
+  const response=await rpc(f,'openid product.iterate',undefined,'tools/call',{name:'company_landscape',arguments:{}});
+  const body=await response.json() as any;
+  expect(response.status).toBe(200);expect(body.result.isError).not.toBe(true);
+  const raw=JSON.stringify(body);
+  expect(raw.includes('prod-repo')).toBe(true);
+  for(const forbidden of ['outside-repo','outside-project-fixture','outside-address-fixture','/private/path','private-command','outside-svc'])expect(raw.includes(forbidden)).toBe(false);
+  const shared=await rpc(f,'openid product.iterate',undefined,'tools/call',{name:'task_current',arguments:{}});
+  expect((await shared.json() as any).result.isError).toBe(true);
+ }finally{installLandscapeSource(undefined);}
 });
 test('registration failure, substituted human identity, missing project and invalid ops code fail before login issuance',async()=>{
  for(const mode of ['write','human','project','ops']) {

@@ -91,10 +91,10 @@ describe('mcp.grant.issue 输入校验', () => {
 });
 
 describe('mcp.grant 安全面', () => {
-  test('仅老板命令：HARD_OWNER_ONLY 的 mcp.* 覆盖 grant.*，且列入 OWNER_API_COMMANDS', () => {
+  test('仅老板命令：HARD_OWNER_ONLY 的 mcp.* 覆盖 grant.*，且已退出 OWNER_API_COMMANDS 目录', () => {
     for (const command of ['mcp.grant.issue', 'mcp.grant.list', 'mcp.grant.revoke']) {
       expect(HARD_OWNER_ONLY.some((pattern) => matchesCommand(pattern, command))).toBe(true);
-      expect(OWNER_API_COMMANDS).toContain(command);
+      expect(OWNER_API_COMMANDS).not.toContain(command);
     }
   });
 
