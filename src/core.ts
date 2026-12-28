@@ -2065,7 +2065,7 @@ export class SurrealCompanyCore implements CompanyCore {
   }
 
   /**
-   * v0.13.156：正式 submit 前，从本租约代际的 mcp_outcome 里取已校验的报告引用。
+   * v0.13.157：正式 submit 前，从本租约代际的 mcp_outcome 里取已校验的报告引用。
    * 只有 employee × delivery × fence 三项全部吻合才采信（别的交付/旧轮残留一律当作没有）；
    * 形状之外不做二次信任——批准清单与路径校验已在写结论时由 resolveReportReference 完成。
    */
@@ -2096,7 +2096,7 @@ export class SurrealCompanyCore implements CompanyCore {
       throw new CompanyError('invalid', 'Invalid lease proof');
     }
     if (evidence) requireText(evidence.text, 'evidence', 20, 30000);
-    // v0.13.156：submit 只认本租约代际 mcp_outcome 里已校验的报告引用；把它并入证据后再算幂等摘要，
+    // v0.13.157：submit 只认本租约代际 mcp_outcome 里已校验的报告引用；把它并入证据后再算幂等摘要，
     // 使「同一交付、不同引用」成为两次不同的写。无引用即旧式交卷，完全兼容。
     let submitReport: { url: string; sha: string } | undefined;
     if (action === 'submit') {
@@ -2276,7 +2276,7 @@ export class SurrealCompanyCore implements CompanyCore {
     const reportBinding = this.submissionReportReader
       ? ", report_binding: IF $submit THEN (IF $has_report_receipt THEN 'bound' ELSE 'unbound' END) ELSE NONE END"
       : '';
-    // v0.13.156：报告引用随正式 submit 的审计行持久化（只写本次已校验的 url/sha；其它动作一律不写）。
+    // v0.13.157：报告引用随正式 submit 的审计行持久化（只写本次已校验的 url/sha；其它动作一律不写）。
     const reportReferenceWrite = `, report_reference: IF $submit THEN ($report_ref ?? NONE) ELSE NONE END`;
     const query = `BEGIN;
       LET $now = time::unix(time::now());

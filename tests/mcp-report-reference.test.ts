@@ -1,5 +1,5 @@
 /**
- * v0.13.156 报告引用（reportUrl/reportSha）纯函数：成对校验、精确 github.com/blob/40 位 SHA、
+ * v0.13.157 报告引用（reportUrl/reportSha）纯函数：成对校验、精确 github.com/blob/40 位 SHA、
  * 固定任务目录 reports/<project>/<YYYY-MM>/<taskId>/report.md、批准清单 fail-closed、旧交卷兼容。
  */
 import { describe, expect, test } from 'bun:test';

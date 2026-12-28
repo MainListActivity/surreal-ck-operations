@@ -343,7 +343,7 @@ export async function issueRepoAccess(
   const privateKeyPem = readGithubAppPrivateKey(config);
   const client = deps.client ?? createGithubAppClient();
 
-  // v0.13.156：优先把服务端已批准确切 owner/repo 映射为该 installation 内唯一 repository_ids。
+  // v0.13.157：优先把服务端已批准确切 owner/repo 映射为该 installation 内唯一 repository_ids。
   // 映射不可用/异常一律 fail-closed；映射成功但数量或 ID 非法同样拒绝。
   let repositoryIds: number[] | undefined;
   if (typeof client.resolveRepositoryIds === 'function') {

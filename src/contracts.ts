@@ -580,7 +580,7 @@ export interface McpOutcome {
   text: string;
   pr?: string;
   sha?: string;
-  /** v0.13.156：已校验的私有报告引用（仅 submit；url/sha 都已按批准清单收紧）。 */
+  /** v0.13.157：已校验的私有报告引用（仅 submit；url/sha 都已按批准清单收紧）。 */
   report?: { url: string; sha: string };
   verdict?: 'pass' | 'return';
   employee?: string;
@@ -590,7 +590,7 @@ export interface McpOutcome {
   at?: unknown;
 }
 
-/** v0.13.156：随正式 submit 持久化的私有报告引用（仅 url/sha，且都已按批准清单收紧）。 */
+/** v0.13.157：随正式 submit 持久化的私有报告引用（仅 url/sha，且都已按批准清单收紧）。 */
 export interface ReportReferenceEvidence {
   url: string;
   sha: string;
@@ -601,7 +601,7 @@ export interface Evidence {
   idempotencyKey: string;
   /** SYS02: the head this submission is bound to; machine evidence must match it. */
   acceptance?: { sha?: string; environment?: string };
-  /** v0.13.156：可选的成对报告引用；缺失表示旧式交卷（完全兼容），核心仍会在事务内重新校验。 */
+  /** v0.13.157：可选的成对报告引用；缺失表示旧式交卷（完全兼容），核心仍会在事务内重新校验。 */
   report?: ReportReferenceEvidence;
   /** Top-level shorthand for acceptance.sha (code deliverables may pass either). */
   sha?: string;

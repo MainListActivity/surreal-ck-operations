@@ -1,5 +1,5 @@
 /**
- * v0.13.156 device_verify 纯函数：动作/参数收紧、配置解析、最小岗位矩阵、证据一致性与审计剥离。
+ * v0.13.157 device_verify 纯函数：动作/参数收紧、配置解析、最小岗位矩阵、证据一致性与审计剥离。
  */
 import { describe, expect, test } from 'bun:test';
 import { RecordId, type Surreal } from 'surrealdb';

@@ -65,6 +65,11 @@ import type { CompanyProofStore } from './proof-store.ts';
 import { ProofSigner } from './proof-signer.ts';
 import { identitySchema, sha256, proofToolContracts, proofToolSchemas, type ProofIdentity, type ProofTool } from './proof-contract.ts';
 import type { ProofFiles } from './proof-files.ts';
+import { summarizeMagpieRequests } from '../magpie-summary.ts';
+import { sessionKey } from '../model-routing/magpie-contract.ts';
+import { magpieAuthorization } from '../model-routing/employee-env.ts';
+import { magpieSessionRows } from '../task-cost.ts';
+import { runnerHealthSnapshot } from '../runner/health-state.ts';
 
 type ProofDependencyStage = 'identity-login' | 'identity-workspaces' | 'identity-scope' | 'identity-billing' | 'identity-data' | 'product-delivery';
 /** Only fixed stage names, elapsed milliseconds and a typed error code cross the proof boundary. */
@@ -88,6 +93,7 @@ export const OPS_TOOLS = [
   'ops_idp_provision_rotate', 'ops_invitation_issue',
   'ops_internal_ai_prepare', 'ops_internal_ai_prove', 'ops_internal_ai_approval_diagnose', 'ops_internal_ai_deliver', 'ops_internal_ai_revoke', 'ops_internal_ai_trust', 'ops_internal_ai_rotate_key',
   'ops_supplier_plan_sample', 'ops_product_magpie_observe', 'ops_product_magpie_candidate', 'ops_magpie_route_sample', 'ops_magpie_route_restore', 'ops_magpie_window_prepare', 'ops_product_magpie_price_approve', 'ops_platform_operator_list', 'ops_product_pulse', 'ops_origin_status', 'ops_origin_health', 'ops_origin_logs', 'ops_origin_backup_summary', 'ops_release_diagnose', 'ops_test_fixture_ready', 'ops_oci',
+  'ops_magpie_requests', 'ops_runner_health',
 ] as const;
 export type OpsTool = typeof OPS_TOOLS[number];
 
@@ -492,6 +498,8 @@ export class OpsBroker {
       ops_release_diagnose: (ctx, args) => this.releaseDiagnose(ctx, args),
       ops_test_fixture_ready: (ctx, args) => this.testFixtureReady(ctx, args),
       ops_oci: (ctx, args) => this.oci(ctx, args),
+      ops_magpie_requests: (ctx, args) => this.magpieRequests(ctx, args),
+      ops_runner_health: (ctx, args) => this.runnerHealth(ctx, args),
       ...Object.fromEntries(Object.keys(proofToolSchemas).map(tool => [tool, (ctx: Ctx, args: Args) => this.internalProof(ctx, tool as ProofTool, args)])) as Record<ProofTool, Handler>,
     };
   }
@@ -922,6 +930,64 @@ export class OpsBroker {
   }
 
   // ---------- reads without a session ----------
+
+  /**
+   * v0.13.157（AC-M1）：按当前已授权任务与员工的受信映射读 Magpie 真实请求的有界脱敏摘要。
+   * 只接受 window/limit/offset；session 由服务端 sessionKey(task, employee) 推导，绝不接受调用方指定。
+   * 来源不可读/缺密钥 → not_configured 或 unknown，不把缺数据当 0；不返回请求正文、授权头或任何凭据。
+   */
+  private async magpieRequests(ctx: Ctx, args: Args): Promise<Outcome> {
+    const allowed = new Set(['window', 'limit', 'offset']);
+    const extra = Object.keys(args).filter(key => !allowed.has(key));
+    if (extra.length) throw invalid(`ops_magpie_requests 只接受 window、limit 与 offset（rejected: ${extra.join(', ')}）`);
+    const window = args.window === undefined ? '30d' : args.window;
+    if (window !== '24h' && window !== '7d' && window !== '30d') throw invalid('window 只能是 24h、7d 或 30d');
+    const limit = args.limit === undefined ? 20 : args.limit;
+    if (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > 20) throw invalid('limit 必须是 1..20 的整数');
+    const offset = args.offset === undefined ? 0 : args.offset;
+    if (!Number.isInteger(offset) || (offset as number) < 0 || (offset as number) > 500) throw invalid('offset 必须是 0..500 的整数');
+    const taskId = ctx.scope.taskId;
+    const employeeId = ctx.scope.actor.employeeId;
+    if (!taskId || !employeeId) throw invalid('缺少受信任务或员工映射');
+    const session = sessionKey(taskId, employeeId);
+    let headers: Record<string, string>;
+    try { headers = magpieAuthorization(this.serviceHome()); }
+    catch { throw new CompanyError('not_configured', '缺少员工 Magpie 读取密钥，无法查询请求摘要', false, { need: ['private/magpie-remote.key'] }); }
+    const fetchImpl = (this.deps.fetch ?? fetch) as unknown as typeof fetch;
+    const rows = await magpieSessionRows(headers, undefined, fetchImpl)(session);
+    if (rows === undefined) {
+      const empty = summarizeMagpieRequests(undefined, { limit: limit as number, offset: offset as number, period: window, observedAt: new Date(this.now()).toISOString() });
+      return { value: empty, audit: { action: 'ops_call', evidence: `ops_magpie_requests task=${taskId} source=unavailable` } };
+    }
+    const spanMs = window === '24h' ? 86_400_000 : window === '7d' ? 7 * 86_400_000 : 30 * 86_400_000;
+    const cutoff = this.now() - spanMs;
+    const inWindow = rows.filter(row => {
+      const at = typeof row.t === 'string' ? Date.parse(row.t) : NaN;
+      return Number.isFinite(at) && at >= cutoff;
+    });
+    const summary = summarizeMagpieRequests(inWindow as unknown as Array<Record<string, unknown>>, {
+      limit: limit as number, offset: offset as number, period: window, observedAt: new Date(this.now()).toISOString(),
+    });
+    return {
+      value: summary,
+      audit: { action: 'ops_call', evidence: `ops_magpie_requests task=${taskId} window=${window} matched=${summary.pagination.matched} returned=${summary.rows.length} state=${summary.state}` },
+    };
+  }
+
+  /** v0.13.157（AC-M1）：本执行端实际可信记录的健康摘要；不读别的节点、不输出原始日志。 */
+  private async runnerHealth(_ctx: Ctx, args: Args): Promise<Outcome> {
+    const extra = Object.keys(args).filter(key => key !== 'windowMinutes');
+    if (extra.length) throw invalid(`ops_runner_health 只接受 windowMinutes（rejected: ${extra.join(', ')}）`);
+    const windowMinutes = args.windowMinutes === undefined ? 60 : args.windowMinutes;
+    if (!Number.isInteger(windowMinutes) || (windowMinutes as number) < 5 || (windowMinutes as number) > 120) {
+      throw invalid('windowMinutes 必须是 5..120 的整数');
+    }
+    const snapshot = runnerHealthSnapshot({ windowMinutes: windowMinutes as number, now: this.now(), home: this.serviceHome() });
+    return {
+      value: snapshot,
+      audit: { action: 'ops_call', evidence: `ops_runner_health state=${snapshot.state} version=${snapshot.version ?? 'unknown'} sha=${snapshot.sha ?? 'unknown'} scopeRejected=${snapshot.scopeRejected.count ?? 'unknown'} window=${windowMinutes}m` },
+    };
+  }
 
   private async info(ctx: Ctx): Promise<Outcome> {
     const names = await this.deps.projects.sealedNames(ctx.scope.project, ctx.env);

@@ -999,6 +999,78 @@ export class CoordinationDesk {
    * 审计提取的有界脱敏裁决摘要（QA 退回/验收正文、actor/action/at/version/来源；协调席返工不是独立 QA，
    * 历史行不替代当前状态，无正文为 unknown）。范围外拒绝。
    */
+  /**
+   * v0.13.157（AC-M1）：本任务租约所在节点的实际可信健康摘要。
+   * 只读该任务自己的 lease_node；未记录/字段缺失一律 null 或 unknown，不报 0，不输出原始日志。
+   */
+  private async runnerHealthOf(leaseNode: string | null): Promise<Record<string, unknown>> {
+    if (!leaseNode) {
+      return {
+        state: 'unknown', source: 'node_release+runner_telemetry+runner_drain', node: null,
+        version: null, sha: null, drain: null, lastSwitchAt: null, scopeRejected: null,
+        observedAt: null, freshnessSeconds: null, notes: ['任务没有可信的 lease_node 记录'],
+      };
+    }
+    try {
+      const [nodeRows, drainRows, telemetryRows] = await this.db.query<
+        [Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>]
+      >(`
+        SELECT id, version, sha, seen_at FROM node_release WHERE id = $node LIMIT 1;
+        SELECT drain, reason, at, version, sha FROM company_meta WHERE kind = 'runner_drain' AND node = $node LIMIT 1;
+        SELECT at, metrics FROM company_meta WHERE kind = 'runner_telemetry' AND node = $node LIMIT 1;
+      `, { node: new RecordId('node_release', leaseNode) });
+      const node = nodeRows?.[0];
+      const drainRow = drainRows?.[0];
+      const telemetry = telemetryRows?.[0];
+      const metrics = telemetry?.metrics && typeof telemetry.metrics === 'object'
+        ? telemetry.metrics as Record<string, unknown> : {};
+      const dispatch = metrics.dispatch && typeof metrics.dispatch === 'object'
+        ? metrics.dispatch as Record<string, unknown> : {};
+      const rawRejected = dispatch.scopeRejected && typeof dispatch.scopeRejected === 'object'
+        ? dispatch.scopeRejected as Record<string, unknown> : undefined;
+      const isoFromNumber = (value: unknown): string | null =>
+        typeof value === 'number' && Number.isFinite(value) && value > 0 ? new Date(value).toISOString() : null;
+      const version = typeof node?.version === 'string' ? node.version
+        : typeof drainRow?.version === 'string' ? drainRow.version
+        : typeof dispatch.version === 'string' ? dispatch.version : null;
+      const sha = typeof node?.sha === 'string' ? node.sha
+        : typeof drainRow?.sha === 'string' ? drainRow.sha : null;
+      const observedAt = isoFromNumber(
+        typeof telemetry?.at === 'string' ? Date.parse(telemetry.at) : telemetry?.at
+      ) ?? isoFromNumber(node?.seen_at) ?? isoFromNumber(drainRow?.at);
+      const observedMs = observedAt ? Date.parse(observedAt) : null;
+      const known = version !== null || sha !== null || drainRow !== undefined || telemetry !== undefined;
+      return {
+        state: known ? 'ok' : 'unknown',
+        source: 'node_release+runner_telemetry+runner_drain',
+        node: leaseNode,
+        version, sha,
+        drain: drainRow ? {
+          active: drainRow.drain === true,
+          ...(typeof drainRow.reason === 'string' ? { reason: drainRow.reason.slice(0, 120) } : {}),
+          at: isoFromNumber(typeof drainRow.at === 'string' ? Date.parse(drainRow.at) : drainRow.at),
+        } : null,
+        lastSwitchAt: isoFromNumber(dispatch.startedAt),
+        scopeRejected: rawRejected ? {
+          windowMinutes: typeof rawRejected.windowMinutes === 'number' ? rawRejected.windowMinutes : null,
+          count: typeof rawRejected.count === 'number' ? rawRejected.count : null,
+          firstAt: isoFromNumber(rawRejected.firstAt),
+          lastAt: isoFromNumber(rawRejected.lastAt),
+          observedFrom: isoFromNumber(rawRejected.observedFrom),
+        } : null,
+        observedAt,
+        freshnessSeconds: observedMs === null ? null : Math.max(0, Math.round((Date.now() - observedMs) / 1000)),
+        ...(known ? {} : { notes: ['该节点尚无实际可信记录，未知不报 0'] }),
+      };
+    } catch {
+      return {
+        state: 'unknown', source: 'node_release+runner_telemetry+runner_drain', node: leaseNode,
+        version: null, sha: null, drain: null, lastSwitchAt: null, scopeRejected: null,
+        observedAt: null, freshnessSeconds: null, notes: ['节点健康读取失败，不按 0 处理'],
+      };
+    }
+  }
+
   async detail(taskId: string): Promise<Record<string, unknown>> {
     const task = new RecordId('task', key(String(taskId ?? '').replace(/^task:/, ''), 'taskId'));
     const g = await this.grant();
@@ -1018,7 +1090,7 @@ export class CoordinationDesk {
       SELECT id, ac_id, kind, sha, environment, attempt, evidence_type, source, verified, verifier, actor, at,
         criteria_version, task_version, digest
         FROM acceptance_evidence WHERE task = $task ORDER BY at DESC LIMIT 50;
-      SELECT cost FROM task_cost WHERE task = $task LIMIT 1;
+      SELECT cost, at FROM task_cost WHERE task = $task LIMIT 1;
       SELECT reason FROM company_meta WHERE kind = 'coordination_resolution' AND task = $task ORDER BY at;
       SELECT action FROM audit WHERE task = $task AND action IN ['return', 'block'];
       SELECT id, employee, activity.lastActivityAt AS last_at, activity.state AS state,
@@ -1027,9 +1099,14 @@ export class CoordinationDesk {
       SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
         FROM audit WHERE task = $task AND action IN ['return', 'accept', 'owner_approve'] ORDER BY at DESC, id DESC LIMIT 20;
     `, { task });
+    const costRow = costRows?.[0];
+    const cost = costRow?.cost && typeof costRow.cost === 'object' ? costRow.cost as Record<string, unknown> : undefined;
+    const recordedRequests = cost?.requestSummary && typeof cost.requestSummary === 'object' ? cost.requestSummary : undefined;
+    const leaseNode = typeof row.lease_node === 'string' && row.lease_node ? row.lease_node : null;
     return {
       task: {
         id: recordText(row.id), title: String(row.title ?? ''), state: String(row.state ?? ''), version: Number(row.version),
+        leaseNode,
         project: keyOf(row.project), executorRole: String(row.executor_role ?? ''), reviewerRole: String(row.reviewer_role ?? ''),
         code: (row.work_intent as { kind?: string } | undefined)?.kind === 'code',
         currentEmployee: keyOf(row.current_employee) ?? null,
@@ -1059,7 +1136,7 @@ export class CoordinationDesk {
       },
       reports: (reports ?? []).map((item) => {
         const body = textOf(item.evidence);
-        // v0.13.156：报告引用只投影已校验的 url/sha（reportReferenceViewOf 对任意形状 fail-closed）；
+        // v0.13.157：报告引用只投影已校验的 url/sha（reportReferenceViewOf 对任意形状 fail-closed）；
         // 只在本次 submit/审计行真的带引用时出现，旧交卷没有该字段。
         const report = reportReferenceViewOf(item.report_reference);
         return { id: recordText(item.id), action: String(item.action ?? ''), actor: keyOf(item.actor) ?? '',
@@ -1074,6 +1151,17 @@ export class CoordinationDesk {
         actor: String(item.actor ?? ''), at: isoOf(item.at), criteriaVersion: item.criteria_version ?? null,
         taskVersion: item.task_version ?? null, digest: String(item.digest ?? ''),
       })),
+      /** v0.13.157：本任务真实 Magpie 请求的有界脱敏摘要（来自 task_cost 的受信 session 记录；未记录为 unknown，不报 0）。 */
+      magpie_requests: recordedRequests ?? {
+        state: 'unknown', source: 'magpie-requests', observedAt: null,
+        window: { period: '30d', from: null, to: null },
+        pagination: { offset: 0, limit: 20, matched: 0, returned: 0 },
+        rows: [],
+        totals: { requests: 0, failed: null, unpriced: null, input: null, output: null, cacheRead: null, cacheWrite: null, pricedCostUsd: null },
+        complete: null, notes: ['该任务尚未记录 Magpie 逐请求摘要；缺失数据不能当作 0'],
+      },
+      /** v0.13.157：本任务租约节点的实际可信健康摘要（不扩大节点可见范围，不输出原始日志）。 */
+      runner_health: await this.runnerHealthOf(leaseNode),
       /** 真实 return/accept/owner_approve 审计的有界脱敏裁决摘要（最多 5 条，最新在前）。 */
       decisions: coordinationDecisionsOf(row, decisionRows ?? []),
       resolutions: await readCoordinationResolutions(this.db, task),
