@@ -27,6 +27,7 @@ afterAll(()=>{for(const root of roots)rmSync(root,{recursive:true,force:true});}
 function fixture() {
  let principals:McpPrincipal[]=[];
  let grant:Record<string,unknown>|undefined;
+ const fences=new Map<string,Record<string,unknown>>();
  let active=true, broken=false, identity='agent', failedWrite=false;
  const audit:unknown[]=[]; const paths:string[]=[];
  const db={
@@ -40,17 +41,19 @@ function fixture() {
      if(sql.includes('principal registration conflict')) {
        principals=vars.principals as McpPrincipal[]; if(!vars.enabled)grant={...grant,enabled:false}; return [];
      }
+     if(sql.startsWith('UPSERT ONLY $record SET subject=')){fences.set(String(vars.record),{subject:vars.subject,state:'pending',attempt:vars.attempt});return [];}
+     if(sql.startsWith('UPDATE ONLY $record SET state=')){const row=fences.get(String(vars.record));if(row?.attempt===vars.attempt)row!.state=vars.state;return [];}
      if(sql.startsWith('CREATE ops_audit')) audit.push(vars);
      return [[]];
    },
-   async select(record:RecordId){return String(record).startsWith('employee:')?undefined:grant;},
+   async select(record:RecordId){return String(record).includes('mcp_agent_revoke:')?fences.get(String(record)):String(record).startsWith('employee:')?undefined:grant;},
    async close(){},
  } as unknown as Surreal;
  const fetcher=async (input:RequestInfo|URL, init?:RequestInit)=>{
    const r=new Request(input,init); const u=new URL(r.url); paths.push(u.pathname);
    if(u.pathname.endsWith('/introspect')) {
      if(broken) return new Response('fixture outage',{status:503});
-     return Response.json({active});
+     return Response.json({active,...(active?{session_id:sessionId}:{})});
    }
    if(u.pathname.endsWith('/agent-identities') && r.method==='POST')return Response.json({user:{id:sub,user_id:sub,tenant_id:tenant,identity_key:id,kind:identity,status:'active'},identity_key:id});
    if(u.pathname.endsWith('/login-links')) {

@@ -15,30 +15,43 @@ import type {Env} from '../src/env.ts';
 
 const run=test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1');
 const issuer='https://cloud-agent-idp.fixture.invalid/t/company', tenant='fixture-company';
-const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cloud-agent-session-fixture';
+const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cloud-agent-session-fixture', sibling='cloud-agent-sibling-fixture';
 const secret='y'.repeat(43); // synthetic only, never printed
 const link='https://auth.maplayer.top/api/agent-login?code='+secret;
 const ownerInput={identityKey:key,scope:'product.iterate',projects:['prod'],roles:['engineering','qa'],codeProjects:['prod']};
 let db:CompanyDatabase, dir:string, proc:ReturnType<typeof Bun.spawn>, jwks:ReturnType<typeof Bun.serve>, gateway:ReturnType<typeof Bun.serve>, local:ReturnType<typeof Bun.serve>, priv:CryptoKey;
-let originalFetch:typeof fetch, active=true, minted=0;
+let originalFetch:typeof fetch, minted=0, failSessionRevoke=false, failedAllRevoke=false;
+const tokenSessions=new Map<string,string>(), revokedSessions=new Set<string>();
 let origin:string;
 const rootPass='sck-cloud-agent-fork-fixture-only';
 const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Response>=>{
  const req=new Request(input,init), url=new URL(req.url);
  if(url.hostname!=='cloud-agent-idp.fixture.invalid')return originalFetch(input,init);
- if(url.pathname.endsWith('/introspect'))return Response.json({active});
+ if(url.pathname.endsWith('/introspect')){
+  const raw=(await req.formData()).get('token'); const sid=tokenSessions.get(String(raw));
+  return Response.json(sid ? (revokedSessions.has(sid)?{active:false}:{active:true,session_id:sid}) : {active:true});
+ }
  if(url.pathname.endsWith('/agent-identities'))return Response.json({identity_key:key,user:{id:sub,user_id:sub,identity_key:key,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
  if(url.pathname.endsWith('/login-links')){minted++;return Response.json({grant_id:'fixture-grant',user_id:sub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
- const view={session_id:session,user_id:sub,tenant_id:tenant,status:active?'active':'revoked',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'};
- if(url.pathname.endsWith('/sessions'))return Response.json({sessions:active?[view]:[]});
- if(url.pathname.endsWith('/sessions/'+session))return Response.json({session:view});
- if(url.pathname.endsWith('/revoke')){active=false;return Response.json({revoked:true,session_id:session,refresh_tokens_revoked:1,access_tokens_revoked:1});}
- if(url.pathname.endsWith('/revoke-all')){active=false;return Response.json({revoked:true,user_id:sub,sessions_revoked:1,refresh_tokens_revoked:1,access_tokens_revoked:1});}
+ const view=(sid:string)=>({session_id:sid,user_id:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
+ if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
+ for(const sid of [session,sibling]) {
+  if(url.pathname.endsWith('/sessions/'+sid))return Response.json({session:view(sid)});
+  if(url.pathname.endsWith('/sessions/'+sid+'/revoke')){
+   if(failSessionRevoke)return Response.json({error:'fixture_upstream_failure'},{status:503});
+   revokedSessions.add(sid);return Response.json({revoked:true,session_id:sid,refresh_tokens_revoked:1,access_tokens_revoked:1});
+  }
+ }
+ if(url.pathname.endsWith('/revoke-all')){
+  if(failedAllRevoke)return Response.json({error:'fixture_upstream_failure'},{status:503});
+  revokedSessions.add(session);revokedSessions.add(sibling);return Response.json({revoked:true,user_id:sub,sessions_revoked:2,refresh_tokens_revoked:2,access_tokens_revoked:2});
+ }
  return new Response('fixture route not found',{status:404});
 };
-async function token(subject:string,scope:string,owner=false) {
- return new SignJWT({sub:subject,scope,ac:owner?'owner':'agent',rl:owner?['Owner']:[],ns:'mcp_agent_fixture',db:'main',client_id:'fixture-client'})
- .setProtectedHeader({alg:'RS256',kid:'fixture-key'}).setIssuer(issuer).setAudience(owner?'company':origin+'/api/mcp').setIssuedAt().setExpirationTime('15m').sign(priv);
+async function token(subject:string,scope:string,owner=false,sid:string|null=session) {
+ const result=await new SignJWT({sub:subject,scope,ac:owner?'owner':'agent',rl:owner?['Owner']:[],ns:'mcp_agent_fixture',db:'main',client_id:'fixture-client'})
+ .setProtectedHeader({alg:'RS256',kid:'fixture-key'}).setIssuer(issuer).setAudience(owner?'company':origin+'/api/mcp').setIssuedAt().setJti(crypto.randomUUID()).setExpirationTime('15m').sign(priv);
+ if(!owner && sid)tokenSessions.set(result,sid);return result;
 }
 beforeAll(async()=>{
  if(process.env.RUN_COORDINATION_FORK_TESTS!=='1')return;
@@ -96,10 +109,28 @@ run('real DB+HTTP cloud and CLI enrollment/reissue/list/revoke, same credential 
  expect(cross.status).toBe(200);expect(cross.body.result.isError).toBe(true);
  expect(JSON.stringify(cross.body).includes('forbidden')).toBe(true);
  const wrong=await rpc(await token(sub,'openid product.ops'),'tools/list');expect(wrong.status).toBe(401);
- expect((await cloud('mcp.session.list',{})).body.result.sessions).toHaveLength(1);
- expect((await cli('mcp.session.list',{})).body.sessions).toHaveLength(1);
+ expect((await cloud('mcp.session.list',{})).body.result.sessions).toHaveLength(2);
+ expect((await cli('mcp.session.list',{})).body.sessions).toHaveLength(2);
+ const siblingAuth=await token(sub,'openid product.iterate',false,sibling);
+ expect((await rpc(siblingAuth,'tools/list')).status).toBe(200);
+ expect((await rpc(await token(sub,'openid product.iterate',false,null),'tools/list')).status).toBe(401);
+ // Only the single-session revoke POST fails. Introspection still returns active+session_id for both.
+ failSessionRevoke=true;
+ expect((await cloud('mcp.session.revoke',{sessionId:session})).status).toBe(502);
+ expect((await rpc(auth,'tools/list')).status).toBe(401);
+ expect((await rpc(siblingAuth,'tools/list')).status).toBe(200);
+ const pending=await cloud('mcp.session.list',{sub});
+ expect(pending.body.result.sessions.find((x:any)=>x.sessionId===session).localAccessBlocked).toBe(true);
+ expect(pending.body.result.sessions.find((x:any)=>x.sessionId===sibling).localAccessBlocked).toBe(false);
+ failSessionRevoke=false;
  expect((await cloud('mcp.session.revoke',{sessionId:session})).body.result.revoked).toBe(true);
  expect((await rpc(auth,'tools/list')).status).toBe(401);
+ expect((await rpc(siblingAuth,'tools/list')).status).toBe(200);
+ failedAllRevoke=true;
+ expect((await cli('mcp.session.revoke',{sub})).code).toBe(1);
+ expect((await rpc(siblingAuth,'tools/list')).status).toBe(401);
+ expect((await cloud('mcp.agent.onboard',ownerInput)).status).toBe(403);
+ failedAllRevoke=false;
  expect((await cli('mcp.session.revoke',{sub})).body.revoked).toBe(true);
  expect((await cloud('mcp.grant.issue',{})).status).toBe(404);
  expect((await fetch(origin+'/api/mcp/g/'+secret,{method:'POST',body:'{}'})).status).toBe(410);

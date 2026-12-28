@@ -15,6 +15,44 @@ export interface McpAgentAdminConfig {
   fetch?: typeof fetch;
 }
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
+
+type FenceTarget = {kind:'sub'|'session';id:string;sub:string};
+/** Non-secret per-target durable fence. Each target has its own record, not a shared sub-wide lock for session revoke. */
+const fenceRecord = (kind:'sub'|'session', id:string) => new RecordId('company_meta','mcp_agent_revoke:'+kind+':'+id);
+async function putFence(db:Surreal,target:FenceTarget):Promise<string> {
+  const attempt=crypto.randomUUID();
+  try {
+    const record=fenceRecord(target.kind,target.id);
+    await db.query('UPSERT ONLY $record SET subject=$subject, target=$target, kind=$kind, state="pending", attempt=$attempt, updatedAt=time::now();',
+      {record,subject:target.sub,target:target.id,kind:target.kind,attempt});
+    const confirmed=await db.select<Record<string,unknown>>(record);
+    if (!confirmed || confirmed.subject!==target.sub || confirmed.state!=='pending' || confirmed.attempt!==attempt) throw new Error('fence not committed');
+    return attempt;
+  } catch { throw new CompanyError('temporarily_unavailable','无法持久登记撤销屏障，未发起上游吊销'); }
+}
+async function confirmFence(db:Surreal,target:FenceTarget,attempt:string):Promise<void> {
+  // Single-session tombstone stays denied; a confirmed subject-wide revoke may allow subsequent newly authenticated sessions.
+  try {
+    const record=fenceRecord(target.kind,target.id),state=target.kind==='session'?'revoked':'confirmed';
+    await db.query('UPDATE ONLY $record SET state=$state, updatedAt=time::now() WHERE attempt=$attempt;', {record,state,attempt});
+    const confirmed=await db.select<Record<string,unknown>>(record);
+    if (!confirmed || confirmed.subject!==target.sub || (confirmed.attempt===attempt && confirmed.state!==state)) throw new Error('fence not confirmed');
+  } catch { throw new CompanyError('temporarily_unavailable','上游已确认；本地撤销屏障仍保留，请重试同一目标'); }
+}
+async function subjectBlocked(db:Surreal,sub:string):Promise<boolean> {
+  const row=await db.select<Record<string,unknown>>(fenceRecord('sub',sub));
+  return !!row && (row.subject!==sub || row.state!=='confirmed');
+}
+export async function mcpAgentSessionAllowed(db:Surreal,sub:string,sessionId:string|undefined):Promise<boolean> {
+  if (!sessionId || !KEY.test(sessionId)) return false;
+  try {
+    if (await subjectBlocked(db,sub)) return false;
+    // A session ID is taken only from trusted issuer introspection, never request input or custom claims.
+    const row=await db.select<Record<string,unknown>>(fenceRecord('session',sessionId));
+    return !row;
+  } catch { return false; }
+}
+
 const obj = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const requireId = (v: unknown, field: string): string => {
   if (typeof v !== 'string' || !KEY.test(v)) throw new CompanyError('invalid', field + ' 无效');
@@ -111,7 +149,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   }
   // Recheck after registration; permission disabling is checked on every MCP request as well.
   const current = (await mcpPrincipalsOf(db)).find(p=>p.sub===sub);
-  if (!current?.enabled || binding(current,cfg)?.identityKey !== identityKey) throw new CompanyError('forbidden','主体已停用');
+  if (!current?.enabled || binding(current,cfg)?.identityKey !== identityKey || await subjectBlocked(db,sub)) throw new CompanyError('forbidden','主体已停用或全会话撤销尚待确认');
   const issued = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
   return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(issued,sub),expiresAt:issued.expires_at,
     permissions:{sub,identityKey,label:current.label,scope,projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
@@ -136,25 +174,34 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
     if (sub && !allowed.has(sub)) throw new CompanyError('not_found','未登记云 Agent');
     const data = await admin(cfg,'GET','/sessions'+(sub ? '?user_id='+encodeURIComponent(sub) : ''));
     if (!Array.isArray(data.sessions)) return upstream();
-    return {sessions:data.sessions.map(s=>sessionView(s,cfg,allowed)).filter(s=>s?.status==='active' && (!sub || s.sub===sub)),limit:200};
+    const views=data.sessions.map(s=>sessionView(s,cfg,allowed)).filter((s):s is NonNullable<typeof s>=>s?.status==='active' && (!sub || s.sub===sub));
+    // An IdP session can still be active while a local revocation is pending; distinguish that honestly.
+    const sessions=await Promise.all(views.slice(0,200).map(async s=>({...s,localAccessBlocked:!await mcpAgentSessionAllowed(db,s.sub,s.sessionId)})));
+    return {sessions,limit:200};
   }
   if (command === 'mcp.session.revoke') {
     if ((input.sub === undefined) === (input.sessionId === undefined)) throw new CompanyError('invalid','必须且只能指定 sub 或 sessionId');
-    let result: Record<string,unknown>, expected: string, field: string;
+    let expected:string, field:string, target:FenceTarget, path:string;
     if (input.sub !== undefined) {
       expected = requireId(input.sub,'sub'); field = 'user_id';
       const agent = known.find(p=>p.sub===expected);
       if (!agent?.cloudAgent) throw new CompanyError('not_found','未登记云 Agent');
-      result = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(agent.cloudAgent.identityKey)+'/sessions/revoke-all');
+      target={kind:'sub',id:expected,sub:expected};
+      path='/agent-identities/'+encodeURIComponent(agent.cloudAgent.identityKey)+'/sessions/revoke-all';
     } else {
       expected=requireId(input.sessionId,'sessionId'); field='session_id';
-      const path='/sessions/'+encodeURIComponent(expected);
-      const data=await admin(cfg,'GET',path);
+      const detailPath='/sessions/'+encodeURIComponent(expected);
+      const data=await admin(cfg,'GET',detailPath);
       const session=sessionView(data.session,cfg,allowed);
       if (!session || session.sessionId!==expected) throw new CompanyError('not_found','未登记云 Agent 会话');
-      result=await admin(cfg,'POST',path+'/revoke');
+      target={kind:'session',id:expected,sub:session.sub};
+      path=detailPath+'/revoke';
     }
+    const attempt=await putFence(db,target);
+    // Leave the exact durable target blocked on timeout, error, malformed response or uncertain commit.
+    const result=await admin(cfg,'POST',path);
     if (result.revoked!==true || result[field]!==expected) return upstream();
+    await confirmFence(db,target,attempt);
     return {revoked:true,[field==='user_id'?'sub':'sessionId']:expected,
       ...Object.fromEntries(['sessions_revoked','refresh_tokens_revoked','access_tokens_revoked','login_grants_invalidated'].filter(k=>typeof result[k]==='number' && Number.isSafeInteger(result[k]) && Number(result[k])>=0).map(k=>[k,result[k]]))};
   }
@@ -167,14 +214,22 @@ export function mcpAgentAuditSafe(result: unknown): unknown {
 }
 
 /** New-scene access is checked with the same-tenant confidential gateway, no positive cache.
- * Introspection errors, status or malformed replies are authentication failure, never a local JWT fallback. */
-export async function mcpAccessActive(issuer: string, gateway: {clientId:string;clientSecret:string} | undefined, credential: string, doFetch: typeof fetch = fetch): Promise<boolean> {
-  if (!gateway) return false;
+ * Session identity is accepted only from the verified access-issuance ledger at the IdP.
+ * A missing/unusable session identifier is not sufficient for an enrolled Agent.
+ */
+export async function mcpIntrospection(issuer: string, gateway: {clientId:string;clientSecret:string} | undefined, credential: string, doFetch: typeof fetch = fetch): Promise<{active:boolean;sessionId?:string}> {
+  if (!gateway) return {active:false};
   try {
     const body = new URLSearchParams({token:credential});
     const response=await doFetch(issuer.replace(/\/+$/,'')+'/introspect',{method:'POST',redirect:'error',cache:'no-store',
       headers:{authorization:'Basic '+btoa(encodeURIComponent(gateway.clientId)+':'+encodeURIComponent(gateway.clientSecret)),
         'content-type':'application/x-www-form-urlencoded'},body,signal:AbortSignal.timeout(8000)});
-    return response.ok && obj(await response.json()).active===true;
-  } catch { return false; }
+    if (!response.ok) return {active:false};
+    const value=obj(await response.json());
+    if (value.active!==true) return {active:false};
+    return {active:true,...(typeof value.session_id==='string' && KEY.test(value.session_id)?{sessionId:value.session_id}:{})};
+  } catch { return {active:false}; }
+}
+export async function mcpAccessActive(issuer: string, gateway: {clientId:string;clientSecret:string} | undefined, credential: string, doFetch: typeof fetch = fetch): Promise<boolean> {
+  return (await mcpIntrospection(issuer,gateway,credential,doFetch)).active;
 }

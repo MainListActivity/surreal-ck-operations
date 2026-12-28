@@ -18,7 +18,7 @@ import { CompanyError } from '../../src/core-errors.ts';
 import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { isMcpGrantPath } from '../../src/mcp-grants.ts';
-import { mcpAccessActive } from '../../src/mcp-agent-access.ts';
+import { mcpAccessActive, mcpIntrospection, mcpAgentSessionAllowed } from '../../src/mcp-agent-access.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
 import { acceptanceMatrix } from '../../src/dispatcher/acceptance-matrix.ts';
@@ -1360,7 +1360,8 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
       if (!principal.enabled || access.mode !== 'scenario' || access.scenarioScopes.length !== 1 ||
           access.scenarioScopes[0] !== principal.cloudAgent.scope || principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
         return unauthorized(resource);
-      if (!await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
+      const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
+      if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
     } else if (access.mode === 'scenario' && deps.cfg.gateway &&
       !await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
     const server = buildServer({ db, deps, token, nowSeconds, access }, access);
