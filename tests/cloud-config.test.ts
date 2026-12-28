@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { createOwnerHttp } from '../src/runner/owner-http.ts';
+import { installNodeHost } from '../src/host-node.ts';
 import { loadDatabaseConfig } from '../src/config.ts';
 
 // 只检查配置的读取规则，不连库；URL 用本机地址，避开非本地数据库的测试守卫。
@@ -123,6 +125,114 @@ describe('生产只连云端', () => {
       expect(config.cloud).toMatchObject({ idpIssuer: 'https://o.maplayer.top/t/company', runnerClientId: RUNNER_ID });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('本机已登记 tenant-id 回退（仅合成临时服务目录）', () => {
+  const tenant = '234a91fb-1520-43fe-95d6-afdebcc239b2';
+  const explicit = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+  function fixture() {
+    const home = mkdtempSync(join(tmpdir(), 'sck-tenant-config-'));
+    const dir = join(home, 'private/cloud');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    setEnv({ ...cloudEnv, SCK_SERVICE_HOME: home, SCK_COMPANY_DB_ENV: undefined,
+      IDP_TENANT_ID: undefined, NODE_ENV: 'test', IDP_ISSUER: 'https://o.config-fixture.invalid/t/company' });
+    return { home, dir, file: join(dir, 'tenant-id'), cleanup: () => rmSync(home, { recursive: true, force: true }) };
+  }
+
+  test('nonempty environment and existing explicit company-db.env win even if tenant file has unsafe mode', () => {
+    const f = fixture();
+    try {
+      writeFileSync(f.file, tenant, { mode: 0o644 });
+      setEnv({ IDP_TENANT_ID: '  ' + explicit + '  ' });
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBe(explicit);
+      const configFile = join(f.home, 'private/company-db.env');
+      writeFileSync(configFile, 'IDP_TENANT_ID=' + explicit + '\n', { mode: 0o600 });
+      setEnv({ IDP_TENANT_ID: ' ', SCK_COMPANY_DB_ENV: configFile });
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBe(explicit);
+    } finally { f.cleanup(); }
+  });
+
+  test('missing/blank explicit value uses only the fixed 0600 UUID file and trims newline', () => {
+    const f = fixture();
+    try {
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBeUndefined();
+      writeFileSync(f.file, '  ' + tenant + '\n', { mode: 0o600 });
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBe(tenant);
+      setEnv({ IDP_TENANT_ID: '  ' });
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBe(tenant);
+      expect(loadDatabaseConfig().cloud?.idpAdminTokenFile).toBe(join(f.dir, 'idp-admin-token'));
+    } finally { f.cleanup(); }
+  });
+
+  test('empty, malformed, oversized, unsafe permissions, directory and symlink remain unconfigured without breaking loader', () => {
+    const f = fixture();
+    try {
+      for (const entry of ['', 'not-a-tenant-id', 'a'.repeat(129)]) {
+        writeFileSync(f.file, entry, { mode: 0o600 });
+        expect(loadDatabaseConfig().cloud?.idpTenantId).toBeUndefined();
+      }
+      writeFileSync(f.file, tenant, { mode: 0o600 });
+      for (const mode of [0o644, 0o640, 0o400]) {
+        chmodSync(f.file, mode);
+        expect(loadDatabaseConfig().cloud?.idpTenantId).toBeUndefined();
+      }
+      rmSync(f.file);
+      mkdirSync(f.file, { mode: 0o600 });
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBeUndefined();
+      rmSync(f.file, { recursive: true });
+      const other = join(f.dir, 'synthetic-other');
+      writeFileSync(other, tenant, { mode: 0o600 });
+      symlinkSync(other, f.file);
+      expect(loadDatabaseConfig().cloud?.idpTenantId).toBeUndefined();
+      expect(loadDatabaseConfig().cloud?.idpIssuer).toBe('https://o.config-fixture.invalid/t/company');
+    } finally { f.cleanup(); }
+  });
+
+  test('actual sck owner CLI -> host HTTP -> loadDatabaseConfig uses existing 0600 tenant-id and admin file without env duplication', async () => {
+    installNodeHost();
+    const f = fixture();
+    const originalFetch = globalThis.fetch;
+    let server: ReturnType<typeof Bun.serve> | undefined;
+    let calls = 0;
+    try {
+      writeFileSync(f.file, tenant + '\n', { mode: 0o600 });
+      writeFileSync(join(f.dir, 'idp-admin-token'), 'synthetic-admin-config-only', { mode: 0o600 });
+      const config = loadDatabaseConfig();
+      expect(config.cloud?.idpTenantId).toBe(tenant);
+      const fakeDb = {
+        async query(sql: string) { return sql.startsWith('SELECT principals FROM') ? [[{ principals: [] }]] : [[]]; },
+        async select() { return undefined; },
+      };
+      // Existing owner-http production resolver: no mcpAgent dependency injection, no live service.
+      const handler = createOwnerHttp({ home: f.home,
+        company: async () => ({ db: { db: fakeDb, config }, core: {}, opsRepo: '/fixture' }) as never });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        if (req.url !== 'https://o.config-fixture.invalid/admin/tenants/' + tenant + '/sessions') {
+          return new Response('unexpected fixture path', { status: 500 });
+        }
+        calls++;
+        return Response.json({ sessions: [] });
+      }) as typeof fetch;
+      server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: handler });
+      writeFileSync(join(f.home, 'private/service.env'), 'SCK_PREVIEW_PORT=' + server.port + '\n', { mode: 0o600 });
+      const cli = Bun.spawn(['sh', resolve(import.meta.dir, '../scripts/sck.sh'), 'owner', 'mcp.session.list', '{}'], {
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.home, SCK_SERVICE_HOME: f.home },
+        stdout: 'pipe', stderr: 'pipe',
+      });
+      const [out, err, code] = await Promise.all([new Response(cli.stdout).text(), new Response(cli.stderr).text(), cli.exited]);
+      expect(code).toBe(0);
+      expect(JSON.parse(out)).toMatchObject({ sessions: [] });
+      expect(calls).toBe(1);
+      expect((out + err).includes('synthetic-admin-config-only')).toBe(false);
+    } finally {
+      server?.stop(true);
+      globalThis.fetch = originalFetch;
+      f.cleanup();
     }
   });
 });

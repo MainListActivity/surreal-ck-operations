@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { readSecretFile } from './cloud/secret.ts';
 
 export interface DatabaseConfig {
   url: string;
@@ -59,6 +60,22 @@ function readCompanyEnv(): Record<string, string> {
   const home = process.env.SCK_SERVICE_HOME || join(homedir(), 'Library/Application Support/SurrealCKCompany');
   const path = join(home, 'private/company-db.env');
   return existsSync(path) ? readEnvFile(path, true) : {};
+}
+
+/** Existing local enrollment stores the IdP tenant UUID beside its 0600 admin credential.
+ * Missing or insecure identity material must not break unrelated runner startup; the owner command
+ * remains not_configured. Never read a symlink, directory, oversized or non-0600 file, nor echo contents.
+ */
+function optionalTenantIdFile(home: string): string | undefined {
+  const path = join(home, 'private/cloud/tenant-id');
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || stat.size < 1 || stat.size > 128) return undefined;
+    const value = readSecretFile(path);
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function readEnvFile(path: string, required: boolean): Record<string, string> {
@@ -136,6 +153,10 @@ export function loadDatabaseConfig(): DatabaseConfig {
     // 令牌模式不读 root 账号；身份与 secret 位置来自下面这些字段。secret 只在凭证文件里，配置里只有路径。
     const idpIssuer = get('IDP_ISSUER').replace(/\/+$/, '');
     const home = serviceHome();
+    const explicitTenantId = [process.env.IDP_TENANT_ID, company.IDP_TENANT_ID, fromFile.IDP_TENANT_ID]
+      .map(value => value?.trim()).find(value => !!value);
+    // As for company-db.env, a stray test must not load the real service home implicitly.
+    const idpTenantId = explicitTenantId ?? (!testing || process.env.SCK_SERVICE_HOME ? optionalTenantIdFile(home) : undefined);
     return {
       url,
       rootUser: '',
@@ -147,7 +168,7 @@ export function loadDatabaseConfig(): DatabaseConfig {
       ownerSubjects: ownerSubjectsOf(),
       cloud: {
         idpIssuer,
-        idpTenantId: lookup('IDP_TENANT_ID'),
+        idpTenantId,
         idpAdminTokenFile: join(home, 'private/cloud/idp-admin-token'),
         runnerClientId: lookup('RUNNER_CLIENT_ID'),
         runnerClientSecretFile: join(home, 'private/cloud/runner-client-secret'),
