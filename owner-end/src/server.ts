@@ -130,7 +130,7 @@ if (import.meta.main) {
     };
     process.once('SIGTERM', stop);
     process.once('SIGINT', stop);
-    console.log(JSON.stringify({ service: 'owner-api', version, ready: true, mcpRunners: ['verify_auth_ticket', 'cloud_diagnose'] }));
+    console.log(JSON.stringify({ service: 'owner-api', version, ready: true, mcpRunners: ['verify_auth_ticket', 'cloud_diagnose', 'device_verify'] }));
   } catch {
     console.error('owner API 启动失败：请检查业务环境与代理配置');
     process.exitCode = 1;

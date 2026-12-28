@@ -48,8 +48,15 @@ import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 export { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
 import { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
 import { issueRepoAccess, repoAccessAuditSafe } from '../../src/github-repo-access.ts';
+import { REPORT_DOCUMENT_GUIDANCE, resolveReportReference } from '../../src/mcp-report-reference.ts';
 import { issueVerifyAuthTicket, verifyAuthTicketAuditSafe, type VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
 import { runCloudDiagnose, cloudDiagnoseAuditSafe, CLOUD_DIAGNOSE_ACTION_NAMES, type CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import {
+  DEVICE_VERIFY_ACTION_NAMES,
+  deviceVerifyAuditSafe,
+  runDeviceVerify,
+  type DeviceVerifyRunner,
+} from '../../src/mcp-device-verify.ts';
 /** company_ops 每 (task, delivery, tool) 的默认次数上限；任务可用 mcp_budget 覆盖（0=禁止）。 */
 export const MCP_OPS_DEFAULT_BUDGET = 3;
 
@@ -122,6 +129,11 @@ export interface McpDeps {
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   cloudDiagnose?: CloudDiagnoseRunner;
+  /**
+   * v0.13.155：独立场景 device_verify 的受控隔离设备执行端口。
+   * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
+   */
+  deviceVerify?: DeviceVerifyRunner;
 }
 
 /** 本请求的 MCP 受保护资源标识：规范端点 <origin>/api/mcp，薄别名 <origin>/api/mcp/<alias>。 */
@@ -177,9 +189,21 @@ function toolSuccess(value: unknown) {
   };
 }
 
+/** 错误 details 里唯一允许对外投影的脱敏字段：need 列表（修复建议）；其它字段一律不透出。 */
+function toolErrorNeed(error: CompanyError): string[] | undefined {
+  const details = error.details;
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return undefined;
+  const raw = (details as { need?: unknown }).need;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 8) return undefined;
+  if (!raw.every((item) => typeof item === 'string' && item.length > 0 && item.length <= 200)) return undefined;
+  return raw as string[];
+}
+
 function toolError(error: unknown) {
+  const need = error instanceof CompanyError ? toolErrorNeed(error) : undefined;
   const payload = error instanceof CompanyError
     ? { error: { code: error.code, message: clip(redactText(error.message), 200),
+      ...(need ? { need } : {}),
       ...(error instanceof DocsClientError ? { category: error.category, ...(error.field ? { field: error.field } : {}) } : {}) } }
     : { error: { code: 'internal', message: '工具执行失败' } };
   return {
@@ -196,8 +220,14 @@ const invalid = (reason: string): CompanyError => new CompanyError('invalid', re
 class McpToolRefusal extends CompanyError {
   readonly actor: string;
   readonly task?: string;
-  constructor(code: ConstructorParameters<typeof CompanyError>[0], reason: string, actor: string, task?: string) {
-    super(code, reason);
+  constructor(
+    code: ConstructorParameters<typeof CompanyError>[0],
+    reason: string,
+    actor: string,
+    task?: string,
+    details?: unknown,
+  ) {
+    super(code, reason, false, details);
     this.actor = actor;
     this.task = task;
   }
@@ -291,13 +321,14 @@ async function recordMcpOutcome(
   task: TaskRow,
   taskId: string,
   employee: string,
-  outcome: { kind: 'submit' | 'review' | 'block'; text: string; pr?: string; sha?: string; verdict?: string },
+  outcome: { kind: 'submit' | 'review' | 'block'; text: string; pr?: string; sha?: string; verdict?: string; report?: { url: string; sha: string } },
 ): Promise<void> {
   const facts = leaseFacts(task);
   if (!facts) throw new McpToolRefusal('forbidden', '任务租约信息不完整', employee, taskId);
   if (isRecord(task.dot_accept) && task.dot_accept.sub === ctx.token.sub && task.dot_accept.delivery === facts.delivery && task.dot_accept.fence === facts.fence) {
     const v = varsFor(task,taskId,ctx.token.sub,ctx.nowSeconds);
-    const o = {kind:outcome.kind,text:outcome.text,employee,delivery:facts.delivery,fence:facts.fence,sub:ctx.token.sub};
+    const o = {kind:outcome.kind,text:outcome.text,employee,delivery:facts.delivery,fence:facts.fence,sub:ctx.token.sub,
+      ...(outcome.report ? { report: outcome.report } : {})};
     const [written] = await ctx.db.query<[TaskRow[]]>(`UPDATE $task SET mcp_outcome = $o, mcp_outcome.at = time::now()
       WHERE ${LIVE} AND ${ACCEPTED} AND (mcp_outcome = NONE OR mcp_outcome.delivery != $delivery OR mcp_outcome.fence != $fence) RETURN AFTER;`,
       {...v, handle:task.dot_accept.handle,o});
@@ -323,6 +354,7 @@ async function recordMcpOutcome(
         kind: outcome.kind, text: outcome.text,
         ...(outcome.pr ? { pr: outcome.pr } : {}),
         ...(outcome.sha ? { sha: outcome.sha } : {}),
+        ...(outcome.report ? { report: outcome.report } : {}),
         ...(outcome.verdict ? { verdict: outcome.verdict } : {}),
         employee, delivery: facts.delivery, fence: facts.fence, sub: ctx.token.sub,
       },
@@ -426,6 +458,7 @@ async function auditCall(
   const safeResult = entry.command === 'mcp.repo_access' ? repoAccessAuditSafe(entry.result)
     : entry.command === 'mcp.verify_auth_ticket' ? verifyAuthTicketAuditSafe(entry.result)
     : entry.command === 'mcp.cloud_diagnose' ? cloudDiagnoseAuditSafe(entry.result)
+    : entry.command === 'mcp.device_verify' ? deviceVerifyAuditSafe(entry.result)
     : entry.result;
   await audit(ctx.db, {
     actorKind: 'agent',
@@ -984,7 +1017,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       }
       if (outcome.state === 'error') {
         const failure = jobFailure(outcome);
-        throw new McpToolRefusal(failure.code, failure.message, employee, taskId);
+        throw new McpToolRefusal(failure.code, failure.message, employee, taskId, failure.details);
       }
       return { actor: employee, task: taskId, value: outcome.state === 'pending' ? { pending: true, jobId } : outcome.result };
     }),
@@ -1037,8 +1070,9 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
     'task_submit',
     {
       title: '任务交卷（执行阶段）',
-      description: '执行阶段（state=doing）交卷：把结构化结论写到任务上，由持租约的执行端按原收尾流程推进。需任务绑定。summary 20..8000 字符。',
-      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string(), summary: z.string(), pr: z.string().optional(), sha: z.string().optional() }),
+      description: '执行阶段（state=doing）交卷：把结构化结论写到任务上，由持租约的执行端按原收尾流程推进。需任务绑定。summary 20..8000 字符。可选 reportUrl/reportSha 必须成对，指向该项目已批准私有报告仓里的不可变 /blob/<40位commit>/reports/<project>/<YYYY-MM>/<taskId>/report.md；省略两者即旧式交卷。' + REPORT_DOCUMENT_GUIDANCE,
+      inputSchema: z.object({ roundHandle: z.string().uuid().optional(), taskId: z.string(), summary: z.string(), pr: z.string().optional(), sha: z.string().optional(),
+        reportUrl: z.string().optional(), reportSha: z.string().optional() }),
     },
     guard<Record<string, unknown>>(ctx, 'mcp.task_submit', async (args) => {
       const principal = await principalOf(ctx);
@@ -1057,8 +1091,20 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       })();
       const { task, employee } = await boundAndDecided(ctx, principal, taskId, 'mcp_tool.task_submit',args.roundHandle);
       if (task.state !== 'doing') throw new McpToolRefusal('invalid', '复核阶段请用 task_review', employee, taskId);
-      await recordMcpOutcome(ctx, task, taskId, employee, { kind: 'submit', text: summary, pr, sha });
-      return { actor: employee, task: taskId, value: { recorded: true, kind: 'submit' } };
+      // 报告引用在这里解析并收紧一次（不是简单透传）：项目/任务/月份取自服务端事实，
+      // 仓只认既有 github.repo_map 的按项目精确映射；没有已批准仓时明确 not_configured（不猜仓名）。
+      const project = keyOfRecord(task.project);
+      let report: { url: string; sha: string } | undefined;
+      if (project) {
+        const resolved = await resolveReportReference(ctx.db, { reportUrl: args.reportUrl, reportSha: args.reportSha },
+          { project, taskId });
+        report = resolved.provided ? { url: resolved.value.url, sha: resolved.value.sha } : undefined;
+      } else if (args.reportUrl !== undefined || args.reportSha !== undefined) {
+        throw new McpToolRefusal('invalid', '任务没有稳定项目归属，无法接受报告引用', employee, taskId);
+      }
+      await recordMcpOutcome(ctx, task, taskId, employee, { kind: 'submit', text: summary, pr, sha, report });
+      return { actor: employee, task: taskId, value: { recorded: true, kind: 'submit',
+        ...(report ? { report } : {}) } };
     }),
   );
 
@@ -1167,6 +1213,28 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       projects: grant.projects,
       roles: grant.roles,
     }, { runner: ctx.deps.cloudDiagnose });
+    return { actor: `mcp:${ctx.token.sub}`, value };
+  }));
+
+  register('device_verify', {
+    title: '隔离设备客户端真实验证',
+    description: `在当前主体已授权项目内，对服务端固定发布源执行固定设备动作（${DEVICE_VERIFY_ACTION_NAMES.join(' | ')}）：真实下载、安装、启动并用服务端批准的独立合成账号登录验证，随后只清理本轮合成测试物料与安装。目标设备/发布源/版本/摘要全部来自老板批准配置；禁止调用方自报 URL/路径/主机/命令/包名或身份。仅 QA 岗位可用；缺设备代理或安全测试配置时明确 not_configured，仿真不会被当作通过。证据不含截图与秘密。`,
+    inputSchema: z.object({
+      project: z.string().min(1).max(41),
+      action: z.enum([...DEVICE_VERIFY_ACTION_NAMES] as [string, ...string[]]),
+      env: z.string().min(1).max(41).optional(),
+    }).strict(),
+  }, guard<Record<string, unknown>>(ctx, 'mcp.device_verify', async (args) => {
+    const principal = await workPrincipalOf(ctx);
+    const grant = await workGrantOf(ctx);
+    if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+    const value = await runDeviceVerify(args, {
+      subject: ctx.token.sub,
+      enabled: principal.enabled && grant.enabled,
+      projects: grant.projects,
+      roles: grant.roles,
+      db: ctx.db,
+    }, { runner: ctx.deps.deviceVerify });
     return { actor: `mcp:${ctx.token.sub}`, value };
   }));
 

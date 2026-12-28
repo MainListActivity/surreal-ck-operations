@@ -50,6 +50,7 @@ import { CompanyError } from './core-errors.ts';
 import { adjudicationKey, adjudicationText, judgeSelfTest, requiredExecutorSelfTestIds, type ReportFacts } from './self-test.ts';
 import { ADJUDICATION_RETURN_BODY } from './adjudication-sql.ts';
 import { COMMIT_SUBMISSION_REPORT_RECEIPT, RECEIPT_SEGMENT, hasBoundedReceipt, type SubmissionReportReader, type VerifiedSubmissionReport } from './submission-report-registration.ts';
+import { boundReportReferenceOf, resolveReportReference } from './mcp-report-reference.ts';
 import type { SelfTestAdjudication, SelfTestReason, SelfTestVerdict } from './contracts.ts';
 import { hostIO } from './host-io.ts';
 import { parseBrokerConfig } from './ops/config.ts';
@@ -2063,6 +2064,21 @@ export class SurrealCompanyCore implements CompanyCore {
     await this.owner.addDirection({ text: input.text, source, key: `${source}:${input.idempotencyKey}` });
   }
 
+  /**
+   * v0.13.155：正式 submit 前，从本租约代际的 mcp_outcome 里取已校验的报告引用。
+   * 只有 employee × delivery × fence 三项全部吻合才采信（别的交付/旧轮残留一律当作没有）；
+   * 形状之外不做二次信任——批准清单与路径校验已在写结论时由 resolveReportReference 完成。
+   */
+  private async reportReferenceForSubmit(
+    row: TaskRow | undefined,
+    employee: string,
+    proof: LeaseProof,
+  ): Promise<{ url: string; sha: string } | undefined> {
+    if (!row) return undefined;
+    const outcome = (row as unknown as Record<string, unknown>)['mcp_outcome'];
+    return boundReportReferenceOf(outcome, { employee, delivery: proof.deliveryId, fence: proof.fence });
+  }
+
   /** Lease writes answer with their task echoed within the budget (SYS01): the write is already committed, so its echo never fails it. */
   private async transition(
     credential: Credential, proof: LeaseProof, action: 'heartbeat' | 'checkpoint' | 'submit' | 'accept' | 'return' | 'block',
@@ -2080,6 +2096,14 @@ export class SurrealCompanyCore implements CompanyCore {
       throw new CompanyError('invalid', 'Invalid lease proof');
     }
     if (evidence) requireText(evidence.text, 'evidence', 20, 30000);
+    // v0.13.155：submit 只认本租约代际 mcp_outcome 里已校验的报告引用；把它并入证据后再算幂等摘要，
+    // 使「同一交付、不同引用」成为两次不同的写。无引用即旧式交卷，完全兼容。
+    let submitReport: { url: string; sha: string } | undefined;
+    if (action === 'submit') {
+      const row = await this.db.select<TaskRow>(id('task', proof.taskId));
+      submitReport = await this.reportReferenceForSubmit(row, actor.employeeId, proof);
+      if (submitReport && evidence) evidence = { ...evidence, report: submitReport };
+    }
     const idem = evidence ? this.idemId(actor.employeeId, action, evidence.idempotencyKey) : undefined;
     const digest = evidence ? HASH(JSON.stringify({ proof, evidence, to })) : undefined;
     if (idem && digest) {
@@ -2252,6 +2276,8 @@ export class SurrealCompanyCore implements CompanyCore {
     const reportBinding = this.submissionReportReader
       ? ", report_binding: IF $submit THEN (IF $has_report_receipt THEN 'bound' ELSE 'unbound' END) ELSE NONE END"
       : '';
+    // v0.13.155：报告引用随正式 submit 的审计行持久化（只写本次已校验的 url/sha；其它动作一律不写）。
+    const reportReferenceWrite = `, report_reference: IF $submit THEN ($report_ref ?? NONE) ELSE NONE END`;
     const query = `BEGIN;
       LET $now = time::unix(time::now());
       LET $who = SELECT * FROM ONLY $actor;
@@ -2292,7 +2318,7 @@ export class SurrealCompanyCore implements CompanyCore {
       IF $t.dispatch_attempt != NONE AND !$heartbeat AND !$checkpoint {
         LET $attempt = SELECT * FROM ONLY $t.dispatch_attempt;
         IF $attempt.state != 'pending' OR $attempt.employee != $employee OR $attempt.delivery != $delivery OR $attempt.fence != $fence OR $who.dispatch_attempt != $t.dispatch_attempt { THROW 'dispatch result conflict' };
-        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $t.version + 1, at: time::now(), delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END${reportBinding} };
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $t.version + 1, at: time::now(), delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END${reportBinding}${reportReferenceWrite} };
         UPDATE ONLY $t.dispatch_attempt SET result_confirmed = true,
           result_action = $action, result_version = $t.version, result_audit = $audit, result_at = time::now();
       };
@@ -2338,7 +2364,7 @@ export class SurrealCompanyCore implements CompanyCore {
         };
       };
       IF !$heartbeat AND ($t.dispatch_attempt = NONE OR $checkpoint) {
-        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $next.version, at: time::now(), recovery_reason: $recovery_reason, delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END${reportBinding} };
+        CREATE ONLY $audit CONTENT { task: $task, actor: $actor, action: $action, evidence: $evidence, version: $next.version, at: time::now(), recovery_reason: $recovery_reason, delivery: $delivery, phase: IF $t.state = 'review' THEN 'review' ELSE 'execute' END${reportBinding}${reportReferenceWrite} };
       };
       ${this.submissionReportReader ? COMMIT_SUBMISSION_REPORT_RECEIPT : ''}
       ${idem ? 'CREATE ONLY $idem CONTENT { at: time::now(), payload_digest: $digest, result: $next };' : ''}
@@ -2355,6 +2381,7 @@ export class SurrealCompanyCore implements CompanyCore {
         has_head: acceptance?.head !== undefined, has_environment: acceptance?.environment !== undefined,
         human_evidence: acceptance?.human ?? [],
         audit: auditId, idem, digest,
+        report_ref: submitReport ?? null,
         ...(this.submissionReportReader ? {
           has_report_receipt: !!reportReceipt, receipt: reportReceipt ? id('submission_report_receipt', randomUUID()) : null,
           receipt_project: reportReceipt?.project ?? null, report_sha256: reportReceipt?.verified.reportSha256 ?? null,

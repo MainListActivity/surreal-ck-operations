@@ -11,9 +11,11 @@ import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
 import {
   MCP_CLOUD_DIAGNOSE_JOB,
+  MCP_DEVICE_VERIFY_JOB,
   MCP_VERIFY_AUTH_JOB,
   mcpBoundAuthAlive,
   parseMcpCloudDiagnoseJobInput,
+  parseMcpDeviceVerifyJobInput,
   parseMcpVerifyAuthJobInput,
   type McpBoundAuth,
 } from './mcp-bound-jobs.ts';
@@ -21,12 +23,24 @@ import { MCP_GRANT_SUBJECT_PREFIX, mcpGrantStatusOf, mcpGrantsOf } from './mcp-g
 import { mcpPrincipalsOf } from './mcp-principals.ts';
 import { sealMcpTicket } from './mcp-ticket-seal.ts';
 import { verifyAuthConfigOf } from './mcp-verify-auth-ticket.ts';
+import {
+  DEVICE_VERIFY_ACTION_NAMES,
+  deviceVerifyConfigOf,
+  deviceVerifyEvidenceSafe,
+  type DeviceVerifyRelease,
+  type DeviceVerifyRunner,
+} from './mcp-device-verify.ts';
 import type { OpsBroker } from './ops/broker.ts';
 import { clip, redactText } from './ops/redact.ts';
 
 export interface McpBoundExecDeps {
   db: Surreal;
   ops: Pick<OpsBroker, 'mcpBoundCall'>;
+  /**
+   * v0.13.155：受控隔离设备代理。未注入即如实 not_configured；
+   * 实现必须真实下载/安装/启动/登录并回传实测版本与摘要，不得仿真或伪造。
+   */
+  device?: DeviceVerifyRunner['run'];
   now?: () => number;
 }
 
@@ -141,6 +155,76 @@ export async function executeMcpBoundJob(
         ? (summary as { summary: unknown }).summary
         : summary,
       status: 'ok' as const,
+    };
+  }
+  if (command === MCP_DEVICE_VERIFY_JOB) {
+    const job = parseMcpDeviceVerifyJobInput(input);
+    const { role } = await assertMcpBoundStillAuthorized(deps.db, job, job.project, now);
+    // 发布源/摘要/隔离设备一律执行端重读，不信任作业入队时的快照（防止中途被改）。
+    const config = await deviceVerifyConfigOf(deps.db);
+    const mapping = config.projects[job.project];
+    if (!mapping) {
+      fail('not_configured', '项目设备验证配置已变更或缺失', {
+        need: ['mcp.device_verify.set'],
+        project: job.project,
+      });
+    }
+    if (mapping.env && job.env && mapping.env !== job.env) {
+      fail('forbidden', '请求环境与项目设备验证配置不一致');
+    }
+    if (!deps.device) {
+      fail('not_configured', '当前执行端未接入受控隔离设备代理，无法真实执行设备验证', {
+        need: ['device_agent', 'OpsBroker.deviceVerify'],
+        project: job.project,
+        action: job.action,
+      });
+    }
+    let issued: Awaited<ReturnType<NonNullable<McpBoundExecDeps['device']>>>;
+    try {
+      issued = await deps.device({
+        project: job.project,
+        env: job.env ?? mapping.env,
+        action: job.action,
+        release: mapping.release,
+        device: mapping.device,
+        subject: job.subject,
+        roles: job.roles,
+      });
+    } catch (error) {
+      if (error instanceof CompanyError
+        && (error.code === 'not_configured' || error.code === 'forbidden' || error.code === 'invalid')) throw error;
+      fail('upstream_error', `设备验证执行端不可用：${clip(redactText(String((error as Error)?.message ?? error)), 200)}`, {
+        action: job.action,
+        project: job.project,
+      });
+    }
+    // 交付前再核：真实设备动作已发生后撤销/过期也不得把证据当作本轮有效。
+    await assertMcpBoundStillAuthorized(deps.db, job, job.project, deps.now?.() ?? Date.now());
+    if (!issued || typeof issued !== 'object' || Array.isArray(issued)) {
+      fail('upstream_error', '设备验证结果形态异常');
+    }
+    const row = issued as { env?: unknown; status?: unknown; evidence?: unknown };
+    // 实测与服务端固定发布源一致才允许 verified；否则如实 pending（不伪造通过）。
+    const evidence = deviceVerifyEvidenceSafe(row.evidence);
+    const status = row.status === 'verified'
+      && evidence.observedVersion === mapping.release.version
+      && evidence.observedSha256 === mapping.release.sha256
+      ? ('verified' as const)
+      : (row.status === 'pending' || row.status === 'unknown' ? row.status : 'pending');
+    return {
+      env: typeof row.env === 'string' && row.env ? row.env : (job.env ?? mapping.env ?? 'production'),
+      status,
+      evidence,
+      observed: {
+        version: evidence.observedVersion ?? null,
+        sha256: evidence.observedSha256 ?? null,
+        expectedVersion: mapping.release.version,
+        expectedSha256: mapping.release.sha256,
+      },
+      action: job.action,
+      actions: [...DEVICE_VERIFY_ACTION_NAMES],
+      release: { version: mapping.release.version, sha256: mapping.release.sha256 } as DeviceVerifyRelease,
+      device: { deviceId: mapping.device.deviceId, isolation: 'dedicated_test' as const },
     };
   }
   fail('invalid', `未知 MCP 绑定命令 ${clip(redactText(command), 80)}`);

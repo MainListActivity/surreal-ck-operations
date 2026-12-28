@@ -6,6 +6,7 @@ import { ACCEPTANCE_CRITERIA_VERSION, baselineAcceptanceCriteria } from './accep
 import { isoDateTimeOf } from './iso-time.ts';
 import { summarizeCoordinationWork, type CoordinationWorkforce } from './coordination-workforce.ts';
 import { coordinationDecisionsOf, redactProjectionText } from './coordination-decisions.ts';
+import { reportReferenceViewOf } from './mcp-report-reference.ts';
 export { coordinationDecisionsOf, type CoordinationDecision, type CoordinationDecisionSourceKind } from './coordination-decisions.ts';
 import {
   COORDINATION_PINNED_MODELS, isCoordinationPinnedModel, type CoordinationPinnedModel,
@@ -1011,7 +1012,8 @@ export class CoordinationDesk {
       Array<Record<string, unknown>>, Array<Record<string, unknown>>, Array<Record<string, unknown>>,
       Array<Record<string, unknown>>
     ]>(`
-      SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence
+      SELECT id, action, actor, version, at, string::slice(evidence ?? '', 0, 4000) AS evidence,
+        report_reference
         FROM audit WHERE task = $task AND action IN ['submit', 'checkpoint', 'block'] ORDER BY at DESC LIMIT 20;
       SELECT id, ac_id, kind, sha, environment, attempt, evidence_type, source, verified, verifier, actor, at,
         criteria_version, task_version, digest
@@ -1057,9 +1059,13 @@ export class CoordinationDesk {
       },
       reports: (reports ?? []).map((item) => {
         const body = textOf(item.evidence);
+        // v0.13.155：报告引用只投影已校验的 url/sha（reportReferenceViewOf 对任意形状 fail-closed）；
+        // 只在本次 submit/审计行真的带引用时出现，旧交卷没有该字段。
+        const report = reportReferenceViewOf(item.report_reference);
         return { id: recordText(item.id), action: String(item.action ?? ''), actor: keyOf(item.actor) ?? '',
           version: typeof item.version === 'number' ? item.version : null, at: isoOf(item.at),
-          ...(body === undefined ? {} : { text: body }) };
+          ...(body === undefined ? {} : { text: body }),
+          ...(report ? { report } : {}) };
       }),
       evidence: (evidence ?? []).map((item) => ({
         id: recordText(item.id), acId: String(item.ac_id ?? ''), kind: String(item.kind ?? ''), sha: String(item.sha ?? ''),

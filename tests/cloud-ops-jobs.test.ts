@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { RecordId, type Surreal } from 'surrealdb';
-import { OpsJobRunner, storeResult, type OpsJobDeps, type OpsJobState } from '../src/cloud/ops-jobs.ts';
+import { CompanyError } from '../src/core-errors.ts';
+import { OpsJobRunner, failure, storeResult, type OpsJobDeps, type OpsJobState } from '../src/cloud/ops-jobs.ts';
 
 // ---- 最小假库：只模拟执行器用到的三类语句，条件与真实 SQL 一致 ----
 type Row = {
@@ -183,6 +184,39 @@ describe('作业字段形状（058）', () => {
     }));
     await runner.drain();
     expect(find(rows, 'str_err').error).toBe('no_lease: boom');
+  });
+
+  test('带 details.need 的失败把脱敏 need 以行尾后缀编码进 error 字符串（AC-H1）', async () => {
+    const rows = [job('need_err', 'ops_info')];
+    const runner = new OpsJobRunner(deps({
+      db: fakeDb(rows).db,
+      opsCall: async () => {
+        throw new CompanyError('not_configured', 'project sck_company has no healthUrl for cloud_diagnose health', false, {
+          need: ['project_env.health_url（显式健康 JSON 端点）'],
+          project: 'sck_company',
+          urlPresentWithoutHealthUrl: true,
+        });
+      },
+    }));
+    await runner.drain();
+    const error = String(find(rows, 'need_err').error);
+    expect(error.startsWith('not_configured: project sck_company has no healthUrl')).toBe(true);
+    expect(error).toContain('\nneed: ["project_env.health_url（显式健康 JSON 端点）"]');
+    // 只保留 need，不把其它 details（project / urlPresent…）带过边界。
+    expect(error).not.toContain('urlPresentWithoutHealthUrl');
+    expect(error).not.toContain('sck_company"');
+  });
+
+  test('failure() 对 details.need 脱敏并截断，非字符串项被丢弃', () => {
+    const text = failure(new CompanyError('not_configured', '缺配置', false, {
+      need: ['Bearer abc.def-ghi', 123 as unknown as string, 'x'.repeat(400)],
+    }));
+    expect(text.startsWith('not_configured: 缺配置\nneed: [')).toBe(true);
+    expect(text).not.toContain('abc.def-ghi');
+    expect(text.length).toBeLessThanOrEqual(500);
+    const encoded = JSON.parse(text.slice(text.indexOf('\nneed: ') + 7)) as string[];
+    expect(encoded).toHaveLength(2);
+    expect(encoded[1]!.length).toBeLessThanOrEqual(200);
   });
 
   test('error 中的 Bearer 令牌、URL 凭证与 sk- 密钥均被脱敏，整体不超过 500 字符', async () => {

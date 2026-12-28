@@ -7,6 +7,11 @@
  */
 import { CompanyError } from './core-errors.ts';
 import { CLOUD_DIAGNOSE_ACTIONS, cloudDiagnoseAuditSafe, type CloudDiagnoseAction } from './mcp-cloud-diagnose.ts';
+import {
+  DEVICE_VERIFY_ACTIONS,
+  deviceVerifyAuditSafe,
+  type DeviceVerifyAction,
+} from './mcp-device-verify.ts';
 import { mcpTicketDeliverySealOf, type McpTicketDeliverySeal } from './mcp-ticket-seal.ts';
 import { SYNTHETIC_ALIAS_PREFIX, verifyAuthTicketAuditSafe } from './mcp-verify-auth-ticket.ts';
 import { ROLES, type Role } from './contracts.ts';
@@ -14,8 +19,12 @@ import { ROLES, type Role } from './contracts.ts';
 /** 执行端认领的固定命令名（非 ops_*，不要求员工任务租约）。 */
 export const MCP_VERIFY_AUTH_JOB = 'mcp.verify_auth.issue';
 export const MCP_CLOUD_DIAGNOSE_JOB = 'mcp.cloud_diagnose.run';
+/** v0.13.155：隔离设备验证（下载/安装/启动/synthetic-登录验证/清理）经既有绑定作业通道交给执行端。 */
+export const MCP_DEVICE_VERIFY_JOB = 'mcp.device_verify.run';
 
-export const MCP_BOUND_JOB_COMMANDS = [MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB] as const;
+export const MCP_BOUND_JOB_COMMANDS = [
+  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB,
+] as const;
 export type McpBoundJobCommand = (typeof MCP_BOUND_JOB_COMMANDS)[number];
 
 /** verify_auth / diagnose 允许复用的 ops 工具白名单。 */
@@ -165,6 +174,35 @@ export function parseMcpCloudDiagnoseJobInput(raw: unknown): McpCloudDiagnoseJob
   };
 }
 
+/**
+ * v0.13.155 device_verify 作业 input：动作与环境由服务端在已核验授权下绑定；
+ * 发布源/摘要/隔离设备由执行端从 company_meta:device_verify_config 重读，不接受调用方带来。
+ */
+export interface McpDeviceVerifyJobInput extends McpBoundAuth {
+  project: string;
+  action: DeviceVerifyAction;
+  env?: string;
+}
+
+/** 解析并收紧 device_verify 作业 input；拒绝未知键与任意目标/命令/身份。 */
+export function parseMcpDeviceVerifyJobInput(raw: unknown): McpDeviceVerifyJobInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('invalid', 'input 必须是对象');
+  const row = raw as Record<string, unknown>;
+  const allowed = new Set(['subject', 'projects', 'roles', 'expiresAt', 'project', 'action', 'env']);
+  for (const key of Object.keys(row)) {
+    if (!allowed.has(key)) fail('invalid', `禁止参数 ${key}`);
+  }
+  const auth = boundAuthOf(row);
+  const project = projectIdOf(row.project);
+  if (!auth.projects.includes(project)) fail('forbidden', '项目不在作业绑定授权范围内');
+  if (typeof row.action !== 'string' || !(row.action in DEVICE_VERIFY_ACTIONS)) {
+    fail('invalid', 'action 不在固定设备验证名单');
+  }
+  const action = row.action as DeviceVerifyAction;
+  const env = row.env === undefined ? undefined : projectIdOf(row.env, 'env');
+  return { ...auth, project, action, ...(env ? { env } : {}) };
+}
+
 export function isMcpBoundJobCommand(command: string): command is McpBoundJobCommand {
   return (MCP_BOUND_JOB_COMMANDS as readonly string[]).includes(command);
 }
@@ -179,5 +217,6 @@ export function mcpBoundAuthAlive(auth: McpBoundAuth, now = Date.now()): boolean
 export function mcpBoundJobResultAuditSafe(command: string, value: unknown): unknown {
   if (command === MCP_VERIFY_AUTH_JOB) return verifyAuthTicketAuditSafe(value);
   if (command === MCP_CLOUD_DIAGNOSE_JOB) return cloudDiagnoseAuditSafe(value);
+  if (command === MCP_DEVICE_VERIFY_JOB) return deviceVerifyAuditSafe(value);
   return value;
 }

@@ -133,7 +133,7 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
 
     const both = resolveMcpAccess(['product.iterate', 'product.ops'], '/api/mcp');
     expect([...both.allowedTools!].sort()).toEqual([
-      'cloud_diagnose', 'company_job', 'company_landscape', 'docs_get', 'docs_search',
+      'cloud_diagnose', 'company_job', 'company_landscape', 'device_verify', 'docs_get', 'docs_search',
       'task_context', 'task_current', 'verify_auth_ticket', 'work_next',
     ]);
     expect(both.allowedTools!.has('repo_access')).toBe(false);
@@ -217,7 +217,7 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(toolNames((await rpcCall('/api/mcp', ops, 'tools/list', undefined, store)).body))
       .toEqual(withoutDocs('product.ops'));
     expect(toolNames((await rpcCall('/api/mcp', combined, 'tools/list', undefined, store)).body))
-      .toEqual(['cloud_diagnose', 'company_job', 'company_landscape', 'task_context', 'task_current', 'verify_auth_ticket', 'work_next']);
+      .toEqual(['cloud_diagnose', 'company_job', 'company_landscape', 'device_verify', 'task_context', 'task_current', 'verify_auth_ticket', 'work_next']);
     // 别名同样裁剪默认场景，且不并集（别名使用各自精确 audience）。
     expect(toolNames((await rpcCall('/api/mcp/product-dev',
       await token('product.iterate', `${ORIGIN}/api/mcp/product-dev`), 'tools/list', undefined, store)).body))

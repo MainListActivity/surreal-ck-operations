@@ -174,8 +174,11 @@ function parseJob(value: unknown, id: string): JobView {
   return view as JobView;
 }
 
-/** 执行端把失败写成 `${code}: ${message}` 一句话（src/cloud/ops-jobs.ts 的 failure）。 */
-const JOB_FAILURE = /^([A-Za-z_][A-Za-z0-9_]*): ([\s\S]*)$/;
+/**
+ * 执行端把失败写成 `${code}: ${message}`（src/cloud/ops-jobs.ts 的 failure）；
+ * 带修复建议时行尾再挂机器可读的 `\nneed: [...]` 后缀（本机网关客户端只取正文，剥离后缀）。
+ */
+const JOB_FAILURE = /^([A-Za-z_][A-Za-z0-9_]*): ([\s\S]*?)(?:\nneed: \[[\s\S]*\])?$/;
 
 /**
  * 还原作业失败的类别与说明。码在公司错误码之内则原样保留；不认识的码按上游失败，说明保留。
