@@ -138,6 +138,10 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
         ? ((error as { fallbackAttempted?: boolean }).fallbackAttempted ? 'backup' : 'primary') : '';
       const reason = `${stage}${lane ? "/" + lane : ""}: ${error instanceof CompanyError ? `${error.code} ${error.message}` : error instanceof SyntaxError ? 'invalid_json' : stage === 'persist' || stage === 'load' ? 'database_error' : 'error'}`.slice(0, 300);
       const previous = prior.get(String(row.id.id))?.attempts ?? 0;
+      // A successful retry clears the row error. Keep a bounded, content-free journal event per model refusal.
+      if (lane && error instanceof CompanyError && error.code === 'upstream_error' && error.message === '译文服务返回 403') {
+        console.warn('turn_analysis: model_forbidden', JSON.stringify({ lane, status: 403, attempt: previous + 1 }));
+      }
       const params = { rid, source: row.id, task: row.task, action: row.action, hash, error: reason,
         elapsed: Date.now() - started, previous, nextAttempt: previous + 1 };
       // 仅重试诊断写入。第一次已提交但响应丢失时，条件阻止再计数及覆盖更新的结果。
