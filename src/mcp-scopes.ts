@@ -57,16 +57,14 @@ export function mcpResourceBinding(resource: string, origin?: string): { path: s
 
 /**
  * 受保护资源元数据地址：
- * - 规范端点沿用既有契约 `${origin}/api/mcp/.well-known/oauth-protected-resource`（保持原样）；
- * - 别名按 RFC 9728 路径插入标准 `${origin}/.well-known/oauth-protected-resource/api/mcp/<alias>`。
+ * - 规范端点和三别名均使用 RFC 9728 路径插入标准地址。
+ * - 既有规范端点嵌套地址继续可读，但不再由挑战头宣告。
  */
 export function mcpMetadataUrlOf(resource: string): string {
   const binding = mcpResourceBinding(resource);
   if (!binding) throw new Error('不是受支持的 MCP 资源标识');
   const origin = new URL(resource).origin;
-  return binding.pathScope === undefined
-    ? `${origin}/api/mcp/.well-known/oauth-protected-resource`
-    : `${origin}/.well-known/oauth-protected-resource${binding.path}`;
+  return `${origin}/.well-known/oauth-protected-resource${binding.path}`;
 }
 
 /** 所有三个场景都有的只读核心工具（work_next 为 v0.13.147 唯一新增工具）。 */

@@ -6,15 +6,15 @@
 
 | 路径 | 资源标识（`resource` / 令牌精确 `aud`） | `scopes_supported` | `WWW-Authenticate` 的 `resource_metadata` |
 |---|---|---|---|
-| `/api/mcp`（规范端点） | `<origin>/api/mcp` | `["openid", "company.work"]`（与 v0.13.147 相同） | `<origin>/api/mcp/.well-known/oauth-protected-resource`（既有契约，保持原样） |
+| `/api/mcp`（规范端点） | `<origin>/api/mcp` | `["openid", "company.work"]`（与 v0.13.147 相同） | `<origin>/.well-known/oauth-protected-resource/api/mcp`（标准路径） |
 | `/api/mcp/self-upgrade` | `<origin>/api/mcp/self-upgrade` | `["company.self_upgrade"]`（精确单值） | `<origin>/.well-known/oauth-protected-resource/api/mcp/self-upgrade` |
 | `/api/mcp/product-dev` | `<origin>/api/mcp/product-dev` | `["product.iterate"]`（精确单值） | `<origin>/.well-known/oauth-protected-resource/api/mcp/product-dev` |
 | `/api/mcp/product-ops` | `<origin>/api/mcp/product-ops` | `["product.ops"]`（精确单值） | `<origin>/.well-known/oauth-protected-resource/api/mcp/product-ops` |
 
 - 三个别名按 RFC 9728 路径插入标准公开 metadata：`GET /.well-known/oauth-protected-resource/api/mcp/<alias>` 返回 200 JSON：
   `{ resource, issuer, authorization_servers: [IDP_ISSUER], scopes_supported: [单值场景 scope], bearer_methods_supported: ["header"] }`。`issuer` 与 `authorization_servers[0]` 均取部署配置 `IDP_ISSUER`，与真实 IdP 一致。
-- 规范端点同时保留既有 `/api/mcp/.well-known/oauth-protected-resource`，并新增标准路径 `/.well-known/oauth-protected-resource/api/mcp`；两者返回同一份既有 JSON（字段与值保持不变）。兼容嵌套写法 `/api/mcp/<alias>/.well-known/oauth-protected-resource` 也可达，但不在挑战头中宣告。
-- 边缘与云端入口（`owner-end/src/edge.ts`、`server.ts`、`wrangler.jsonc`、`worker.ts`）只额外放行 `/.well-known/oauth-protected-resource` 及其子路径；其它静态路径行为不变。
+- 规范端点标准路径 `/.well-known/oauth-protected-resource/api/mcp`、既有 `/api/mcp/.well-known/oauth-protected-resource` 和根 `/.well-known/oauth-protected-resource` 均返回同一份既有 JSON（字段与值保持不变）。兼容嵌套写法 `/api/mcp/<alias>/.well-known/oauth-protected-resource` 也可达，但不在挑战头中宣告。
+- 边缘与云端入口（`owner-end/src/edge.ts`、`server.ts`、`wrangler.jsonc`、`worker.ts`）保证未命中的 `/.well-known/*` 返回 JSON 404，不落入 SPA；其它静态路径行为不变。
 - 令牌 `aud` 精确匹配：规范端点只接受单值字符串 `aud=<origin>/api/mcp`；别名只接受单值字符串 `aud=<origin>/api/mcp/<alias>`。不接受数组/多受众，不接受规范 aud 令牌调用别名，也不接受别名 aud 令牌调用规范端点（均 401，挑战头指向当前资源的 metadata URI）。
 - 别名仍要求令牌自身携带对应场景 scope，否则 403（`WWW-Authenticate: Bearer error="insufficient_scope", scope="<required>", resource_metadata="<alias metadata>"`）。旧 `company.work` 令牌不能从别名获得新 scope；场景令牌在规范端点仍按 v0.13.147 的交集规则裁剪工具。
 - 存量 token `aud` / 授权与既有 `company.work` 工具清单（18 项，含 `task_accept` 与 `coordination_*`，不含 `work_next`）保持原样；不强制重新授权。**相对 v0.13.147 的变化**：v0.13.147 的三个别名曾共享规范 aud；v0.13.148 起别名是独立资源，别名请求必须使用该别名的精确 aud。

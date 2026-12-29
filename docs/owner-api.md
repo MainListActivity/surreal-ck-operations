@@ -186,6 +186,6 @@
 
 ## MCP OAuth resource discovery 与一次授权回执（v0.13.148）
 
-- 三个别名各自宣告独立受保护资源与 RFC 9728 metadata（`/.well-known/oauth-protected-resource/api/mcp/<alias>`，`scopes_supported` 精确单值），未鉴权 401 的 `WWW-Authenticate` 指向对应 metadata；令牌 `aud` 精确匹配本资源单值（规范端点仍是 `<origin>/api/mcp`，别名是 `<origin>/api/mcp/<alias>`），不接受多受众或跨资源令牌。规范端点既有 metadata 与 `company.work` 工具清单、存量令牌保持原样。
+- 三个别名各自宣告独立受保护资源与 RFC 9728 metadata（`/.well-known/oauth-protected-resource/api/mcp/<alias>`，`scopes_supported` 精确单值），未鉴权 401 的 `WWW-Authenticate` 指向对应 metadata；令牌 `aud` 精确匹配本资源单值（规范端点仍是 `<origin>/api/mcp`，别名是 `<origin>/api/mcp/<alias>`），不接受多受众或跨资源令牌。规范端点 401 宣告标准 metadata 地址 `/.well-known/oauth-protected-resource/api/mcp`，旧嵌套及根地址继续返回原内容；未命中的 `/.well-known/*` 返回 JSON 404。`company.work` 工具清单、存量令牌保持原样。
 - `POST /api/mcp/authorization` 接受现有访问令牌 + 同一可信发行方签名的项目授权回执（`receipt_type=company.mcp.authorization.v1`，绑定 `iss/aud/sub/client_id/scope/exp/nbf/jti/approved_by/approval_ref` 与显式 `providers/projects/tasks/roles/codeProjects?`），以既有 `company_meta` 原子事务登记主体与 grant；无回执返回 202 `pending` 且不写入；已停用/撤销主体或 grant 硬锁优先，既有启用登记不覆盖、不扩大，回执重放/并发/跨主体/跨 client/过期/假签名一律拒绝。不新增工具、表或迁移（沿用 schema 078），不自动赋 owner/admin/codeProjects 或额外运维写权。
 - 完整合同、外部 `ma-auth`/`ma_hono` 已确认事实、拟新增最小配置与待确认项见 [docs/mcp-oauth-authorization.md](mcp-oauth-authorization.md)。外部配置与真实新 scope/回执签发未做，明确待验；本仓验证入口：`RUN_COORDINATION_FORK_TESTS=1 bun test owner-end/tests/mcp-scopes.fork.test.ts owner-end/tests/mcp-authorization.fork.test.ts`，单测 `cd owner-end && bun test tests/mcp-scopes.test.ts tests/mcp-authorization.test.ts tests/company-mcp.test.ts`。

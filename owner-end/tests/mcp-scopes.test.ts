@@ -250,7 +250,7 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     }
   });
 
-  test('实际 HTTP 路由：三个别名 discovery 401 与标准 metadata URI 可达；规范端点保持原样', async () => {
+  test('实际 HTTP 路由：三个别名 discovery 原样；规范端点标准 401 头与兼容 metadata URI 可达', async () => {
     const env = testEnvForWorker() as never;
     const aliases: Array<[string, string]> = [
       ['/api/mcp/self-upgrade', 'company.self_upgrade'],
@@ -260,7 +260,7 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     const canonicalResponse = await worker.fetch(new Request(`${ORIGIN}/api/mcp`, { method: 'POST' }), env);
     expect(canonicalResponse.status).toBe(401);
     expect(canonicalResponse.headers.get('www-authenticate'))
-      .toContain(`resource_metadata="${ORIGIN}/api/mcp/.well-known/oauth-protected-resource"`);
+      .toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/mcp"`);
     const canonicalMetadata = await worker.fetch(new Request(`${ORIGIN}/api/mcp/.well-known/oauth-protected-resource`), env);
     expect(canonicalMetadata.status).toBe(200);
     expect(await canonicalMetadata.json()).toEqual({
@@ -273,6 +273,10 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     expect(standardCanonical.status).toBe(200);
     expect(await standardCanonical.json()).toEqual(await (await worker.fetch(
       new Request(`${ORIGIN}/api/mcp/.well-known/oauth-protected-resource`), env)).json());
+
+    const rootCanonical = await worker.fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource`), env);
+    expect(rootCanonical.status).toBe(200);
+    expect(await rootCanonical.json()).toEqual(await (await worker.fetch(new Request(`${ORIGIN}/api/mcp/.well-known/oauth-protected-resource`), env)).json());
 
     for (const [path, scope] of aliases) {
       const response = await worker.fetch(new Request(`${ORIGIN}${path}`, { method: 'POST' }), env);
@@ -296,8 +300,12 @@ describe('v0.13.147 Scope → 工具清单矩阵与解析规则', () => {
     }
     const missing = await worker.fetch(new Request(`${ORIGIN}/api/mcp/not-an-alias`, { method: 'POST' }), env);
     expect(missing.status).toBe(404);
-    const unknownMetadata = await worker.fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/api/mcp/not-an-alias`), env);
-    expect(unknownMetadata.status).toBe(404);
+    for (const path of ['/.well-known/oauth-protected-resource/api/mcp/not-an-alias', '/.well-known/oauth-authorization-server', '/.well-known/other']) {
+      const unknownMetadata = await worker.fetch(new Request(`${ORIGIN}${path}`, { headers: { accept: 'text/html' } }), env);
+      expect(unknownMetadata.status).toBe(404);
+      expect(unknownMetadata.headers.get('content-type')).toContain('application/json');
+      expect(await unknownMetadata.json()).toEqual({ error: 'Not Found' });
+    }
   });
 });
 

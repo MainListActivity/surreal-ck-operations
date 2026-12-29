@@ -10,6 +10,7 @@ import { installMcpRunners } from './mcp-runner-host.ts';
 import { readReportStore } from './r2-report-host.ts';
 import { sessionsOf } from './db.ts';
 import worker from './worker.ts';
+import { isWellKnownPath, isResourceMetadataPath, missingWellKnown } from './well-known.ts';
 
 export { readServerEnvironment } from './server-env.ts';
 
@@ -60,8 +61,9 @@ export function createOwnerServer(options: OwnerServerOptions) {
           sha: options.env.OWNER_RELEASE_SHA ?? null,
         });
       const api = incoming.pathname === '/api' || incoming.pathname.startsWith('/api/');
-      const oauthMetadata = incoming.pathname === '/.well-known/oauth-protected-resource' ||
-        incoming.pathname.startsWith('/.well-known/oauth-protected-resource/');
+      const oauthMetadata = isResourceMetadataPath(incoming.pathname);
+      if (isWellKnownPath(incoming.pathname) && (!oauthMetadata || !['GET', 'HEAD'].includes(request.method)))
+        return missingWellKnown();
       if (!api && !oauthMetadata)
         return reply(404, { error: 'Not Found' });
       // 对固定长度摘要恒时比较；不按输入密钥长度提前返回，也不将密钥送入业务处理器。

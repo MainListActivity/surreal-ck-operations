@@ -260,7 +260,7 @@ afterAll(async () => {
 run('AC-D1 三别名 discovery：401 挑战头、标准 metadata URI 可达、精确单值 scope、规范端点与旧令牌兼容', async () => {
   const canonical = await fetch(`${origin}/api/mcp`, { method: 'POST' });
   expect(canonical.status).toBe(401);
-  expect(canonical.headers.get('www-authenticate')).toContain(`resource_metadata="${origin}/api/mcp/.well-known/oauth-protected-resource"`);
+  expect(canonical.headers.get('www-authenticate')).toContain(`resource_metadata="${origin}/.well-known/oauth-protected-resource/api/mcp"`);
   const canonicalMetadata = await fetch(`${origin}/api/mcp/.well-known/oauth-protected-resource`);
   expect(canonicalMetadata.status).toBe(200);
   expect(await canonicalMetadata.json()).toEqual({

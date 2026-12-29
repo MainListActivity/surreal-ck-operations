@@ -20,6 +20,7 @@ import { handleMcpAuthorization } from './mcp-authorization.ts';
 import { MCP_CANONICAL_PATH, MCP_PATH_ALIASES, mcpResourceForPath } from '../../src/mcp-scopes.ts';
 import { docsRuntimeOf } from './knowledge/docs-runtime.ts';
 import { mcpRunnersOf } from './mcp-runner-host.ts';
+import { isWellKnownPath, isResourceMetadataPath, missingWellKnown } from './well-known.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy':'no-referrer' };
@@ -160,8 +161,8 @@ app.get('/api/mcp/.well-known/oauth-protected-resource', (c) => {
   }
 });
 
-/** RFC 9728 标准路径插入：规范端点与三别名各自可访问（别名 URI 由 401 WWW-Authenticate 宣告）。 */
-app.get(`/.well-known/oauth-protected-resource${MCP_CANONICAL_PATH}`, (c) => {
+/** RFC 9728 标准路径插入及根兼容地址：规范端点相同元数据。 */
+for (const path of ['/.well-known/oauth-protected-resource', `/.well-known/oauth-protected-resource${MCP_CANONICAL_PATH}`]) app.get(path, (c) => {
   try {
     const cfg = readConfig(c.env);
     const origin = new URL(c.req.url).origin;
@@ -243,8 +244,9 @@ export default {
   fetch(request: Request, env: Env): Response | Promise<Response> {
     const { pathname } = new URL(request.url);
     const api = pathname === '/api' || pathname.startsWith('/api/');
-    const oauthMetadata = pathname === '/.well-known/oauth-protected-resource' ||
-      pathname.startsWith('/.well-known/oauth-protected-resource/');
+    const oauthMetadata = isResourceMetadataPath(pathname);
+    if (isWellKnownPath(pathname) && (!oauthMetadata || !['GET', 'HEAD'].includes(request.method)))
+      return missingWellKnown();
     return api || oauthMetadata ? app.fetch(request, env) : env.ASSETS.fetch(request);
   },
   scheduled(event: ScheduledEvent, env: Env, context: WaitContext): void {

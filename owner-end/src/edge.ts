@@ -1,4 +1,6 @@
 /** 免费边缘入口：静态资源留在 Cloudflare，API 原样流式转发到固定云端。 */
+import { isWellKnownPath, isResourceMetadataPath, missingWellKnown } from './well-known.ts';
+
 export interface EdgeEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
   OWNER_BACKEND_ORIGIN: string;
@@ -37,8 +39,9 @@ export function createEdgeHandler(fetchBackend: EdgeFetch = request => fetch(req
   return async (request: Request, env: EdgeEnv): Promise<Response> => {
     const incoming = new URL(request.url);
     const api = incoming.pathname === '/api' || incoming.pathname.startsWith('/api/');
-    const oauthMetadata = incoming.pathname === '/.well-known/oauth-protected-resource' ||
-      incoming.pathname.startsWith('/.well-known/oauth-protected-resource/');
+    const oauthMetadata = isResourceMetadataPath(incoming.pathname);
+    if (isWellKnownPath(incoming.pathname) && (!oauthMetadata || !['GET', 'HEAD'].includes(request.method)))
+      return missingWellKnown();
     if (!api && !oauthMetadata) return env.ASSETS.fetch(request);
 
     const backend = backendUrl(env.OWNER_BACKEND_ORIGIN, incoming);

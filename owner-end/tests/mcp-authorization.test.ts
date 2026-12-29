@@ -89,7 +89,7 @@ describe('v0.13.148 授权入口边界（不依赖数据库的拒绝/pending）'
     const deps = { cfg, sessions, keys: KEY.keys, now: () => NOW };
     const none = await handleMcpAuthorization(request(undefined, {}), deps);
     expect(none.status).toBe(401);
-    expect(none.headers.get('www-authenticate')).toContain(`resource_metadata="${ORIGIN}/api/mcp/.well-known/oauth-protected-resource"`);
+    expect(none.headers.get('www-authenticate')).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/mcp"`);
     const wrongAud = await handleMcpAuthorization(request(await token({}, `${ORIGIN}/api/mcp/not-an-alias`), {}), deps);
     expect(wrongAud.status).toBe(401);
     const legacy = await handleMcpAuthorization(request(await token({ scope: 'openid company.work' }), {}), deps);
