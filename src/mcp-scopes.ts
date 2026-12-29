@@ -9,6 +9,8 @@
  * - 旧 `company.work` 且不带任何场景 scope：沿用旧工具清单与旧行为（不注册 work_next，Dot/Devin 不受影响）。
  * - 令牌带一个或多个场景 scope：生效工具 = 所有场景 scope 工具集的交集（保守；组合多 scope 不会并集扩权）。
  *   旧 `company.work` 不扩大场景工具集。
+ *   老板预绑定 cloudAgent 是明确例外：验签、主体及会话门禁后仅选择其已登记且令牌持有的唯一场景；
+ *   多余的 scope 不授权、不改变身份/项目/岗位，路径别名仍须匹配登记场景。
  * - 路径别名 /api/mcp/self-upgrade、/api/mcp/product-dev、/api/mcp/product-ops 只裁剪默认场景：
  *   令牌必须自身带对应场景 scope，否则 403；别名是独立资源（精确 aud，见 v0.13.148）。
  * - 静态授权路径自 v0.13.158 退役（410），不再使用路径凭据。
