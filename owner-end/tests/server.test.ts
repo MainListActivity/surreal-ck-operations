@@ -295,3 +295,16 @@ test('申请清理仅在显式设置 TRIAL_RETENTION_DELETE=1 时可删除', () 
   }
   expect(readConfig(readServerEnvironment({ ...source, TRIAL_RETENTION_DELETE: '1' })).deleteExpiredTrials).toBe(true);
 });
+
+test('实际分钟入口传递分析模型和备用，补译等任务不启用额外调用', async () => {
+  const { readCronEnvironment } = await import('../src/server-cron.ts');
+  const input = { ...source, MAGPIE_BASE_URL: 'https://fixture.invalid/v1', MAGPIE_MODEL: 'normal',
+    MAGPIE_API_KEY: 'fixture', MAGPIE_ANALYSIS_MODEL: 'analysis', MAGPIE_FALLBACK_MODEL: 'backup' };
+  await runServerCron(MINUTE_CRON, readCronEnvironment(input), async (cfg, _sessions, _cron, options) => {
+    expect(cfg.analysisModel).toBe('analysis');
+    expect(options?.analysisFallback).toBe('backup');
+    expect(cfg.magpie?.model).toBe('normal');
+    expect(cfg.magpie?.fallbackModel).toBeUndefined();
+    return { consolidated: 'not-due', trialRetention: { eligible: 0, deleted: 0, needsReview: 0, failed: 0 } };
+  }, new Date('2026-12-28T20:01:00Z'));
+});
