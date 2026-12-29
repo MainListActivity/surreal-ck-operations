@@ -14,6 +14,7 @@ const READ_ONLY = new Set([
   'docs.list_drafts',
   'requirement.execution',
   'github.app.status',
+  'mcp.agent.audit',
 ]);
 const READ_SUFFIX = /\.(list|get|detail|preview|plan|consolidations|records)$/;
 export const isReadOnlyCommand = (command: string): boolean =>

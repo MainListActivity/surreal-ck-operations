@@ -9,7 +9,7 @@ import { redactText } from './ops/redact.ts';
 import type { ReportStore } from './r2-report-store.ts';
 
 type Input=Record<string,unknown>;
-type Actor={sub:string;sessionId:string;identity:string;projects:string[];scope:string;tenantId:string;coordinatorSub?:string};
+type Actor={sub:string;sessionId:string;identity:string;projects:string[];scope:string;tenantId:string;coordinatorSub?:string;lanes?:string[]};
 type FileSpec={filename:string;contentType:string;sizeBytes:number;sha256:string};
 type Hint={hostId:string;path:string};
 type Asset=FileSpec & {kind:'dual_asset';assetId:string;taskId:string;project:string;leaseId:string;sub:string;sid:string;objectKey:string;state:'pending'|'active'|'deleting'|'evicted';uploadUntil:number;lastAccessedAt:number;reportId?:string;localHint?:Hint;deleteSource?:'pending'|'active';readUntil?:number};
@@ -38,8 +38,8 @@ const gateSql=`
  LET $aTask=SELECT * FROM ONLY $aTaskRef;
  LET $aGrant=SELECT * FROM ONLY $aGrantRef;
  LET $aSubFence=SELECT * FROM ONLY $aSubFenceRef;
- LET $aPrincipal=((SELECT VALUE principals FROM ONLY $aPrincipalRef) ?? []).filter(|$p| $p.sub=$aSub AND $p.enabled=true AND $p.cloudAgent.identity='executor' AND $p.cloudAgent.scope=$aScope AND $p.cloudAgent.tenantId=$aTenant);
- IF $aTask.state!='claimed' OR $aTask.lease.id!=$aLease OR $aTask.lease.sub!=$aSub OR $aTask.lease.sid!=$aSid OR $aTask.lease.expiresAt<=time::unix(time::now()) OR $aTask.tenantId!=$aTenant OR $aTask.scope!=$aScope OR $aTask.project NOT IN $aProjects OR $aGrant.enabled!=true OR $aGrant.subject!=$aSub OR $aTask.project NOT IN $aGrant.projects OR array::len($aPrincipal)!=1 OR ($aPrincipal[0].cloudAgent.coordinatorSub!=NONE AND $aTask.coordinatorSub!=$aPrincipal[0].cloudAgent.coordinatorSub) OR ($aSubFence!=NONE AND $aSubFence.state!='confirmed') OR (SELECT * FROM ONLY $aSidFenceRef)!=NONE { THROW 'asset forbidden' };
+ LET $aPrincipal=((SELECT VALUE principals FROM ONLY $aPrincipalRef) ?? []).filter(|$p| $p.sub=$aSub AND $p.enabled=true AND $p.cloudAgent.identity='executor' AND $aScope IN ($p.cloudAgent.allowedScopes ?? [$p.cloudAgent.scope]) AND $p.cloudAgent.tenantId=$aTenant);
+ IF $aTask.state!='claimed' OR $aTask.lease.id!=$aLease OR $aTask.lease.sub!=$aSub OR $aTask.lease.sid!=$aSid OR $aTask.lease.expiresAt<=time::unix(time::now()) OR $aTask.tenantId!=$aTenant OR $aTask.scope!=$aScope OR $aTask.project NOT IN $aProjects OR $aGrant.enabled!=true OR $aGrant.subject!=$aSub OR $aTask.project NOT IN $aGrant.projects OR array::len($aPrincipal)!=1 OR ($aPrincipal[0].cloudAgent.coordinatorSub!=NONE AND $aTask.coordinatorSub!=$aPrincipal[0].cloudAgent.coordinatorSub) OR ($aTask.lane!=NONE AND $aTask.lane NOT IN ($aPrincipal[0].cloudAgent.lanes ?? [])) OR ($aTask.target!=NONE AND $aTask.target!=$aSub) OR ($aSubFence!=NONE AND $aSubFence.state!='confirmed') OR (SELECT * FROM ONLY $aSidFenceRef)!=NONE { THROW 'asset forbidden' };
  UPDATE ONLY $aGrantRef SET dualFence=(dualFence ?? 0)+1;
 `;
 function gateVars(actor:Actor,taskId:string,leaseId:string){

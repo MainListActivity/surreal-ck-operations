@@ -180,3 +180,53 @@ export function mcpAccessAllows(access: McpAccess, toolName: string): boolean {
   if (access.mode === 'legacy') return MCP_LEGACY_TOOLS.includes(toolName);
   return access.allowedTools?.has(toolName) === true;
 }
+
+/**
+ * An authenticated, owner-registered cloud agent has exactly one effective
+ * scene per request. The owner binding, not caller arguments, supplies the
+ * allowed scenes and canonical default. Old singleton bindings keep their
+ * original behavior; inconsistent partial migrations fail closed.
+ *
+ * Keep token signature, audience/resource, principal, active-session, tenant,
+ * project, role, and code-project checks at the existing gateway boundaries.
+ */
+export interface CloudAgentSceneBinding {
+  scope: unknown;
+  defaultScope?: unknown;
+  allowedScopes?: unknown;
+}
+const denyScene = (): never => { throw new McpScopeError(403, '请求场景不在已登记的云 Agent 授权范围内'); };
+export function cloudAgentScopes(binding: CloudAgentSceneBinding): {
+  scope: McpScenarioScope; defaultScope: McpScenarioScope; allowedScopes: McpScenarioScope[];
+} {
+  const deny = denyScene;
+  const validScene = (v: unknown): v is McpScenarioScope => typeof v === 'string' && isMcpScenarioScope(v);
+  if (!validScene(binding.scope)) return deny();
+  let allowed: McpScenarioScope[] = [binding.scope];
+  let defaultScope: McpScenarioScope = binding.scope;
+  if (binding.defaultScope !== undefined || binding.allowedScopes !== undefined) {
+    if (!validScene(binding.defaultScope) || binding.defaultScope !== binding.scope ||
+      !Array.isArray(binding.allowedScopes) || binding.allowedScopes.length === 0 ||
+      binding.allowedScopes.length > MCP_SCENARIO_SCOPES.length ||
+      !binding.allowedScopes.every(validScene) ||
+      new Set(binding.allowedScopes).size !== binding.allowedScopes.length ||
+      !binding.allowedScopes.includes(binding.defaultScope)) return deny();
+    defaultScope = binding.defaultScope;
+    allowed = binding.allowedScopes;
+  }
+  return {scope:defaultScope,defaultScope,allowedScopes:[...allowed]};
+}
+export function resolveOnboardedMcpAccess(
+  tokenScopes: readonly string[],
+  pathname: string,
+  binding: CloudAgentSceneBinding,
+): McpAccess {
+  const {defaultScope,allowedScopes:allowed} = cloudAgentScopes(binding);
+  const deny = denyScene;
+  const tokenScenes = [...new Set(tokenScopes.filter(isMcpScenarioScope))];
+  const aliasScope = Object.hasOwn(MCP_PATH_ALIASES, pathname) ? MCP_PATH_ALIASES[pathname] : undefined;
+  if (pathname !== MCP_CANONICAL_PATH && aliasScope === undefined) return deny();
+  const selected = aliasScope ?? (tokenScenes.length === 1 ? tokenScenes[0]! : defaultScope);
+  if (!tokenScenes.includes(selected) || !allowed.includes(selected)) return deny();
+  return resolveMcpAccess([selected], pathname);
+}

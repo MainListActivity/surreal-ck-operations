@@ -170,7 +170,7 @@ async function audited<T>(db: Surreal, base: AuditBase, run: () => Promise<T>): 
     throw error;
   }
   // mcp.grant.issue 的完整接入地址只回执给老板一次；审计只存脱敏结果摘要，不落 url/code。
-  const auditResult = (base.command === 'mcp.agent.onboard' || base.command === 'mcp.coordination.open') ? mcpAgentAuditSafe(result) : result;
+  const auditResult = (base.command === 'mcp.agent.onboard' || base.command === 'mcp.agent.update' || base.command === 'mcp.coordination.open') ? mcpAgentAuditSafe(result) : result;
   await audit(db, { ...base, outcome: 'ok', result: auditResult, summary });
   return result;
 }
@@ -209,7 +209,7 @@ async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: stri
   if (MCP_AGENT_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden','云 Agent 管理仅老板可用');
     const admin = cfg().admin;
-    return mcpAgentOwnerCommand(db,command,input,admin && {...admin,fetch:deps.fetch},who.actor,mcpRunnersOf().reportStore);
+    return mcpAgentOwnerCommand(db,command,input,admin && {...admin,fetch:deps.fetch,ownerSubjects:cfg().ownerSubjects},who.actor,mcpRunnersOf().reportStore);
   }
   if (ITERATION_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden', '需求决策只能由老板执行');

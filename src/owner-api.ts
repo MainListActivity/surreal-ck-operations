@@ -414,6 +414,8 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.coordination.open':
     case 'mcp.coordination.audit':
     case 'mcp.agent.onboard':
+    case 'mcp.agent.update':
+    case 'mcp.agent.audit':
     case 'mcp.session.list':
     case 'mcp.session.revoke': return mcpAgentOwnerCommand(db, command, input, ctx.mcpAgent, a);
     case 'mcp.budget.set': return mcpBudgetSet(db, input);

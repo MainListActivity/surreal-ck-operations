@@ -96,7 +96,7 @@ export function createOwnerHttp(opts: OwnerHttpOptions): (req: Request) => Promi
       const result = await ownerApi({
         db: c.db, core: c.core as never, owner: c.owner ?? new OwnerDesk(c.db, opsRepo),
         workforce: c.workforce ?? new Workforce(c.db), messages: c.messages ?? new OutboundMessageStore(c.db.db),
-        opsRepo, steward: c.steward, mcpAgent,
+        opsRepo, steward: c.steward, mcpAgent: mcpAgent&&{...mcpAgent,ownerSubjects:c.db.config?.ownerSubjects??mcpAgent.ownerSubjects},
       }, body, via);
       return json(result);
     } catch (error) {

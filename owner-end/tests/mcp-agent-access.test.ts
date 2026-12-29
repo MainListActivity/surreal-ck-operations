@@ -45,7 +45,7 @@ function fixture(legacyScope?: 'company.self_upgrade'|'product.iterate'|'product
      if(sql.includes('principal registration conflict')) {
        principals=vars.principals as McpPrincipal[]; if(!vars.enabled)grant={...grant,enabled:false}; return [];
      }
-     if(sql.startsWith('UPSERT ONLY $record SET subject=')){fences.set(String(vars.record),{subject:vars.subject,state:'pending',attempt:vars.attempt});return [];}
+     if(sql.includes('UPSERT ONLY $record SET subject=')){fences.set(String(vars.record),{subject:vars.subject,state:'pending',attempt:vars.attempt});return [];}
      if(sql.startsWith('UPDATE ONLY $record SET state=')){const row=fences.get(String(vars.record));if(row?.attempt===vars.attempt)row!.state=vars.state;return [];}
      if(sql.startsWith('CREATE ops_audit')) audit.push(vars);
      return [[]];

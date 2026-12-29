@@ -77,6 +77,8 @@
 | 登记或更新一个 MCP 主体（仅老板；providers 为允许的员工 provider 列表，enabled=false 即停用） | `sck owner mcp.principal.set '{"sub":"devin-cloud-user","providers":["devin-cloud"],"label":"Devin Cloud","enabled":true}'` |
 | 近 7 天「令牌有效但主体未登记/已停用」的 MCP 尝试（仅老板；按 sub 聚合，最多 20 条） | `sck owner mcp.principal.pending '{}'` |
 | 云 Agent 无密码入职 / 同权限重发单次浏览器登录 URL（仅老板，见 [入职文档](mcp-cloud-agent-onboarding.md)） | `sck owner mcp.agent.onboard '{"identityKey":"qa-cloud","scope":"product.iterate","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
+| 老板调整已登记云 Agent 权限（以 identityKey 或 sub 唯一定位；requestKey 幂等；可传 expectedRevision 防并发；不强制退出 OAuth） | `sck owner mcp.agent.update '{"identityKey":"qa-cloud","requestKey":"<唯一请求键>","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
+| 查看指定云 Agent 权限变更不可变审计（仅老板；支持 limit、after 分页） | `sck owner mcp.agent.audit '{"identityKey":"qa-cloud","limit":20}'` |
 | 为协调者开任务或追加老板对话（可合并入职，见[双身份说明](dual-identity-cooperation.md)） | `sck owner mcp.coordination.open '{"coordinatorSub":"<sub>","project":"iteration_verify","title":"合成验收","message":"核验客户端","requestKey":"open-001"}'` |
 | 完整回放单向指令、阻塞、报告、回复（按协调者/执行者/项目/任务，支持分页） | `sck owner mcp.coordination.audit '{"project":"iteration_verify","taskId":"<任务ID>","limit":20}'` |
 | 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
@@ -94,6 +96,11 @@
 | 签发协调身份（仅老板；一次完成：令牌只写入 `private/coord/<sub>.token`（0600），结果只返回路径） | `sck owner coord.principal.issue '{"sub":"coord-01","label":"协调席","projects":["surreal_ck"],"tasks":[],"roles":[],"capabilities":["read"],"ttlDays":30}'` |
 | 协调身份登记（仅老板；不含令牌） | `sck owner coord.principal.list '{}'` |
 | 撤销协调身份（仅老板；令牌立即失效，登记保留供审计） | `sck owner coord.principal.revoke '{"sub":"coord-01"}'` |
+
+云 Agent 动态授权：老板的 `mcp.agent.update` 支持 `action: "inspect"` 读取当前 revision，或 `requestKey`（同一操作者幂等）与 `expectedRevision` 更新；身份键和 sub 二选一。执行者可以设置 `defaultScope` 与 `allowedScopes`，兼容单场景 `scope`；协调者只允许单场景。代码项目仍须包含于项目集合且具有工程、QA 岗位；在 product.ops 请求中不授予代码权限。现有 OAuth 会话下一次请求重读授权；原令牌未包含新场景时按正常 OAuth 重新授权，不会隐式补发权限。
+
+老板可通过 `mcp.agent.update` 为协调者显式设置（或设为 null 撤销）`executorDelegation: {"scenes":{"product.iterate":{"projects":["iteration_verify"],"roles":["engineering","qa"],"codeProjects":["iteration_verify"],"lanes":[]}}}`。该管理上限独立于协调者自己执行/派工权限；仅经老板批准的每个场景和项目生效。协调者唯一新增 MCP 工具 `executor_manage` 支持 inspect/onboard/update，只能管理专属于自己的执行者，不可脱绑、接管公共池/他人的执行者、自改或改协调者及老板。缺上限隐藏并拒绝；已有执行者授权超出新上限时需老板确认调整。签发的短效登录链接仅本次响应，幂等重放不重发。老板可用 `mcp.agent.audit` 查看按身份键或 sub 分页的安全不可变快照与拒绝结果。已对外签发的短效 GitHub/R2 凭据按自身 TTL 过期，不能声称公司库权限更新能撤回已下载数据。
+
 
 ## 协调身份（#2357）
 

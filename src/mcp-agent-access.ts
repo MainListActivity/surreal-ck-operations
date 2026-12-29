@@ -5,15 +5,18 @@ import { ROLES } from './contracts.ts';
 import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
 import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
-import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
+import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit']);
+import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
+
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
   adminToken: string;
   tenantId: string;
   fetch?: typeof fetch;
+  ownerSubjects?: readonly string[];
 }
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
 
@@ -22,14 +25,29 @@ type FenceTarget = {kind:'sub'|'session';id:string;sub:string};
 const fenceRecord = (kind:'sub'|'session', id:string) => new RecordId('company_meta','mcp_agent_revoke:'+kind+':'+id);
 async function putFence(db:Surreal,target:FenceTarget):Promise<string> {
   const attempt=crypto.randomUUID();
-  try {
-    const record=fenceRecord(target.kind,target.id);
-    await db.query('UPSERT ONLY $record SET subject=$subject, target=$target, kind=$kind, state="pending", attempt=$attempt, updatedAt=time::now();',
-      {record,subject:target.sub,target:target.id,kind:target.kind,attempt});
-    const confirmed=await db.select<Record<string,unknown>>(record);
-    if (!confirmed || confirmed.subject!==target.sub || confirmed.state!=='pending' || confirmed.attempt!==attempt) throw new Error('fence not committed');
-    return attempt;
-  } catch { throw new CompanyError('temporarily_unavailable','无法持久登记撤销屏障，未发起上游吊销'); }
+  for(let retry=0;retry<3;retry++){
+    try {
+      const record=fenceRecord(target.kind,target.id);
+      // The local revocation tombstone and an existing grant write share
+      // one transaction, serializing against permission/claim changes.
+      // Never create a grant as a side effect of revocation.
+      await db.query(`BEGIN;
+        UPSERT ONLY $record SET subject=$subject, target=$target, kind=$kind, state="pending", attempt=$attempt, updatedAt=time::now();
+        IF (SELECT * FROM ONLY $grant) != NONE {
+          UPDATE ONLY $grant SET dualFence=(dualFence ?? 0)+1;
+        };
+        COMMIT;`,{record,grant:coordinationRecord('grant',target.sub),subject:target.sub,target:target.id,kind:target.kind,attempt});
+      const confirmed=await db.select<Record<string,unknown>>(record);
+      if (!confirmed || confirmed.subject!==target.sub || confirmed.state!=='pending' || confirmed.attempt!==attempt) throw new Error('fence not committed');
+      return attempt;
+    } catch(error) {
+      // Only retry confirmed transaction write conflicts, never ambiguous
+      // external errors or unconfirmed commits. No upstream revoke yet.
+      if(retry<2&&/transaction.*(conflict|retry)|conflict.*transaction|read or write conflict/i.test(error instanceof Error?error.message:''))continue;
+      break;
+    }
+  }
+  throw new CompanyError('temporarily_unavailable','无法持久登记撤销屏障，未发起上游吊销');
 }
 async function confirmFence(db:Surreal,target:FenceTarget,attempt:string):Promise<void> {
   // Single-session tombstone stays denied; a confirmed subject-wide revoke may allow subsequent newly authenticated sessions.
@@ -101,10 +119,33 @@ function loginUrlOf(raw: Record<string, unknown>, sub: string): string {
   } catch { return upstream(); }
 }
 
+/** Existing IdP enrollment only; server injects origin, tenant and credentials. */
+function permissionPorts(cfg:McpAgentAdminConfig):PermissionPorts {
+  return {tenantId:cfg.tenantId,ownerSubjects:cfg.ownerSubjects,
+    async provision(identityKey,label){
+      const provisioned=await admin(cfg,'POST','/agent-identities',{identity_key:identityKey,display_name:label});
+      const user=obj(provisioned.user),sub=user.id;
+      if(typeof sub!=='string'||!MCP_PRINCIPAL_SUB.test(sub)||user.user_id!==sub||
+        user.tenant_id!==cfg.tenantId||user.kind!=='agent'||user.status!=='active'||
+        user.identity_key!==identityKey||provisioned.identity_key!==identityKey)return upstream();
+      return sub;
+    },
+    async issueLogin(identityKey,sub){
+      const result=await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
+      return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(result,sub),expiresAt:result.expires_at};
+    }};
+}
+
+export function mcpExecutorManage(db:Surreal,input:Record<string,unknown>,config:McpAgentAdminConfig|undefined,actor:PermissionActor){
+  if(actor.kind!=='coordinator')throw new CompanyError('forbidden','仅获授权协调者可管理专属执行者');
+  return manageAgentPermissions(db,input,actor,permissionPorts(configOf(config)));
+}
+
 /** Atomically bind new identity; existing enrollment can only be reissued with exactly the original permission set. */
 async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<string, unknown>, actor: string): Promise<unknown> {
   const identityKey = requireId(input.identityKey, 'identityKey');
-  const scope = input.scope;
+  const scope = input.defaultScope ?? input.scope;
+  if(input.defaultScope!==undefined&&input.scope!==undefined&&input.defaultScope!==input.scope)throw new CompanyError('invalid','默认场景登记不一致');
   if (typeof scope !== 'string' || !isMcpScenarioScope(scope)) throw new CompanyError('invalid', '场景无效');
   const label = typeof input.label === 'string' ? input.label.trim() : identityKey;
   if (!label || label.length > 80 || /[\r\n]/.test(label)) throw new CompanyError('invalid', '标签无效');
@@ -113,12 +154,18 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   const before = (await mcpPrincipalsOf(db)).find(p=>p.cloudAgent?.identityKey===identityKey && p.cloudAgent.tenantId===cfg.tenantId);
   const old = before?.cloudAgent;
   const inherited = input.identity===undefined && old;
+  let allowedScopes:McpScenarioScope[];
+  try{
+    const selected=input.allowedScopes===undefined&&old?.scope===scope?cloudAgentScopes(old).allowedScopes:input.allowedScopes??[scope];
+    allowedScopes=cloudAgentScopes({scope,defaultScope:scope,allowedScopes:selected}).allowedScopes.sort();
+  }catch{throw new CompanyError('invalid','允许场景登记无效');}
   const dual = parseDualIdentityFields({
     ...input,
     identity: input.identity===undefined ? (before ? old?.identity : 'executor') : input.identity,
     ...(inherited && input.coordinatorSub===undefined ? {coordinatorSub:old.coordinatorSub} : {}),
     ...(inherited && input.lanes===undefined ? {lanes:old.lanes} : {}),
   });
+  if(allowedScopes.length>1&&dual.identity!=='executor')throw new CompanyError('invalid','只有执行者可登记多个场景');
   const oldGrant = inherited && before ? await db.select<Record<string,unknown>>(coordinationRecord('grant',before.sub)) : undefined;
   const requested = parseCoordinationGrant({subject:'pending', enabled:true,
     projects:input.projects ?? oldGrant?.projects, tasks:[],
@@ -136,7 +183,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   };
   if (dual.coordinatorSub) await validateCoordinator(await mcpPrincipalsOf(db));
   if (requested.roles.some(r => !(ROLES as readonly string[]).includes(r)) || requested.roles.includes('owner') ||
-      (scope === 'product.ops' && requested.codeProjects?.length)) throw new CompanyError('invalid', '岗位或代码权限越界');
+      (allowedScopes.every(s=>s==='product.ops') && requested.codeProjects?.length)) throw new CompanyError('invalid', '岗位或代码权限越界');
   const ids = requested.projects.map(p => new RecordId('project', p));
   const [projects] = await db.query<[Array<{id: RecordId}>]>('SELECT id FROM project WHERE id IN $ids;', { ids });
   if (projects?.length !== ids.length) throw new CompanyError('invalid', '存在未登记项目');
@@ -156,7 +203,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   if (existing) {
     const known = binding(existing,cfg);
     if (!existing.enabled || !known || known.identityKey !== identityKey || known.scope !== scope ||
-        known.identity !== dual.identity || known.coordinatorSub !== dual.coordinatorSub || !same(known.lanes,dual.lanes) ||
+        !same(cloudAgentScopes(known).allowedScopes,allowedScopes) || known.identity !== dual.identity || known.coordinatorSub !== dual.coordinatorSub || !same(known.lanes,dual.lanes) ||
         !beforeGrant || beforeGrant.enabled !== true || beforeGrant.subject !== sub || !same(existing.providers,providers) ||
         !same(beforeGrant.projects,grant.projects) || !same(beforeGrant.roles,grant.roles) || !same(beforeGrant.codeProjects,grant.codeProjects) ||
         !Array.isArray(beforeGrant.tasks) || beforeGrant.tasks.length !== 0) throw new CompanyError('conflict','已有主体、停用锁或授权不一致；拒绝重新入职覆盖');
@@ -165,7 +212,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
     if (beforeGrant || principals.some(p => p.cloudAgent?.identityKey === identityKey && p.cloudAgent?.tenantId === cfg.tenantId))
       throw new CompanyError('conflict','主体已存在或授权登记不一致');
     const principal: McpPrincipal = {sub, providers, label, enabled:true, updated_at:new Date().toISOString(),
-      cloudAgent:{identityKey,tenantId:cfg.tenantId,scope,...dual}};
+      cloudAgent:{identityKey,tenantId:cfg.tenantId,scope,...dual,...(input.allowedScopes!==undefined||input.defaultScope!==undefined?{defaultScope:scope,allowedScopes}:{})}};
     try {
       await db.query(`BEGIN;
         LET $current = SELECT * FROM ONLY $record;
@@ -184,7 +231,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   if (dual.coordinatorSub) await validateCoordinator(await mcpPrincipalsOf(db));
   const issued = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
   return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(issued,sub),expiresAt:issued.expires_at,
-    permissions:{sub,identityKey,label:current.label,scope,...dual,projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
+    permissions:{sub,identityKey,label:current.label,scope,...dual,...(current.cloudAgent?.allowedScopes?{defaultScope:scope,allowedScopes}:{}),projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
 }
 
 function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string>) {
@@ -197,6 +244,8 @@ function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string
 }
 
 export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string, reportStore?: import('./r2-report-store.ts').ReportStore): Promise<unknown> {
+  const {command:_command,idempotencyKey:_idempotencyKey,...agentInput}=input;
+  if (command === 'mcp.agent.audit') return agentPermissionAudit(db,agentInput);
   if (command === 'mcp.coordination.audit') return ownerAudit(db,input,reportStore);
   if (command === 'mcp.coordination.open') {
     if (input.coordinator === undefined) return ownerOpen(db,input,actor);
@@ -215,6 +264,7 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
   }
   const cfg = configOf(config);
   if (command === 'mcp.agent.onboard') return onboard(db,cfg,input,actor);
+  if (command === 'mcp.agent.update') return manageAgentPermissions(db,agentInput,{kind:'owner',sub:actor},permissionPorts(cfg));
   const known = (await mcpPrincipalsOf(db)).filter(p=>binding(p,cfg));
   const allowed = new Set(known.map(p=>p.sub));
   if (command === 'mcp.session.list') {

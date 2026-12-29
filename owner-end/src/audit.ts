@@ -26,6 +26,8 @@ const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: st
   ['mcp.grant.issue', [['标签', 'label'], ['场景', 'scope'], ['项目', 'projects'], ['岗位', 'roles']]],
   ['mcp.grant.list', []],
   ['mcp.grant.revoke', [['授权', 'id']]],
+  ['mcp.agent.update', [['身份', 'identityKey'], ['主体', 'sub'], ['修订', 'expectedRevision']]],
+  ['mcp.agent.audit', [['身份', 'identityKey'], ['主体', 'sub']]],
   ['mcp.agent.onboard', [['身份', 'identityKey'], ['场景', 'scope'], ['项目', 'projects'], ['岗位', 'roles']]],
   ['mcp.coordination.open', [['协调者', 'coordinatorSub'], ['项目', 'project'], ['任务', 'taskId']]],
   ['mcp.coordination.audit', [['协调者', 'coordinatorSub'], ['执行者', 'executorSub'], ['项目', 'project'], ['任务', 'taskId']]],
