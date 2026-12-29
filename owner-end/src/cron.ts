@@ -1,3 +1,4 @@
+import { expireDualLeases } from '../../src/dual-queue.ts';
 import { planRequirements } from '../../src/iteration/planning.ts';
 import { planRequirementWith } from './iteration-planner.ts';
 import { triageFeedback } from '../../src/iteration/triage.ts';
@@ -174,6 +175,8 @@ export async function runScheduled(cfg: Config, sessions: Sessions, cron: string
         .then(run => run ? (run.id ?? 'no-change') : 'not-due', () => 'failed');
       return { consolidated, trialRetention };
     }
+    // No model calls; lease authorization already fails at the DB deadline. Report sweep failures without blocking independent cron work.
+    const expiredDualLeases = await expireDualLeases(db).catch(() => 'failed' as const);
     const identities = await syncAgentIdentities(cfg, db, options);
     const translations = await refreshTranslations(cfg, db, options);
     const replies = await refreshReplyTranslations(cfg, db, options).catch((error) => {
@@ -194,6 +197,6 @@ export async function runScheduled(cfg: Config, sessions: Sessions, cron: string
           return { failed: true };
         })
       : { skipped: 'no_host_exec' };
-    return { identities, translations, replies, feedback, planning, analyses, landscape };
+    return { identities, translations, replies, feedback, planning, analyses, landscape, expiredDualLeases };
   });
 }

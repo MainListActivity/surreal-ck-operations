@@ -7,6 +7,7 @@ import {createOwnerHttp} from '../../src/runner/owner-http.ts';
 import {installLandscapeSource} from '../../src/landscape.ts';
 import {installNodeHost} from '../../src/host-node.ts';
 import {mcpAgentOwnerCommand,mcpAccessActive, type McpAgentAdminConfig} from '../../src/mcp-agent-access.ts';
+import {coordinationRecord} from '../../src/coordination.ts';
 import {mcpPrincipalUpsert, type McpPrincipal} from '../../src/mcp-principals.ts';
 import {handleCompanyMcp} from '../src/mcp.ts';
 import {runCommand, runOwnerCommandOn} from '../src/commands.ts';
@@ -28,6 +29,7 @@ function fixture() {
  let principals:McpPrincipal[]=[];
  let grant:Record<string,unknown>|undefined;
  const fences=new Map<string,Record<string,unknown>>();
+ const seededGrants=new Map<string,Record<string,unknown>>();
  let active=true, broken=false, identity='agent', failedWrite=false;
  const audit:unknown[]=[]; const paths:string[]=[];
  const db={
@@ -46,7 +48,7 @@ function fixture() {
      if(sql.startsWith('CREATE ops_audit')) audit.push(vars);
      return [[]];
    },
-   async select(record:RecordId){return String(record).includes('mcp_agent_revoke:')?fences.get(String(record)):String(record).startsWith('employee:')?undefined:grant;},
+   async select(record:RecordId){return String(record).includes('mcp_agent_revoke:')?fences.get(String(record)):String(record).startsWith('employee:')?undefined:seededGrants.get(String(record))??grant;},
    async close(){},
  } as unknown as Surreal;
  const fetcher=async (input:RequestInfo|URL, init?:RequestInit)=>{
@@ -70,6 +72,10 @@ function fixture() {
  };
  const admin:McpAgentAdminConfig={adminBase:'https://o.fixture.invalid',tenantId:tenant,adminToken:'fixture-only-admin',fetch:fetcher as typeof fetch};
  return {db,admin,audit,paths,fetcher:fetcher as typeof fetch,principals:()=>principals,grant:()=>grant,
+   seedCoordinator:(principal:McpPrincipal,projects:string[])=>{
+    principals.push(principal);
+    seededGrants.set(String(coordinationRecord('grant',principal.sub)),{subject:principal.sub,enabled:true,projects,tasks:[],roles:['engineering','qa']});
+   },
    failWrite:()=>{failedWrite=true;}, outage:()=>{broken=true;}, human:()=>{identity='human';}};
 }
 async function rpc(f:ReturnType<typeof fixture>,scope:string,token?:string,method='tools/list',params?:unknown) {
@@ -184,4 +190,49 @@ test('actual Worker HTTP metadata and retired static paths: no config at retirem
   const result=await worker.fetch(new Request(origin+path,{method:'POST',body:'{}'}),{} as never);
   expect(result.status).toBe(410);expect(result.headers.get('referrer-policy')).toBe('no-referrer');expect((await result.text()).includes(fixtureCode)).toBe(false);
  }
+});
+
+test('explicit dual identity survives persisted enrollment and rejects cross-identity reissue',async()=>{
+ const c=fixture();
+ const request={...grantBase,identity:'coordinator'};
+ const result=await mcpAgentOwnerCommand(c.db,'mcp.agent.onboard',request,c.admin,'owner:fixture') as any;
+ expect(result.permissions.identity).toBe('coordinator');
+ expect(c.principals()[0]?.cloudAgent?.identity).toBe('coordinator');
+ expect(c.principals()[0]?.providers).toEqual(['company-coordinator']);
+ await expect(mcpAgentOwnerCommand(c.db,'mcp.agent.onboard',grantBase,c.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+ await expect(mcpAgentOwnerCommand(c.db,'mcp.agent.onboard',{...request,identity:'executor'},c.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+ await expect(mcpPrincipalUpsert(c.db,{sub,label:'fixture',providers:['cloud-agent'],enabled:true})).rejects.toMatchObject({code:'conflict'});
+ const executor=fixture();
+ const e={...grantBase,identity:'executor',lanes:['testing','development']};
+ await mcpAgentOwnerCommand(executor.db,'mcp.agent.onboard',e,executor.admin,'owner:fixture');
+ expect(executor.principals()[0]?.cloudAgent?.lanes).toEqual(['development','testing']);
+ expect(executor.principals()[0]?.providers).toEqual(['cloud-agent']);
+ await expect(mcpAgentOwnerCommand(executor.db,'mcp.agent.onboard',{...e,lanes:['other']},executor.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+});
+test('invalid explicit identities, role mismatch and invisible coordinator fail before issuance',async()=>{
+ for(const extra of [{identity:'qa'},{identity:'coordinator',lanes:['engineering']},{lanes:['engineering']},{identity:'executor',coordinatorSub:'other'},{identity:'executor',lanes:['bad lane']}]) {
+  const f=fixture();
+  await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,...extra},f.admin,'owner:fixture')).rejects.toMatchObject({code:'invalid'});
+  expect(f.paths).toHaveLength(0);
+ }
+});
+
+test('executor enrollment can bind only an enabled same-tenant coordinator covering the project',async()=>{
+ const base:McpPrincipal={sub:'dedicated-coordinator',providers:['company-coordinator'],label:'fixture',enabled:true,
+   cloudAgent:{tenantId:tenant,scope:'product.iterate',identityKey:'existing-coord',identity:'coordinator'}};
+ for(const wrong of [
+  {...base,enabled:false},
+  {...base,cloudAgent:{...base.cloudAgent!,tenantId:'other-tenant'}},
+  {...base,cloudAgent:{...base.cloudAgent!,identity:'executor' as const}}
+ ]) {
+   const f=fixture();f.seedCoordinator(wrong,['iteration_verify']);
+   await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,identity:'executor',coordinatorSub:base.sub},f.admin,'owner:fixture')).rejects.toMatchObject({code:'invalid'});
+   expect(f.paths).toHaveLength(0);
+ }
+ const missingProject=fixture();missingProject.seedCoordinator(base,['different_project']);
+ await expect(mcpAgentOwnerCommand(missingProject.db,'mcp.agent.onboard',{...grantBase,identity:'executor',coordinatorSub:base.sub},missingProject.admin,'owner:fixture')).rejects.toMatchObject({code:'invalid'});
+ const f=fixture();f.seedCoordinator(base,['iteration_verify']);
+ const out=await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,identity:'executor',coordinatorSub:base.sub,lanes:['testing']},f.admin,'owner:fixture') as any;
+ expect(out.permissions).toMatchObject({identity:'executor',coordinatorSub:base.sub,lanes:['testing']});
+ expect(f.principals().find(p=>p.sub===sub)?.cloudAgent?.coordinatorSub).toBe(base.sub);
 });

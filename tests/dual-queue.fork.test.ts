@@ -1,0 +1,265 @@
+/**
+ * Phase one: exercise the actual company SurrealDB fork, including independent connections.
+ * Nothing connects to production; all identities, projects, messages and lease proofs are synthetic.
+ * RUN_COORDINATION_FORK_TESTS=1 SCK_TEST_SURREAL_BIN=<fork> bun test tests/dual-queue.fork.test.ts
+ */
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
+import { join } from 'node:path';
+import { RecordId, Surreal } from 'surrealdb';
+import { CompanyDatabase } from '../src/database.ts';
+import { installNodeHost } from '../src/host-node.ts';
+import { coordinationRecord } from '../src/coordination.ts';
+import { MCP_PRINCIPALS_RECORD } from '../src/mcp-principals.ts';
+import { dualCall, ownerOpen, ownerAudit, releaseDualLeases, expireDualLeases, type DualActor } from '../src/dual-queue.ts';
+
+const enabled = process.env.RUN_COORDINATION_FORK_TESTS === '1';
+const run = test.skipIf(!enabled);
+const rootPass = 'dual-queue-fork-fixture-only';
+const NS = 'dual_queue_fixture';
+const scope = 'product.iterate' as const;
+const coord = (sub:string, projects:string[]):DualActor => ({sub,sessionId:sub+'-session',identity:'coordinator',projects,scope});
+const exec = (sub:string, projects:string[], coordinatorSub?:string, lanes?:string[]):DualActor =>
+  ({sub,sessionId:sub+'-session',identity:'executor',projects,scope,...(coordinatorSub ? {coordinatorSub}:{}), ...(lanes ? {lanes}: {})});
+const c1=coord('coordinator-a',['alpha']), c2=coord('coordinator-b',['alpha']), c3=coord('coordinator-c',['beta']);
+const a=exec('executor-a',['alpha'],c1.sub,['red']);
+const b=exec('executor-b',['alpha'],undefined,['red']);
+const d=exec('executor-d',['alpha'],c2.sub,['red']);
+const e=exec('executor-e',['alpha'],undefined,['blue']);
+const f=exec('executor-f',['beta'],undefined,['red']);
+const g=exec('executor-g',['alpha','beta'],undefined,['red','blue']);
+const actors=[c1,c2,c3,a,b,d,e,f,g];
+
+let company:CompanyDatabase, db:Surreal, second:Surreal, dir:string;
+let proc:ReturnType<typeof Bun.spawn>;
+
+beforeAll(async()=>{
+ if(!enabled)return;
+ installNodeHost();
+ dir=mkdtempSync(join(tmpdir(),'sck-dual-queue-fork-'));
+ const probe=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('ok')});
+ const port=probe.port!;probe.stop(true);
+ proc=Bun.spawn([process.env.SCK_TEST_SURREAL_BIN??join(homedir(),'.surrealdb/surreal'),'start','--bind','127.0.0.1:'+port,'--user','root','--pass',rootPass,'--log','error','rocksdb:'+join(dir,'db')],{stdout:'ignore',stderr:'ignore'});
+ let ready=false;
+ for(let i=0;i<250;i++){try{if((await fetch('http://127.0.0.1:'+port+'/health')).ok){ready=true;break}}catch{}await Bun.sleep(40)}
+ if(!ready)throw new Error('company fixture fork unavailable');
+ const url='ws://127.0.0.1:'+port+'/rpc';
+ company=new CompanyDatabase({url,rootUser:'root',rootPassword:rootPass,namespace:NS,database:'main'});
+ await company.connect(); await company.db.use({namespace:NS,database:'main'});await company.bootstrap();
+ db=company.db;
+ for(const id of ['alpha','beta'])await db.query("UPSERT ONLY $p CONTENT {name:$name,repo_path:'fixture/repo',default_branch:'main',release:'fixture',rollback:'fixture',red_lines:[],runbooks:[]};",{p:new RecordId('project',id),name:id});
+ await db.query('UPSERT ONLY $row SET principals=$principals;',{row:MCP_PRINCIPALS_RECORD,principals:actors.map(x=>({
+  sub:x.sub,label:x.sub,providers:[x.identity==='coordinator'?'company-coordinator':'cloud-agent'],enabled:true,
+  cloudAgent:{identityKey:x.sub,tenantId:'fixture-company',scope:x.scope,identity:x.identity,
+   ...(x.coordinatorSub?{coordinatorSub:x.coordinatorSub}:{}),...(x.lanes?{lanes:x.lanes}:{})}
+ }))});
+ for(const x of actors)await db.query('CREATE ONLY $row CONTENT $grant;',{row:coordinationRecord('grant',x.sub),grant:{subject:x.sub,enabled:true,projects:x.projects,tasks:[],roles:['engineering','qa'],codeProjects:[]}});
+ second=new Surreal();await second.connect(url);await second.signin({username:'root',password:rootPass});
+ await second.use({namespace:NS,database:'main'});
+},90000);
+afterAll(async()=>{
+ if(!enabled)return;
+ await second?.close().catch(()=>undefined);await company?.close().catch(()=>undefined);proc?.kill();await proc?.exited;
+ if(dir)rmSync(dir,{recursive:true,force:true});
+});
+
+const key=()=>crypto.randomUUID();
+const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,args) as Promise<any>;
+const open=async(who:DualActor, project:string, title:string)=>{
+ const result=await ownerOpen(db,{coordinatorSub:who.sub,project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
+ expect(result.state).toBe('open');expect(result.version).toBe(1);return result;
+};
+const command=(who:DualActor,taskId:string,version:number,action:string,message:string,extra:Record<string,unknown>={})=>
+ call(who,'coordination_dispatch',{taskId,expectedVersion:version,action,message,requestKey:key(),...extra});
+const next=(who:DualActor,claim:boolean,connection=db)=>call(who,'work_next',{claim},connection);
+const claim=async(who:DualActor,taskId:string)=>{
+ const result=await next(who,true);
+ expect(result.status).toBe('claimed');expect(result.next.taskId).toBe(taskId);
+ expect(typeof result.next.leaseId).toBe('string');return result.next;
+};
+const submit=(who:DualActor,lease:any,reportMarkdown:string,requestKey=key())=>call(who,'task_submit',{taskId:lease.taskId,leaseId:lease.leaseId,reportMarkdown,requestKey});
+const block=(who:DualActor,lease:any)=>call(who,'task_block',{taskId:lease.taskId,leaseId:lease.leaseId,reason:'合成阻塞：缺少隔离测试前置物料。',requestKey:key()});
+const audit=async(filter:Record<string,unknown>)=>(await ownerAudit(db,filter) as any).events as any[];
+
+run('原子 claim 并发恰好一方取得指令；专属泳道、项目、未领取及第三方写入隔离',async()=>{
+ const task=await open(c1,'alpha','race');
+ const secret='fixture-race-instruction-18021';
+ const dispatched=await command(c1,task.taskId,task.version,'dispatch',secret,{lane:'red'});
+ expect(dispatched.version).toBeGreaterThan(task.version);
+ for(const outsider of [d,e,f])expect((await next(outsider,true)).status).toBe('idle');
+ const preview=await next(a,false);expect(JSON.stringify(preview)).not.toContain(secret);
+ const [one,two]=await Promise.allSettled([next(a,true),next(b,true,second)]);
+ const contenders=[{result:one,who:a},{result:two,who:b}];
+ const winners=contenders.filter(x=>x.result.status==='fulfilled' && x.result.value.status==='claimed');
+ expect(winners).toHaveLength(1);
+ const won=winners[0]!;
+ const lease=(won.result as PromiseFulfilledResult<any>).value.next;
+ expect(lease.taskId).toBe(task.taskId);expect(JSON.stringify(lease)).toContain(secret);
+ const lost=won.who===a?b:a;
+ // Retry on an ordinary optimistic-conflict loss must not expose or change the winning lease.
+ expect((await next(lost,true)).status).toBe('idle');
+ await expect(submit(lost,lease,'合成报告：错误租约持有者不能交卷。')).rejects.toThrow();
+ await expect(command(c2,task.taskId,lease.version,'accept','合成越权裁决')).rejects.toThrow();
+ await expect(command(won.who,task.taskId,lease.version,'dispatch','合成执行者不能发自由指令')).rejects.toThrow();
+ const requestKey=key();
+ const report=await submit(won.who,lease,'合成验收报告：在隔离库完成并发，恰好单个认领。',requestKey);
+ expect(report.state).toBe('awaiting_reply');expect(typeof report.reportId).toBe('string');
+ const duplicate=await submit(won.who,lease,'合成验收报告：在隔离库完成并发，恰好单个认领。',requestKey);
+ expect(duplicate).toEqual(report);
+ await expect(command(c1,task.taskId,report.version,'accept','不允许裁决错误报告编号',{reportId:key()})).rejects.toThrow();
+ const accepted=await command(c1,task.taskId,report.version,'accept','合成裁决：报告通过',{reportId:report.reportId});
+ expect(accepted.state).toBe('done');
+ const events=await audit({taskId:task.taskId});
+ expect(events.length).toBeGreaterThanOrEqual(4);
+ expect(JSON.stringify(events)).toContain(secret);
+ expect(JSON.stringify(events).match(/合成验收报告：在隔离库完成并发，恰好单个认领。/g)).toHaveLength(1);
+ expect((await audit({coordinatorSub:c1.sub})).some(x=>JSON.stringify(x).includes(task.taskId))).toBe(true);
+ expect((await audit({executorSub:won.who.sub})).some(x=>JSON.stringify(x).includes(task.taskId))).toBe(true);
+ expect((await audit({project:'alpha'})).some(x=>JSON.stringify(x).includes(task.taskId))).toBe(true);
+ expect((await audit({project:'beta'})).some(x=>JSON.stringify(x).includes(task.taskId))).toBe(false);
+ expect((await audit({coordinatorSub:c2.sub,taskId:task.taskId}))).toHaveLength(0);
+},60000);
+
+run('完整回复闭环：阻塞、补充、交卷、退回、重交、下一指令、最终通过；历史不覆写',async()=>{
+ const task=await open(c1,'alpha','reply-chain');
+ await command(c1,task.taskId,task.version,'dispatch','第一轮独立实施',{executorSub:a.sub,lane:'red'});
+ expect((await next(b,true)).status).toBe('idle');
+ const l1=await claim(a,task.taskId);
+ const blocked=await block(a,l1);
+ const supplemented=await command(c1,task.taskId,blocked.version,'supplement','补齐合成物料',{executorSub:a.sub});
+ const l2=await claim(a,task.taskId);expect(l2.leaseId).not.toBe(l1.leaseId);
+ expect(l2.version).toBeGreaterThanOrEqual(supplemented.version);
+ await expect(submit(a,l1,'合成旧租约报告禁止迟到交卷')).rejects.toThrow();
+ const report1=await submit(a,l2,'第一轮合成报告：仅完成部分验收。');
+ expect(report1.state).toBe('awaiting_reply');
+ const prefix=await audit({taskId:task.taskId});
+ await expect(command(c1,task.taskId,report1.version,'rework','不可转给其他公司席位独立审查',{reportId:report1.reportId,executorSub:b.sub})).rejects.toThrow();
+ const returned=await command(c1,task.taskId,report1.version,'rework','补足缺失的证据',{reportId:report1.reportId,executorSub:a.sub});
+ const l3=await claim(a,task.taskId);expect(l3.version).toBeGreaterThanOrEqual(returned.version);
+ const report2=await submit(a,l3,'第二轮合成报告：全部补测试通过。');
+ await command(c1,task.taskId,report2.version,'next','下一条指令：复核上线入口',{reportId:report2.reportId,executorSub:a.sub});
+ const l4=await claim(a,task.taskId);
+ const report3=await submit(a,l4,'第三轮合成报告：上线入口核验完成。');
+ const done=await command(c1,task.taskId,report3.version,'accept','合成裁决：任务通过',{reportId:report3.reportId});
+ expect(done.state).toBe('done');
+ const ownReceipts=(await next(a,false)).recentAcceptances??[];
+ expect(ownReceipts.some((row:any)=>row.taskId===task.taskId && row.reportId===report3.reportId && row.message==='合成裁决：任务通过')).toBe(true);
+ expect(JSON.stringify((await next(b,false)).recentAcceptances??[])).not.toContain(report3.reportId);
+ const full=await audit({taskId:task.taskId});
+ expect(full.length).toBeGreaterThan(prefix.length);
+ for(const event of prefix)expect(full.some(x=>JSON.stringify(x)===JSON.stringify(event))).toBe(true);
+ for(const snippet of ['第一轮独立实施','合成阻塞','补齐合成物料','第一轮合成报告','补足缺失的证据','第二轮合成报告','下一条指令','第三轮合成报告','合成裁决：任务通过'])expect(JSON.stringify(full)).toContain(snippet);
+},60000);
+
+run('指定执行者会话租约释放不波及其他会话，旧租约不可写，可重新认领',async()=>{
+ const t1=await open(c1,'alpha','revoke-one');
+ const t2=await open(c2,'alpha','keep-other');
+ await command(c1,t1.taskId,t1.version,'dispatch','第一会话指令',{executorSub:a.sub,lane:'red'});
+ await command(c2,t2.taskId,t2.version,'dispatch','旁路会话指令',{executorSub:d.sub,lane:'red'});
+ const l1=await claim(a,t1.taskId),l2=await claim(d,t2.taskId);
+ await releaseDualLeases(db,{kind:'session',id:a.sessionId,sub:a.sub});
+ await expect(submit(a,l1,'合成撤销旧租约不得提交报告')).rejects.toThrow();
+ const report2=await submit(d,l2,'旁路合成报告：未受另一会话撤销影响。');
+ expect(report2.state).toBe('awaiting_reply');
+ await command(c2,t2.taskId,report2.version,'accept','旁路报告通过',{reportId:report2.reportId});
+ const fresh={...a,sessionId:a.sessionId+'-new'};
+ const l3=await claim(fresh,t1.taskId);expect(l3.leaseId).not.toBe(l1.leaseId);
+ const report3=await submit(fresh,l3,'重认领合成报告：新会话新租约有效。');
+ expect(report3.state).toBe('awaiting_reply');
+ await command(c1,t1.taskId,report3.version,'accept','新租约报告通过',{reportId:report3.reportId});
+},60000);
+
+run('独立连接模拟真实租约过期后再领取，早先持有者和旧代次均不能交卷',async()=>{
+ const t=await open(c1,'alpha','expired-lease');
+ await command(c1,t.taskId,t.version,'dispatch','合成可回收指令',{lane:'red'});
+ const first=await claim(a,t.taskId);
+ // Modify only the specific synthetic row in a fresh local test DB.
+ const row=new RecordId('company_meta','dual:task:'+t.taskId);
+ await second.query('UPDATE ONLY $row SET lease.expiresAt=1;',{row});
+ await expect(submit(a,first,'合成过期租约不能完成迟到交卷。')).rejects.toThrow();
+ const secondLease=await claim(b,t.taskId);
+ expect(secondLease.leaseId).not.toBe(first.leaseId);
+ expect(secondLease.version).toBeGreaterThan(first.version);
+ await expect(submit(a,first,'合成过期的旧代次不能写入新投递。')).rejects.toThrow();
+ const report=await submit(b,secondLease,'合成新代次报告：过期后可安全接管。');
+ await command(c1,t.taskId,report.version,'accept','过期接管报告通过',{reportId:report.reportId});
+ expect(JSON.stringify(await audit({taskId:t.taskId}))).toContain('合成新代次报告');
+},60000);
+
+run('同主体的两个会话独立：单会话回收只释放目标，全主体回收释放剩余会话',async()=>{
+ const t1=await open(c1,'alpha','session-target-one');
+ const t2=await open(c1,'alpha','session-target-two');
+ await command(c1,t1.taskId,t1.version,'dispatch','第一会话待处理',{executorSub:a.sub,lane:'red'});
+ const firstLease=await claim(a,t1.taskId);
+ await command(c1,t2.taskId,t2.version,'dispatch','同主体另一个会话待处理',{executorSub:a.sub,lane:'red'});
+ const sibling={...a,sessionId:a.sessionId+'-sibling'};
+ const siblingLease=await claim(sibling,t2.taskId);
+ await releaseDualLeases(db,{kind:'session',id:a.sessionId,sub:a.sub});
+ await expect(submit(a,firstLease,'合成指定会话已回收，不可交卷')).rejects.toThrow();
+ const kept=await next(sibling,true);
+ expect(kept.next.taskId).toBe(t2.taskId);
+ expect(kept.next.leaseId).toBe(siblingLease.leaseId);
+ await releaseDualLeases(db,{kind:'sub',id:a.sub,sub:a.sub});
+ await expect(submit(sibling,siblingLease,'合成全主体回收，其他会话租约不可交卷')).rejects.toThrow();
+ const fresh={...a,sessionId:a.sessionId+'-fresh'};
+ // Claim order is not an acceptance condition; each actual assignment must get a new lease.
+ const claimed=await next(fresh,true);
+ const original={[t1.taskId]:firstLease.leaseId,[t2.taskId]:siblingLease.leaseId};
+ expect(claimed.status).toBe('claimed');
+ expect(claimed.next.leaseId).not.toBe(original[claimed.next.taskId]);
+ const firstReport=await submit(fresh,claimed.next,'合成回收后激活新会话，完成一条报告。');
+ await command(c1,claimed.next.taskId,firstReport.version,'accept','合成一条报告通过',{reportId:firstReport.reportId});
+ const remaining=await next(fresh,true);
+ expect(remaining.status).toBe('claimed');
+ expect(remaining.next.taskId).not.toBe(claimed.next.taskId);
+ expect(remaining.next.leaseId).not.toBe(original[remaining.next.taskId]);
+ const m=await submit(fresh,remaining.next,'合成回收后激活新会话，完成剩余报告。');
+ await command(c1,remaining.next.taskId,m.version,'accept','合成剩余报告通过',{reportId:m.reportId});
+},60000);
+
+run('到期周期回收不依赖后续领取；连续清扫只产生一个过期事件',async()=>{
+ const t=await open(c1,'alpha','periodic-expire');
+ await command(c1,t.taskId,t.version,'dispatch','等待自动过期的合成指令',{executorSub:a.sub,lane:'red'});
+ const original=await claim(a,t.taskId);
+ const record=new RecordId('company_meta','dual:task:'+t.taskId);
+ await second.query('UPDATE ONLY $record SET lease.expiresAt=1;',{record});
+ await expireDualLeases(db);
+ const released=await db.select<{state:string;lease?:unknown;version:number}>(record);
+ expect(released?.state).toBe('queued');expect(released?.lease).toBeUndefined();
+ expect(released?.version).toBeGreaterThan(original.version);
+ await expireDualLeases(second);
+ expect((await audit({taskId:t.taskId})).filter(x=>x.action==='lease_expired')).toHaveLength(1);
+ await expect(submit(a,original,'周期处理旧租约不能再交卷')).rejects.toThrow();
+ const freshLease=await claim(a,t.taskId);
+ expect(freshLease.leaseId).not.toBe(original.leaseId);
+ const report=await submit(a,freshLease,'合成报告：自动回收后可以重新执行。');
+ await command(c1,t.taskId,report.version,'accept','周期回收验证完成',{reportId:report.reportId});
+},60000);
+
+run('同主体同会话不同项目及泳道的并发认领不产生两个活动租约',async()=>{
+ const t1=await open(c1,'alpha','same-session-alpha');
+ const t2=await open(c3,'beta','same-session-beta');
+ await command(c1,t1.taskId,t1.version,'dispatch','跨队列竞争指令：alpha/red',{executorSub:g.sub,lane:'red'});
+ await command(c3,t2.taskId,t2.version,'dispatch','跨队列竞争指令：beta/blue',{executorSub:g.sub,lane:'blue'});
+ const [one,two]=await Promise.allSettled([
+  call(g,'work_next',{claim:true,project:'alpha',lane:'red'},db),
+  call(g,'work_next',{claim:true,project:'beta',lane:'blue'},second),
+ ]);
+ const claimed=[one,two].flatMap(x=>x.status==='fulfilled' && x.value.status==='claimed'?[x.value.next]:[]);
+ expect(claimed.length).toBeGreaterThanOrEqual(1);
+ // Idempotent same-session calls may return the same existing lease rather than a second claim.
+ expect(new Set(claimed.map(x=>x.leaseId)).size).toBe(1);
+ const [rows]=await db.query<[Array<{taskId:string;lease:{id:string}}>]>(
+  "SELECT taskId,lease FROM company_meta WHERE kind='dual_task' AND state='claimed' AND lease.sub=$sub AND lease.sid=$sid;",
+  {sub:g.sub,sid:g.sessionId});
+ expect(rows).toHaveLength(1);expect(rows[0]!.lease.id).toBe(claimed[0].leaseId);
+ const winning=claimed[0], owner=winning.taskId===t1.taskId?c1:c3;
+ const completed=await submit(g,winning,'合成报告：同时只允许一条活动租约。');
+ await command(owner,winning.taskId,completed.version,'accept','第一条并发指令完成',{reportId:completed.reportId});
+ const other=await next(g,true);
+ expect(other.status).toBe('claimed');expect(other.next.taskId).not.toBe(winning.taskId);
+ expect(other.next.leaseId).not.toBe(winning.leaseId);
+ const done=await submit(g,other.next,'合成报告：第二条仅在第一条完成后领取。');
+ await command(other.next.taskId===t1.taskId?c1:c3,other.next.taskId,done.version,'accept','第二条指令完成',{reportId:done.reportId});
+},60000);

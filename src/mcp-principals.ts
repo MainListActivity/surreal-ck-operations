@@ -8,13 +8,40 @@ import { CompanyError } from './core-errors.ts';
 import { coordinationRecord, type CoordinationGrant } from './coordination.ts';
 import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
+export type DualIdentity = 'coordinator' | 'executor';
+export interface DualIdentityFields {
+  identity?: DualIdentity;
+  coordinatorSub?: string;
+  lanes?: string[];
+}
+export interface CloudAgentEnrollment extends DualIdentityFields {
+  identityKey: string;
+  tenantId: string;
+  scope: McpScenarioScope;
+}
+
+export function parseDualIdentityFields(input: Record<string, unknown>): DualIdentityFields {
+  const {identity,coordinatorSub,lanes} = input;
+  if (identity === undefined) {
+    if (coordinatorSub !== undefined || lanes !== undefined) throw new CompanyError('invalid','专属协调者及泳道仅适用于执行者');
+    return {};
+  }
+  if (identity !== 'coordinator' && identity !== 'executor') throw new CompanyError('invalid','仅支持 coordinator / executor 身份');
+  if (identity !== 'executor' && (coordinatorSub !== undefined || lanes !== undefined))
+    throw new CompanyError('invalid','仅执行者可设置专属协调者及泳道');
+  if (coordinatorSub !== undefined && (typeof coordinatorSub !== 'string' || !MCP_PRINCIPAL_SUB.test(coordinatorSub)))
+    throw new CompanyError('invalid','coordinatorSub 无效');
+  if (lanes !== undefined && (!Array.isArray(lanes) || lanes.length > 100 || lanes.some(x => typeof x !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(x))))
+    throw new CompanyError('invalid','lanes 无效');
+  return {identity,...(typeof coordinatorSub==='string'?{coordinatorSub}:{}),...(Array.isArray(lanes)?{lanes:[...new Set(lanes as string[])].sort()}: {})};
+}
 export interface McpPrincipal {
   sub: string;
   providers: string[];
   label: string;
   enabled: boolean;
   updated_at?: string;
-  cloudAgent?: { identityKey: string; tenantId: string; scope: McpScenarioScope };
+  cloudAgent?: CloudAgentEnrollment;
 }
 
 export const MCP_PRINCIPALS_RECORD = new RecordId('company_meta', 'mcp_principals');
@@ -27,9 +54,12 @@ const row = (value: unknown): McpPrincipal | undefined => {
   if (typeof item.sub !== 'string' || !Array.isArray(item.providers)) return undefined;
   const agent = item.cloudAgent as Record<string,unknown> | undefined;
   // Malformed enrollment metadata must not silently make an enrolled agent a legacy principal.
-  const cloudAgent = agent && typeof agent.identityKey === 'string' && typeof agent.tenantId === 'string' &&
-    typeof agent.scope === 'string' && isMcpScenarioScope(agent.scope)
-    ? {identityKey:agent.identityKey,tenantId:agent.tenantId,scope:agent.scope} : undefined;
+  let cloudAgent:CloudAgentEnrollment|undefined;
+  if (agent && typeof agent.identityKey === 'string' && typeof agent.tenantId === 'string' &&
+      typeof agent.scope === 'string' && isMcpScenarioScope(agent.scope)) {
+    try { cloudAgent = {identityKey:agent.identityKey,tenantId:agent.tenantId,scope:agent.scope,...parseDualIdentityFields(agent)}; }
+    catch { /* malformed identity metadata disables principal, never falls back to legacy */ }
+  }
   return {
     sub: item.sub,
     providers: item.providers.filter((provider): provider is string => typeof provider === 'string'),
@@ -76,7 +106,11 @@ export async function mcpPrincipalUpsert(db: Surreal, principal: McpPrincipal, c
   }
   const principals = await mcpPrincipalsOf(db);
   const rest = principals.filter((item) => item.sub !== principal.sub);
-  const cloudAgent = principals.find(p=>p.sub===principal.sub)?.cloudAgent;
+  const existing = principals.find(p=>p.sub===principal.sub);
+  const cloudAgent = existing?.cloudAgent;
+  if (cloudAgent?.identity && principal.enabled === true) {
+    throw new CompanyError('conflict','双身份主体不得通过旧主体接口重新授权，请使用云 Agent 入职链路');
+  }
   const next = [...rest, { ...principal, ...(cloudAgent ? {cloudAgent} : {}), updated_at: new Date().toISOString() }];
   try {
     await db.query(`BEGIN;

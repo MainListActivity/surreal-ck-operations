@@ -1,0 +1,41 @@
+# 两个协同席位：老板操作与阶段一验收
+
+仅对 `mcp.agent.onboard` **显式**登记 `identity` 的云 Agent 启用。历史员工岗位和旧 `company.work` 连接不迁移。阶段一不访问 R2、不新增 MCP 工具、不派第三方独立复验。已登记的旧身份不能同名静默升级为新身份。
+
+## 老板：开通、对话、回放
+
+以下使用合成标识；将项目替换为既有授权项目。本机 `sck owner <命令> '<JSON>'` 与云端已验证老板的 `POST /api/cmd`（`{command,input}`）同义。不要把入职的单次登录 URL 写入任务或报告。
+
+1. 一条命令开协调任务并创建/复用同权限的协调者：
+
+   ```sh
+   sck owner mcp.coordination.open '{"coordinator":{"identityKey":"coord-stage-one","identity":"coordinator","label":"合成协调者","scope":"product.iterate","projects":["iteration_verify"]},"project":"iteration_verify","title":"合成验收","message":"请核验指定流程，并在收到报告后明确回复。","requestKey":"stage1-open-01"}'
+   ```
+
+   记下返回的 taskId 和协调者 sub。已有协调者可传 `coordinatorSub` 替代 `coordinator`。之后用同一命令传 coordinatorSub、project、taskId、message、**新** requestKey 续对话，不另开单。对同一请求重试须保留 requestKey。入职重试时返回的一次性链接属于入职流程，不作为工单回执或审计内容。
+2. 开执行者：`sck owner mcp.agent.onboard '{"identityKey":"exec-stage-one","identity":"executor","scope":"product.iterate","projects":["iteration_verify"],"coordinatorSub":"<协调者sub>","lanes":["docs"]}'`；省略 coordinatorSub 为项目公共池，省略 lanes 仅领取无泳道指令。专属执行者只能接绑定协调者的同场景、同项目指令。若需要代码权限，显式按既有规则设置 codeProjects、roles。
+3. 按四个可选过滤项回放：`sck owner mcp.coordination.audit '{"coordinatorSub":"<协调者sub>","executorSub":"<执行者sub>","project":"iteration_verify","taskId":"<任务ID>","limit":20}'`。用返回的 nextCursor 作为下一页 after。筛执行者时返回相关任务从老板开单到最终答复的上下文。老板端运维页面提供相同开单、续对话、四维审计/翻页操作；每个任务按版本有序。普通 MCP 主体没有老板命令。
+
+## Agent 协议
+
+| 身份／阶段 | 复用的工具与输入 | 可核对的结果 |
+| --- | --- | --- |
+| 协调者 | work_next、coordination_progress、coordination_task(taskId)；也可 coordination_create(project,title,message,requestKey) | 仅本人授权项目内的协调任务，可读报告正文；无工作返回 idle |
+| 开单 → 派单 | coordination_dispatch(taskId,expectedVersion,action=dispatch,message,requestKey[,executorSub,lane]) | queued；不创建旧员工任务或 QA 租约 |
+| 执行者 | work_next(claim=true[,project,lane]) | 仅获分配/池中合格指令；认领前不返回正文；他人不能领取或读出已认领指令 |
+| 受阻／补充 | task_block(taskId,leaseId,reason,requestKey) → 协调者 coordination_dispatch(action=supplement,...) | blocked → queued，保留原阻塞、补充说明 |
+| 交卷／回复 | task_submit(taskId,leaseId,reportMarkdown,requestKey) → 协调者 coordination_dispatch(action=accept/rework/next,reportId,expectedVersion,message,requestKey,taskId) | awaiting_reply；只有 accept 结案，本人之后的 work_next 附 recentAcceptances 原文；rework/next 发给报告原作者；错报告/旧版本不推进 |
+| 执行者不得自由聊天或复验别人的交卷 | 服务端只开放 work_next/task_submit/task_block 三项协同工具；无 task_review | 工具列表与直调都拒绝越界；原场景项目辅助工具仍按授权裁剪 |
+
+租约绑定已验证的 subject、IdP 会话及新租约 ID；同一会话最多一份活跃指令。授权时效用数据库时间判定（30 分钟），并不依赖定时清理的准点程度。现有分钟作业每次最多清 50 个到期租约；领取路径亦可当场回收，到期或撤销后旧租约交卷拒绝。会话级吊销保留同主体其他会话；按 sub 吊销回收其全部租约。任务状态版本、追加事件与幂等证明同处一个数据库事务；无更新或删除历史报告/回复的业务命令。该边界不声称能够防住拥有破坏数据库权限的运维管理员。
+
+## 可重复的验收
+
+- **隔离**：安装公司 fork 后，从根运行：
+  ```sh
+  RUN_COORDINATION_FORK_TESTS=1 SCK_TEST_SURREAL_BIN=/path/to/company-fork/surreal bun test tests/dual-queue.fork.test.ts owner-end/tests/mcp-dual-identity.fork.test.ts owner-end/tests/mcp-agent-access.fork.test.ts
+  bun test owner-end/tests/mcp-dual-identity.test.ts owner-end/tests/mcp-agent-access.test.ts owner-end/tests/command-routing.test.ts
+  ```
+  fixture 使用独立随机端口临时真库、合成授权资料；测试内容包括 HTTP MCP SDK、实际老板云接口及 CLI、双连接并发、同会话跨泳道竞争、过期/吊销重领、旧租约迟到失败、阻塞补充、强制回复、幂等、历史原文及四维分页。数据库连接和测试进程结束后回收。不把隔离实测冒充生产。
+- **生产（宿主合成验收）**：记录已确认的同 SHA 发行、部署、执行端版本和实际时间。仅使用隔离项目中 1 位协调者和 2 位合成执行者，收集脱敏的 eventKey/taskId/state/reportId、领取赢家数、落败者无正文、错方向结果。试一次按 sessionId 吊销，不影响另一会话；重领后旧租约不得提交。以阻塞→补指令→交卷待回复→退回→再交→通过走通，翻页回放正文。另走 next、新指令与末次 accept。核对旧 company.work 工具列表与既有工作流未被迁移。最终吊销测试主体，不回删业务审计。不要截图或入库凭据。
+- **部署回退**：降回不认识双身份的版本前，先停用本次新建主体、吊销其会话；不要让旧节点把显式执行者按旧身份解释。存量老板/员工连接无需重建。R2 图片直传、永久正文与 LRU 等待阶段二，不计入阶段一验收。

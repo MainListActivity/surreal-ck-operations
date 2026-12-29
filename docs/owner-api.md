@@ -77,6 +77,8 @@
 | 登记或更新一个 MCP 主体（仅老板；providers 为允许的员工 provider 列表，enabled=false 即停用） | `sck owner mcp.principal.set '{"sub":"devin-cloud-user","providers":["devin-cloud"],"label":"Devin Cloud","enabled":true}'` |
 | 近 7 天「令牌有效但主体未登记/已停用」的 MCP 尝试（仅老板；按 sub 聚合，最多 20 条） | `sck owner mcp.principal.pending '{}'` |
 | 云 Agent 无密码入职 / 同权限重发单次浏览器登录 URL（仅老板，见 [入职文档](mcp-cloud-agent-onboarding.md)） | `sck owner mcp.agent.onboard '{"identityKey":"qa-cloud","scope":"product.iterate","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
+| 为协调者开任务或追加老板对话（可合并入职，见[双身份说明](dual-identity-cooperation.md)） | `sck owner mcp.coordination.open '{"coordinatorSub":"<sub>","project":"iteration_verify","title":"合成验收","message":"核验客户端","requestKey":"open-001"}'` |
+| 完整回放单向指令、阻塞、报告、回复（按协调者/执行者/项目/任务，支持分页） | `sck owner mcp.coordination.audit '{"project":"iteration_verify","taskId":"<任务ID>","limit":20}'` |
 | 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
 | 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |

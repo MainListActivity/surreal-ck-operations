@@ -16,6 +16,7 @@ import type {Env} from '../src/env.ts';
 const run=test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1');
 const issuer='https://cloud-agent-idp.fixture.invalid/t/company', tenant='fixture-company';
 const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cloud-agent-session-fixture', sibling='cloud-agent-sibling-fixture';
+const dualKey='cloud-agent-dual-fixture',dualSub='cloud-agent-dual-fixture-sub';
 const secret='y'.repeat(43); // synthetic only, never printed
 const link='https://auth.maplayer.top/api/agent-login?code='+secret;
 const ownerInput={identityKey:key,scope:'product.iterate',projects:['prod'],roles:['engineering','qa'],codeProjects:['prod']};
@@ -31,8 +32,12 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
   const raw=(await req.formData()).get('token'); const sid=tokenSessions.get(String(raw));
   return Response.json(sid ? (revokedSessions.has(sid)?{active:false}:{active:true,session_id:sid}) : {active:true});
  }
- if(url.pathname.endsWith('/agent-identities'))return Response.json({identity_key:key,user:{id:sub,user_id:sub,identity_key:key,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
- if(url.pathname.endsWith('/login-links')){minted++;return Response.json({grant_id:'fixture-grant',user_id:sub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
+ if(url.pathname.endsWith('/agent-identities')){
+  const identityKey=(await req.json() as {identity_key:string}).identity_key;
+  const userSub=identityKey===dualKey?dualSub:sub;
+  return Response.json({identity_key:identityKey,user:{id:userSub,user_id:userSub,identity_key:identityKey,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
+ }
+ if(url.pathname.endsWith('/login-links')){minted++;const userSub=url.pathname.includes('/'+dualKey+'/')?dualSub:sub;return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
  const view=(sid:string)=>({session_id:sid,user_id:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
  if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
  for(const sid of [session,sibling]) {
@@ -136,4 +141,32 @@ run('real DB+HTTP cloud and CLI enrollment/reissue/list/revoke, same credential 
  expect((await fetch(origin+'/api/mcp/g/'+secret,{method:'POST',body:'{}'})).status).toBe(410);
  const dbState=await db.db.query('SELECT * FROM company_meta; SELECT * FROM ops_audit;');
  expect(JSON.stringify(dbState).includes(secret)).toBe(false);
+},60000);
+
+run('real fork owner API and local CLI open coordinator task, append owner dialogue, replay immutable journal and guard non-owner',async()=>{
+ const onboarding={...ownerInput,identity:'coordinator',identityKey:dualKey};
+ const one={coordinator:onboarding,project:'prod',title:'dual fixture',message:'initial synthetic instruction',requestKey:'owner-dual-open-1'};
+ const denied=await cloud('mcp.coordination.open',one,'not-owner');expect(denied.status).toBe(403);
+ const opened=await cloud('mcp.coordination.open',one);
+ expect(opened.status).toBe(200);expect(opened.body.result.permissions).toMatchObject({sub:dualSub,identity:'coordinator'});
+ expect(opened.body.result.loginUrl===link).toBe(true);
+ const taskId=opened.body.result.task.taskId;expect(typeof taskId).toBe('string');
+ const openedAgain=await cloud('mcp.coordination.open',one);
+ expect(openedAgain.body.result.task.taskId).toBe(taskId);
+ const follow={coordinatorSub:dualSub,project:'prod',taskId,title:'dual fixture',message:'additional synthetic owner dialogue',requestKey:'owner-dual-dialogue-1'};
+ const continued=await cli('mcp.coordination.open',follow);
+ expect(continued.code).toBe(0);expect(continued.body.taskId).toBe(taskId);
+ const query={coordinatorSub:dualSub,project:'prod',taskId,limit:1};
+ const list=await cloud('mcp.coordination.audit',query);
+ expect(list.status).toBe(200);expect(list.body.result.events).toHaveLength(1);
+ expect(list.body.result.events[0].message).toBe(one.message);
+ const next=await cli('mcp.coordination.audit',{...query,after:list.body.result.nextCursor});
+ expect(next.code).toBe(0);expect(next.body.events).toHaveLength(1);
+ expect(next.body.events[0].message).toBe(follow.message);
+ expect((await cloud('mcp.coordination.audit',query,'not-owner')).status).toBe(403);
+ expect((await cloud('mcp.coordination.audit',{...query,project:'outside'})).body.result.events).toEqual([]);
+ const wrong=await cli('mcp.coordination.open',{...follow,project:'outside',requestKey:'owner-dual-outside'});
+ expect(wrong.code).toBe(1);
+ const state=await db.db.query('SELECT * FROM company_meta; SELECT * FROM ops_audit; SELECT * FROM audit;');
+ expect(JSON.stringify(state).includes(secret)).toBe(false);
 },60000);
