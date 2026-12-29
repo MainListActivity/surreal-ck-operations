@@ -7,6 +7,7 @@ import { readConfig, type Env } from './env.ts';
 import { readServerEnvironment, type ServerEnvironment } from './server-env.ts';
 import { createMcpJobRunners } from './mcp-job-runners.ts';
 import { installMcpRunners } from './mcp-runner-host.ts';
+import { createOAuthIncidentRunner, parseOAuthIncidentGrant } from '../../src/mcp-oauth-incident.ts';
 import { readReportStore } from './r2-report-host.ts';
 import { sessionsOf } from './db.ts';
 import worker from './worker.ts';
@@ -117,9 +118,13 @@ if (import.meta.main) {
     const cfg = readConfig(env);
     // v0.13.153：经 ops_job 把 verify_auth_ticket / cloud_diagnose 交给 Mac 原生执行端；
     // Worker 不走此分支，未注入时两工具 fail-closed（not_configured）。
+    const incidentGrant = parseOAuthIncidentGrant(process.env.SCK_OAUTH_INCIDENT_GRANT ?? '');
+    const incidentCredential = process.env.SCK_OAUTH_INCIDENT_IDP_READ_TOKEN ?? '';
+    const oauthIncident = incidentGrant && incidentGrant.tenantId === cfg.idp.tenantId && incidentCredential && incidentCredential !== process.env.IDP_ADMIN_TOKEN
+      ? createOAuthIncidentRunner(incidentGrant, incidentCredential) : undefined;
     installMcpRunners({...createMcpJobRunners({
       db: () => sessionsOf(cfg).gateway(),
-    }), reportStore: readReportStore()});
+    }), reportStore: readReportStore(), oauthIncident});
     const backend = createOwnerServer({
       env,
       publicOrigin: process.env.OWNER_PUBLIC_ORIGIN ?? 'https://company.maplayer.top',
