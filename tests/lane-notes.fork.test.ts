@@ -727,3 +727,43 @@ run('分析失败登记：提交前冲突或提交后丢回执，只计一次且
     expect(rows).toEqual([{ attempts: 1, error: 'model/' + (committed ? 'backup' : 'primary') + ': upstream_error 译文服务返回 403' }]);
   }
 });
+
+run('主线路持续超时后独立备用成功，旧补跑超时只恢复一次，耗时刷新', async () => {
+  const { analyzeTurns } = await import('../src/turn-analysis.ts');
+  const { analyzeTurnWith } = await import('../owner-end/src/turn-analyst.ts');
+  const { sha256Hex } = await import('../src/sha256.ts');
+  // 清空前序用例留在同一隔离库内的待重试合成记录。
+  for (let i = 0; i < 20; i++) {
+    const result = await analyzeTurns(db.db, async () => ({ status: "completed", confidence: "high", summary: "fixture" }), Date.now()+9*3600000);
+    if (!result.analyzed) break;
+  }
+  const ref = new RecordId('task', (await task('超时恢复')).id);
+  const calls: string[] = [];
+  const fetcher = (async (_url: unknown, init?: RequestInit) => {
+    const req: { model: string } = JSON.parse(String(init?.body));
+    calls.push(req.model);
+    if (req.model === 'primary') throw Object.assign(new Error(), { name: 'TimeoutError' });
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ status: 'completed', confidence: 'high', summary: 'ok' }) } }] });
+  }) as typeof fetch;
+  const config = { baseUrl: 'https://fixture.invalid', model: 'primary', apiKey: 'fixture' };
+  const primary = analyzeTurnWith(config, fetcher);
+  const both = analyzeTurnWith({ ...config, fallbackModel: 'backup' }, fetcher);
+  const id = new RecordId('audit', crypto.randomUUID());
+  await db.db.query("CREATE $id SET task=$ref, action='submit', evidence='fixture', at=time::now();", { id, ref });
+  await analyzeTurns(db.db, primary);
+  await analyzeTurns(db.db, primary, Date.now()+660000);
+  await analyzeTurns(db.db, both, Date.now()+9*3600000, true);
+  expect(calls).toEqual(['primary','primary','backup']);
+  const src = new RecordId('audit', crypto.randomUUID());
+  await db.db.query(`CREATE $src SET task=$ref, action='submit', evidence='legacy', at=time::now();
+    CREATE $rid SET source=$src, task=$ref, action='submit', source_hash=$hash, attempts=4,
+      failed_at=time::now()-1h, elapsed_ms=40007, error='manual: upstream_error 译文服务超时';`,
+    { src, ref, rid: new RecordId('turn_analysis', String(src.id)), hash:sha256Hex('legacy') });
+  await analyzeTurns(db.db, primary);
+  await analyzeTurns(db.db, both, Date.now(), true);
+  await analyzeTurns(db.db, both, Date.now()+9*3600000, true);
+  expect(calls).toEqual(['primary','primary','backup','backup']);
+  const [rows] = await db.db.query<[Array<{summary:string;elapsed_ms:number}>]>('SELECT summary,elapsed_ms FROM turn_analysis WHERE task=$ref;', { ref });
+  expect(rows.length).toBe(2);
+  for (const row of rows) { expect(row.summary).toBe('ok'); expect(row.elapsed_ms).toBeLessThan(40007); }
+});

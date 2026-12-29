@@ -17,6 +17,8 @@ export const ANALYSES_PER_RUN = 2;
 const SUMMARY_LIMIT = 400, NEXT_LIMIT = 800, NEED_LIMIT = 200, NEEDS_MAX = 5;
 const WINDOW_DAYS = 3;
 const MAX_ATTEMPTS = 3;
+// 旧补跑第四次只走主模型。仅允许独立备用接手一次，普通失败仍为三次封顶。
+const MANUAL_TIMEOUT = 'manual: upstream_error 译文服务超时';
 const RETRY_MS = 10 * 60_000;
 // 第三次留到另一个时段，避开同一波上游故障。
 const RECOVERY_MS = 8 * 60 * 60_000;
@@ -73,7 +75,7 @@ interface AuditRow { id: RecordId; task: RecordId; action: string; evidence: str
  * 分析最近还没分析过的结果，每轮最多 ANALYSES_PER_RUN 条（与补译共用老板端的一分钟）。先分析没失败过的；失败后分别隔 10 分钟、8 小时再试，
  * 三次后放弃。写库用审计行做键，同一条结果只有一条分析。
  */
-export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date.now()): Promise<{ analyzed: number; failed: number }> {
+export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date.now(), distinctBackup = false): Promise<{ analyzed: number; failed: number }> {
   const result = { analyzed: 0, failed: 0 };
   // 心跳：返工消息只在分析任务确实在跑时才等分析（见 OutboundMessageStore.awaitingAnalysis）。
   await db.query('UPSERT company_meta:analysis SET at = time::now();').catch(() => undefined);
@@ -82,8 +84,8 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
     `SELECT id, at FROM audit WHERE at > time::now() - ${WINDOW_DAYS}d AND action IN $actions
       AND type::is_string(evidence) AND evidence != '' AND !string::starts_with(evidence, '【通道回滚】')
       AND id NOT IN (SELECT VALUE source FROM turn_analysis WHERE at > time::now() - ${WINDOW_DAYS}d
-        AND (summary != NONE OR attempts >= $max OR failed_at >= <datetime>$cutoff OR (attempts = 2 AND failed_at >= <datetime>$recovery)))
-      ORDER BY at DESC LIMIT 60;`, { actions: [...ANALYSIS_ACTIONS], max: MAX_ATTEMPTS, recovery: new Date(now - RECOVERY_MS).toISOString(), cutoff: new Date(now - RETRY_MS).toISOString() });
+        AND (summary != NONE OR (attempts >= $max AND !($distinctBackup AND attempts = 4 AND error = $manualTimeout)) OR failed_at >= <datetime>$cutoff OR (attempts = 2 AND failed_at >= <datetime>$recovery)))
+      ORDER BY at DESC LIMIT 60;`, { actions: [...ANALYSIS_ACTIONS], max: MAX_ATTEMPTS, distinctBackup, manualTimeout: MANUAL_TIMEOUT, recovery: new Date(now - RECOVERY_MS).toISOString(), cutoff: new Date(now - RETRY_MS).toISOString() });
   if (!candidates?.length) return result;
   const [done] = await db.query<[Array<{ source: RecordId; summary?: string; attempts?: number; error?: string; failed_at?: unknown }>]>(
     'SELECT source, summary, attempts, error, failed_at FROM turn_analysis WHERE source IN $ids;', { ids: candidates.map(row => row.id) });
@@ -91,13 +93,23 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
   const failedAt = (row: { id: RecordId }) => { const at = prior.get(String(row.id.id))?.failed_at; return at ? new Date(at as string).getTime() || 0 : 0; };
   const pending = candidates.filter(row => {
     const seen = prior.get(String(row.id.id));
-    return !seen || (!seen.summary && (seen.attempts ?? 0) < MAX_ATTEMPTS && failedAt(row) < now - (seen.attempts === 2 ? RECOVERY_MS : RETRY_MS));
+    return !seen || (!seen.summary && ((seen.attempts ?? 0) < MAX_ATTEMPTS ||
+      (distinctBackup && seen.attempts === 4 && seen.error === MANUAL_TIMEOUT)) && failedAt(row) < now - (seen.attempts === 2 ? RECOVERY_MS : RETRY_MS));
   }).sort((a, b) => failedAt(a) - failedAt(b)).slice(0, ANALYSES_PER_RUN);
   if (!pending.length) return result;
   const [rows] = await db.query<[AuditRow[]]>('SELECT id, task, action, evidence, at FROM audit WHERE id IN $ids;', { ids: pending.map(row => row.id) });
   for (const row of rows ?? []) {
     const rid = new RecordId('turn_analysis', String(row.id.id));
     const hash = sha256Hex(row.evidence);
+    const recovery = prior.get(String(row.id.id))?.attempts === 4;
+    if (recovery) {
+      const [claimed] = await db.query<[unknown[]]>(
+        `UPDATE $rid SET attempts = 5, elapsed_ms = NONE, error = 'backup: pending', at = time::now()
+         WHERE summary = NONE AND attempts = 4 AND error = $manualTimeout AND source = $source
+           AND source_hash = $hash AND task = $task AND action = $action RETURN AFTER;`,
+        { rid, manualTimeout: MANUAL_TIMEOUT, source: row.id, hash, task: row.task, action: row.action });
+      if (!claimed.length) continue;
+    }
     let stage = 'load';
     const started = Date.now();
     try {
@@ -107,7 +119,7 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
       if (!task || task.state === 'void') {
         // 任务已作废：不花模型额度，记一条放弃，之后不再选中。
         await db.query('UPSERT $rid SET source = $source, task = $task, action = $action, source_hash = $hash, attempts = $max, failed_at = time::now(), at = time::now();',
-          { rid, source: row.id, task: row.task, action: row.action, hash, max: MAX_ATTEMPTS });
+          { rid, source: row.id, task: row.task, action: row.action, hash, max: recovery ? 5 : MAX_ATTEMPTS });
         continue;
       }
       const shown = clip(row.evidence);
@@ -146,7 +158,7 @@ export async function analyzeTurns(db: Surreal, analyze: AnalyzeTurn, now = Date
         console.warn('turn_analysis: model_forbidden', JSON.stringify({ lane, status: 403, attempt: previous + 1 }));
       }
       const params = { rid, source: row.id, task: row.task, action: row.action, hash, error: reason,
-        elapsed: Date.now() - started, previous, nextAttempt: previous + 1 };
+        elapsed: Date.now() - started, previous: recovery ? 5 : previous, nextAttempt: previous + 1 };
       // 仅重试诊断写入。第一次已提交但响应丢失时，条件阻止再计数及覆盖更新的结果。
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
