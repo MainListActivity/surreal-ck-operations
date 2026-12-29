@@ -169,7 +169,7 @@ async function audited<T>(db: Surreal, base: AuditBase, run: () => Promise<T>): 
     throw error;
   }
   // mcp.grant.issue 的完整接入地址只回执给老板一次；审计只存脱敏结果摘要，不落 url/code。
-  const auditResult = base.command === 'mcp.agent.onboard' ? mcpAgentAuditSafe(result) : result;
+  const auditResult = (base.command === 'mcp.agent.onboard' || base.command === 'mcp.coordination.open') ? mcpAgentAuditSafe(result) : result;
   await audit(db, { ...base, outcome: 'ok', result: auditResult, summary });
   return result;
 }

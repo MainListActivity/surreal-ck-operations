@@ -1,5 +1,5 @@
 import { useLiveRefresh } from '../realtime.ts';
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { COMMAND_CATALOG } from '../../command-catalog.ts';
 import { outcomeText, runCommand } from '../api.ts';
 import { Empty, NoticeLine, PageHeader, Panel, Pre, timeText, useAction } from '../common.tsx';
@@ -38,7 +38,7 @@ interface ClientSecret {
   note: string;
 }
 
-const OPS_SECTIONS = [['ops-commands', '命令目录'], ['ops-quota', '订阅额度'], ['ops-jobs', '执行端作业'], ['ops-audit', '审计'], ['ops-read', '只读查询'], ['ops-idp', '身份服务'], ['ops-cf', 'Cloudflare'], ['ops-write', '直接写库']] as const;
+const OPS_SECTIONS = [['ops-commands', '命令目录'], ['ops-quota', '订阅额度'], ['ops-jobs', '执行端作业'], ['ops-audit', '审计'], ['ops-dual', '双身份协同'], ['ops-read', '只读查询'], ['ops-idp', '身份服务'], ['ops-cf', 'Cloudflare'], ['ops-write', '直接写库']] as const;
 
 const CLIENT_ROLES = ['gateway', 'viewer', 'automation', 'runner', 'migrator', 'agentClaims'] as const;
 
@@ -55,6 +55,7 @@ export function OpsPage() {
       <QuotaPanel />
       <JobsPanel />
       <AuditPanel />
+      <DualCoordinationPanel />
       <ReadSqlPanel />
       <IdpPanel />
       <CfApiPanel />
@@ -92,6 +93,71 @@ function CommandPanel() {
           </ul>
         </details>
       ))}
+    </Panel>
+  );
+}
+
+// ---- 双身份协同：老板命令执行及完整业务审计（不经过旧员工任务） ----
+
+function DualCoordinationPanel() {
+  const [coordinatorSub, setCoordinatorSub] = useState('');
+  const [executorSub, setExecutorSub] = useState('');
+  const [project, setProject] = useState('');
+  const [taskId, setTaskId] = useState('');
+  const [title, setTitle] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [opened, setOpened] = useState<unknown>();
+  const [audit, setAudit] = useState<Record<string,unknown>>();
+  const pending=useRef<{body:string,key:string}|undefined>(undefined);
+  const open = async () => {
+    if (!coordinatorSub.trim() || !project.trim() || !message.trim() || (!taskId.trim() && !title.trim())) return;
+    setBusy(true); setError(undefined); setOpened(undefined);
+    try {
+      const body={coordinatorSub:coordinatorSub.trim(),project:project.trim(),...(title.trim()?{title:title.trim()}:{}),message,
+        ...(taskId.trim()?{taskId:taskId.trim()}:{}),};
+      const serialized=JSON.stringify(body);
+      if(pending.current?.body!==serialized)pending.current={body:serialized,key:crypto.randomUUID()};
+      const out=await runCommand('mcp.coordination.open',{...body,requestKey:pending.current.key});
+      if (out.kind==='ok') {setOpened(out.result);setMessage('');pending.current=undefined;}
+      else setError(outcomeText(out,''));
+    } catch {setError('协调任务提交失败，请查询审计确认是否已入库');}
+    finally {setBusy(false);}
+  };
+  const load = async (next=false) => {
+    setBusy(true);setError(undefined);
+    try {
+      const out=await runCommand<Record<string,unknown>>('mcp.coordination.audit',{
+        ...(coordinatorSub.trim()?{coordinatorSub:coordinatorSub.trim()}:{}),
+        ...(executorSub.trim()?{executorSub:executorSub.trim()}:{}),
+        ...(project.trim()?{project:project.trim()}:{}),
+        ...(taskId.trim()?{taskId:taskId.trim()}:{}),
+        limit:50,...(next && audit?.nextCursor!==undefined?{after:audit.nextCursor}:{}),
+      });
+      if (out.kind==='ok') setAudit(out.result);
+      else setError(outcomeText(out,''));
+    } catch {setError('审计读取失败');}
+    finally {setBusy(false);}
+  };
+  return (
+    <Panel id="ops-dual" title="双身份协同" hint="仅老板：向已入职协调者发任务或追加对话；独立审计回放保留每条指令、报告、阻塞与回复的原文。">
+      <div class="button-row">
+        <label class="field"><span>协调者身份 ID</span><input value={coordinatorSub} onInput={e=>{setCoordinatorSub(e.currentTarget.value);setAudit(undefined);}} /></label>
+        <label class="field"><span>执行者身份 ID（审计过滤）</span><input value={executorSub} onInput={e=>{setExecutorSub(e.currentTarget.value);setAudit(undefined);}} /></label>
+        <label class="field"><span>项目 ID</span><input value={project} onInput={e=>{setProject(e.currentTarget.value);setAudit(undefined);}} /></label>
+        <label class="field"><span>任务 ID（已有任务 / 审计过滤）</span><input value={taskId} onInput={e=>{setTaskId(e.currentTarget.value);setAudit(undefined);}} /></label>
+      </div>
+      <label class="field"><span>任务标题（新建时必填）</span><input value={title} onInput={e=>setTitle(e.currentTarget.value)} /></label>
+      <label class="field"><span>老板指令正文</span><textarea value={message} onInput={e=>setMessage(e.currentTarget.value)} rows={4}/></label>
+      <div class="button-row">
+        <button type="button" disabled={busy||!coordinatorSub.trim()||!project.trim()||!message.trim()||(!taskId.trim()&&!title.trim())} onClick={()=>void open()}>交付协调任务 / 对话</button>
+        <button type="button" disabled={busy} onClick={()=>void load()}>查询审计</button>
+        <button type="button" disabled={busy||audit?.nextCursor==null} onClick={()=>void load(true)}>下一页</button>
+      </div>
+      {error?<p class="notice err">{error}</p>:null}
+      {opened!==undefined?<details open><summary>任务交付回执</summary><Pre value={opened}/></details>:null}
+      {audit!==undefined?<details open><summary>审计回放（完整正文）</summary><Pre value={audit}/></details>:null}
     </Panel>
   );
 }

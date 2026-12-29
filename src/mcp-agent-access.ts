@@ -3,10 +3,11 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { ROLES } from './contracts.ts';
 import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
-import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal } from './mcp-principals.ts';
+import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
+import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
 import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.session.list', 'mcp.session.revoke']);
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
@@ -107,34 +108,64 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   if (typeof scope !== 'string' || !isMcpScenarioScope(scope)) throw new CompanyError('invalid', '场景无效');
   const label = typeof input.label === 'string' ? input.label.trim() : identityKey;
   if (!label || label.length > 80 || /[\r\n]/.test(label)) throw new CompanyError('invalid', '标签无效');
-  const requested = parseCoordinationGrant({subject:'pending', enabled:true, projects:input.projects, tasks:[], roles:input.roles, codeProjects:input.codeProjects});
+  // Absence of identity is a reissue of the exact persisted enrollment only when this
+  // tenant/identityKey already has a principal. A fresh account always defaults to executor.
+  const before = (await mcpPrincipalsOf(db)).find(p=>p.cloudAgent?.identityKey===identityKey && p.cloudAgent.tenantId===cfg.tenantId);
+  const old = before?.cloudAgent;
+  const inherited = input.identity===undefined && old;
+  const dual = parseDualIdentityFields({
+    ...input,
+    identity: input.identity===undefined ? (before ? old?.identity : 'executor') : input.identity,
+    ...(inherited && input.coordinatorSub===undefined ? {coordinatorSub:old.coordinatorSub} : {}),
+    ...(inherited && input.lanes===undefined ? {lanes:old.lanes} : {}),
+  });
+  const oldGrant = inherited && before ? await db.select<Record<string,unknown>>(coordinationRecord('grant',before.sub)) : undefined;
+  const requested = parseCoordinationGrant({subject:'pending', enabled:true,
+    projects:input.projects ?? oldGrant?.projects, tasks:[],
+    roles:input.roles ?? oldGrant?.roles ?? (dual.identity ? ['engineering','qa'] : undefined),
+    codeProjects:input.codeProjects ?? oldGrant?.codeProjects});
+  const validateCoordinator = async (principals: McpPrincipal[]) => {
+    if (!dual.coordinatorSub) return;
+    const coordinator = principals.find(p=>p.sub===dual.coordinatorSub);
+    const g = await db.select<Record<string,unknown>>(coordinationRecord('grant',dual.coordinatorSub));
+    if (!coordinator?.enabled || coordinator.cloudAgent?.tenantId!==cfg.tenantId || coordinator.cloudAgent.identity!=='coordinator' ||
+        !g || g.subject!==coordinator.sub || g.enabled!==true ||
+        !requested.projects.every(p=>Array.isArray(g.projects) && g.projects.includes(p))) {
+      throw new CompanyError('invalid','专属协调者无效或未覆盖全部执行项目');
+    }
+  };
+  if (dual.coordinatorSub) await validateCoordinator(await mcpPrincipalsOf(db));
   if (requested.roles.some(r => !(ROLES as readonly string[]).includes(r)) || requested.roles.includes('owner') ||
       (scope === 'product.ops' && requested.codeProjects?.length)) throw new CompanyError('invalid', '岗位或代码权限越界');
   const ids = requested.projects.map(p => new RecordId('project', p));
   const [projects] = await db.query<[Array<{id: RecordId}>]>('SELECT id FROM project WHERE id IN $ids;', { ids });
   if (projects?.length !== ids.length) throw new CompanyError('invalid', '存在未登记项目');
-  const providers = [scope === 'company.self_upgrade' ? 'company-coordinator' : 'cloud-agent'];
+  const providers = [dual.identity === 'coordinator' ? 'company-coordinator' : dual.identity === 'executor' ? 'cloud-agent' : scope === 'company.self_upgrade' ? 'company-coordinator' : 'cloud-agent'];
   const provisioned = await admin(cfg,'POST','/agent-identities',{identity_key:identityKey, display_name:label});
   const user = obj(provisioned.user);
   const sub = user.id;
   if (typeof sub !== 'string' || !MCP_PRINCIPAL_SUB.test(sub) || user.user_id !== sub || user.tenant_id !== cfg.tenantId ||
       user.kind !== 'agent' || user.status !== 'active' || user.identity_key !== identityKey || provisioned.identity_key !== identityKey) return upstream();
   const principals = await mcpPrincipalsOf(db);
+  await validateCoordinator(principals);
   const existing = principals.find(p => p.sub === sub);
   const grantId = coordinationRecord('grant',sub);
   const beforeGrant = await db.select<Record<string,unknown>>(grantId);
   const grant = {...requested, subject:sub};
+  if (before && before.sub!==sub) throw new CompanyError('conflict','已有主体登记不一致；拒绝重新入职覆盖');
   if (existing) {
     const known = binding(existing,cfg);
     if (!existing.enabled || !known || known.identityKey !== identityKey || known.scope !== scope ||
+        known.identity !== dual.identity || known.coordinatorSub !== dual.coordinatorSub || !same(known.lanes,dual.lanes) ||
         !beforeGrant || beforeGrant.enabled !== true || beforeGrant.subject !== sub || !same(existing.providers,providers) ||
         !same(beforeGrant.projects,grant.projects) || !same(beforeGrant.roles,grant.roles) || !same(beforeGrant.codeProjects,grant.codeProjects) ||
         !Array.isArray(beforeGrant.tasks) || beforeGrant.tasks.length !== 0) throw new CompanyError('conflict','已有主体、停用锁或授权不一致；拒绝重新入职覆盖');
   } else {
+    if (!dual.identity || before) throw new CompanyError('conflict','仅既有历史主体可重发旧身份');
     if (beforeGrant || principals.some(p => p.cloudAgent?.identityKey === identityKey && p.cloudAgent?.tenantId === cfg.tenantId))
       throw new CompanyError('conflict','主体已存在或授权登记不一致');
     const principal: McpPrincipal = {sub, providers, label, enabled:true, updated_at:new Date().toISOString(),
-      cloudAgent:{identityKey,tenantId:cfg.tenantId,scope}};
+      cloudAgent:{identityKey,tenantId:cfg.tenantId,scope,...dual}};
     try {
       await db.query(`BEGIN;
         LET $current = SELECT * FROM ONLY $record;
@@ -150,9 +181,10 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   // Recheck after registration; permission disabling is checked on every MCP request as well.
   const current = (await mcpPrincipalsOf(db)).find(p=>p.sub===sub);
   if (!current?.enabled || binding(current,cfg)?.identityKey !== identityKey || await subjectBlocked(db,sub)) throw new CompanyError('forbidden','主体已停用或全会话撤销尚待确认');
+  if (dual.coordinatorSub) await validateCoordinator(await mcpPrincipalsOf(db));
   const issued = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
   return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(issued,sub),expiresAt:issued.expires_at,
-    permissions:{sub,identityKey,label:current.label,scope,projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
+    permissions:{sub,identityKey,label:current.label,scope,...dual,projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
 }
 
 function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string>) {
@@ -165,6 +197,22 @@ function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string
 }
 
 export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string): Promise<unknown> {
+  if (command === 'mcp.coordination.audit') return ownerAudit(db,input);
+  if (command === 'mcp.coordination.open') {
+    if (input.coordinator === undefined) return ownerOpen(db,input,actor);
+    if (input.coordinatorSub !== undefined || !input.coordinator || typeof input.coordinator !== 'object' || Array.isArray(input.coordinator))
+      throw new CompanyError('invalid','必须指定现有协调者或新建协调者，二者不可同时指定');
+    const requested=obj(input.coordinator);
+    if ((requested.identity!==undefined && requested.identity!=='coordinator') || input.taskId!==undefined ||
+        typeof input.project!=='string' || !Array.isArray(requested.projects) || !requested.projects.includes(input.project) ||
+        typeof input.title!=='string' || !input.title.trim() || typeof input.message!=='string' || !input.message.trim() ||
+        typeof input.requestKey!=='string' || !KEY.test(input.requestKey)) {
+      throw new CompanyError('invalid','新建协调者时须明确其授权项目、任务标题、指令及请求键');
+    }
+    const enrolled = obj(await onboard(db,configOf(config),{...requested,identity:'coordinator'},actor));
+    const task=await ownerOpen(db,{...input,coordinatorSub:obj(enrolled.permissions).sub},actor);
+    return {...enrolled,task};
+  }
   const cfg = configOf(config);
   if (command === 'mcp.agent.onboard') return onboard(db,cfg,input,actor);
   const known = (await mcpPrincipalsOf(db)).filter(p=>binding(p,cfg));
@@ -198,6 +246,7 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
       path=detailPath+'/revoke';
     }
     const attempt=await putFence(db,target);
+    if (known.find(p=>p.sub===target.sub)?.cloudAgent?.identity) await releaseDualLeases(db,target);
     // Leave the exact durable target blocked on timeout, error, malformed response or uncertain commit.
     const result=await admin(cfg,'POST',path);
     if (result.revoked!==true || result[field]!==expected) return upstream();

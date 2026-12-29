@@ -8,6 +8,7 @@
  * 再经命令守卫 decide 复用员工策略/停用/保护清单；每次调用（含被拒）写 ops_audit。
  * 传输无状态：每请求新建 McpServer 与 WebStandardStreamableHTTPServerTransport。
  */
+import { dualCall, type DualActor } from '../../src/dual-queue.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose';
@@ -422,6 +423,7 @@ interface ToolContext {
   token: McpToken;
   nowSeconds: number;
   access: McpAccess;
+  dualActor?: DualActor;
 }
 
 /** 登记主体：未登记或 enabled=false 即拒绝（令牌有效，工具禁用）；每次调用重读，停用立即生效。 */
@@ -809,12 +811,45 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
   };
 }
 
+/** Explicit dual identities use the role protocol, never legacy shared employee leases.
+ * Non-collaboration utilities keep their original scenario and project grants.
+ */
+const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
+const DUAL_COORDINATOR_TOOLS = new Set(['work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
+const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block']);
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。';
+const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId，按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。';
+
+function dualToolDefinitions(identity: DualActor['identity']) {
+  const id = z.string().min(1).max(128);
+  const workNext = { name:'work_next', description:'读取本人下一项工作；执行者 claim=true 原子认领，超时或吊销释放；无工作返回 idle。', input:identity==='executor' ? z.object({claim:z.boolean().optional(),project:id.optional(),lane:id.optional()}).strict() : z.object({claim:z.literal(false).optional(),project:id.optional()}).strict() };
+  if (identity === 'coordinator') return [
+    workNext,
+    { name:'coordination_create', description:'在本人授权项目内创建协调任务（不进入旧员工队列），使用唯一 requestKey。', input:z.object({project:id,title:z.string().min(3).max(200),message:z.string().min(1).max(20000),requestKey:id,parentTaskId:id.optional()}).strict() },
+    { name:'coordination_dispatch', description:'发布单向指令、回复老板最新留言（reply_owner），或明确回复同一任务报告（accept/rework/next）；必须携带版本及幂等请求标识。', input:z.object({
+      taskId:id,action:z.enum(['dispatch','supplement','accept','rework','next','reply_owner']),message:z.string().min(1).max(20000),
+      requestKey:id,expectedVersion:z.number().int().nonnegative(),executorSub:id.optional(),lane:id.optional(),reportId:id.optional(),
+    }).strict() },
+    { name:'coordination_task', description:'查询本人协调任务的指令、阻塞、报告正文和回复。',input:z.object({taskId:id,after:id.optional(),limit:z.number().int().min(1).max(100).optional()}).strict() },
+    { name:'coordination_progress', description:'查询本人协调任务及待回复进度，可按授权项目筛选。',input:z.object({project:id.optional()}).strict() },
+  ];
+  return [
+    workNext,
+    { name:'task_submit', description:'持本人有效租约交真实测试报告（Markdown）；协调者回复前不结案。',input:z.object({
+      taskId:id,leaseId:id,requestKey:id,reportMarkdown:z.string().min(1).max(60000),
+    }).strict() },
+    { name:'task_block', description:'持本人有效租约上报具体阻塞，等待协调者补充指令。',input:z.object({
+      taskId:id,leaseId:id,requestKey:id,reason:z.string().min(1).max(8000),
+    }).strict() },
+  ];
+}
+
 function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   const server = new McpServer(
     { name: 'sck-company', version: '1.0.0' },
     {
       capabilities: { tools: { listChanged: false } },
-      instructions: '读用 task_current / task_context / company_landscape / company_job；交卷用 task_submit（执行阶段）、task_review（复核阶段）、task_block（受阻）；只读运维用 company_ops。需要任务的工具要求任务派给你（员工 provider 在你主体的 providers 内）且租约未过期。',
+      instructions: ctx.dualActor ? (ctx.dualActor.identity === 'coordinator' ? DUAL_COORDINATOR_INSTRUCTIONS : DUAL_EXECUTOR_INSTRUCTIONS) : '读用 task_current / task_context / company_landscape / company_job；交卷用 task_submit（执行阶段）、task_review（复核阶段）、task_block（受阻）；只读运维用 company_ops。需要任务的工具要求任务派给你（员工 provider 在你主体的 providers 内）且租约未过期。',
     },
   );
 
@@ -823,9 +858,26 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   // 单 MCP 实现按本次 scope/路径动态裁剪：只注册允许的工具；直接调用未注册工具由 SDK 拒绝，
   // guard 里再做一次允许集合校验（双保险，不只隐藏列表）。
   const register = (name: string, config: unknown, handler: unknown): void => {
+    if (ctx.dualActor && !DUAL_UTILITY_TOOLS.has(name)) return;
     if (!mcpAccessAllows(access, name)) return;
     server.registerTool(name, config as never, handler as never);
   };
+  if (ctx.dualActor) {
+    const actor = ctx.dualActor;
+    const allowed = actor.identity === 'coordinator' ? DUAL_COORDINATOR_TOOLS : DUAL_EXECUTOR_TOOLS;
+    for (const tool of dualToolDefinitions(actor.identity)) {
+      if (!allowed.has(tool.name)) continue;
+      server.registerTool(tool.name, { description:tool.description,inputSchema:tool.input } as never,
+        (async (args:Record<string,unknown>) => {
+          try {
+            if (!allowed.has(tool.name)) throw forbidden('身份不允许该工具');
+            // Domain transaction records immutable successful events; do not duplicate report bodies
+            // or unvalidated/unowned request contents into generic ops audit.
+            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args));
+          } catch (error) { return toolError(error); }
+        }) as never);
+    }
+  }
   const coordinationKey = z.string().min(1).max(128);
   const coordinationTools = [
     { name: 'coordination_progress', input: z.object({}).strict(), description: '读取授权范围内事实进度；活动、自报、独立验收分开，无记录为未知。' },
@@ -1356,15 +1408,25 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
   const nowSeconds = Math.floor((deps.now?.() ?? new Date()).getTime() / 1000);
   try {
     const principal = (await mcpPrincipalsOf(db)).find(p=>p.sub===token.sub);
+    let dualActor: DualActor | undefined;
     if (principal?.cloudAgent) {
       if (!principal.enabled || access.mode !== 'scenario' || access.scenarioScopes.length !== 1 ||
           access.scenarioScopes[0] !== principal.cloudAgent.scope || principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
         return unauthorized(resource);
       const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
       if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
+      const identity = principal.cloudAgent.identity;
+      if (identity === 'coordinator' || identity === 'executor') {
+        const grant = await workGrantOf({db,deps,token,nowSeconds,access});
+        if (!grant || !introspection.sessionId) return unauthorized(resource);
+        dualActor = {sub:token.sub,sessionId:introspection.sessionId,identity,projects:grant.projects,
+          scope:principal.cloudAgent.scope,
+          ...(principal.cloudAgent.coordinatorSub ? {coordinatorSub:principal.cloudAgent.coordinatorSub} : {}),
+          ...(principal.cloudAgent.lanes ? {lanes:principal.cloudAgent.lanes} : {})};
+      }
     } else if (access.mode === 'scenario' && deps.cfg.gateway &&
       !await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
-    const server = buildServer({ db, deps, token, nowSeconds, access }, access);
+    const server = buildServer({ db, deps, token, nowSeconds, access, dualActor }, access);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     try {

@@ -1,0 +1,122 @@
+/** Real MCP SDK HTTP entrypoint with synthetic IdP and DB fixture, no production access. */
+import { expect, test } from 'bun:test';
+import { RecordId } from 'surrealdb';
+import { coordinationRecord } from '../../src/coordination.ts';
+import { installLandscapeSource } from '../../src/landscape.ts';
+import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
+import { MCP_LEGACY_TOOLS } from '../../src/mcp-scopes.ts';
+import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
+import { fakeDb, fakeSessions, keyFixture, signToken, testConfig } from './_support.ts';
+
+const origin='https://company.test.invalid', resource=origin+'/api/mcp', subject='dual-fixture', tenant='dual-tenant';
+const cfg=testConfig({IDP_TENANT_ID:tenant,GATEWAY_CLIENT_ID:'fixture-gateway',GATEWAY_CLIENT_SECRET:'fixture-gateway-only'});
+
+async function fixture(identity?:string,scope='product.iterate',opts:{enabled?:boolean;wrongTenant?:boolean;noGrant?:boolean;revoked?:boolean;missingSession?:boolean}={}) {
+  const key=await keyFixture();
+  const enrollment=identity!==undefined ? {cloudAgent:{identityKey:'fixture',tenantId:opts.wrongTenant?'other-tenant':tenant,scope,identity}} : {};
+  const principal={sub:subject,enabled:opts.enabled!==false,providers:['cloud-agent'],label:'fixture',...enrollment};
+  const grant={subject,enabled:true,projects:['project-one'],tasks:[],roles:['engineering'],codeProjects:['project-one']};
+  const {db,calls}=fakeDb(sql=>sql.includes('FROM $record')&&sql.includes('principals')?[{principals:[principal]}]:[]);
+  (db as {select?:unknown}).select=async (id:RecordId)=>{
+    if(String(id)===String(coordinationRecord('grant',subject))) return opts.noGrant?undefined:grant;
+    if(String(id).includes('mcp_agent_revoke')&&opts.revoked) return {state:'pending',subject};
+    return undefined;
+  };
+  const deps:McpDeps={cfg,sessions:fakeSessions(db),keys:key.keys,
+    fetch:(async()=>Response.json({active:true,...(opts.missingSession?{}:{session_id:'fixture-session'})})) as unknown as typeof fetch};
+  async function rpc(method:string,params?:unknown,tokenScope=identity===undefined?'company.work':scope,path='/api/mcp'){
+    const auth=await signToken(key,{sub:subject,ac:'agent',scope:tokenScope,identity:identity==='coordinator'?'executor':'coordinator',sessionId:'untrusted-session'},
+      {audience:origin+path});
+    const response=await handleCompanyMcp(new Request(origin+path,{method:'POST',
+      headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json,text/event-stream'},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),deps);
+    return {status:response.status,body:await response.json() as any};
+  }
+  return {rpc,calls};
+}
+
+test('explicit coordinator tools expose only role protocol and scoped utilities; no executor/legacy transitions',async()=>{
+  const {rpc,calls}=await fixture('coordinator');
+  const list=await rpc('tools/list');
+  expect(list.status).toBe(200);
+  expect(list.body.result.tools.map((x:any)=>x.name).sort()).toEqual([
+    'cloud_diagnose','company_landscape','coordination_create','coordination_dispatch','coordination_progress','coordination_task',
+    'device_verify','repo_access','verify_auth_ticket','work_next',
+  ]);
+  const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
+  expect(init.body.result.instructions).toContain('必须明确回复');
+  for(const name of ['task_submit','task_block','task_review','coordination_return','coordination_takeover','company_job','docs_put']){
+    const res=await rpc('tools/call',{name,arguments:{}});
+    expect(res.body.error!==undefined||res.body.result?.isError===true).toBe(true);
+  }
+  expect(calls.every(x=>/SELECT/.test(x.sql))).toBe(true);
+});
+
+test('explicit executor can claim and return only its own lease; product.ops utility scope is preserved',async()=>{
+  const {rpc,calls}=await fixture('executor','product.ops');
+  const list=await rpc('tools/list');expect(list.status).toBe(200);
+  expect(list.body.result.tools.map((x:any)=>x.name).sort()).toEqual([
+    'cloud_diagnose','company_landscape','device_verify','task_block','task_submit','verify_auth_ticket','work_next',
+  ]);
+  const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
+  expect(init.body.result.instructions).toContain('claim=true');
+  for(const name of ['coordination_create','coordination_dispatch','coordination_progress','coordination_task','task_review','repo_access','company_ops']){
+    const res=await rpc('tools/call',{name,arguments:{}});
+    expect(res.body.error!==undefined||res.body.result?.isError===true).toBe(true);
+  }
+  // Even schema validation should reject a client-attempted actor substitution.
+  const spoof=await rpc('tools/call',{name:'work_next',arguments:{claim:true,sub:'spoofed'}});
+  expect(spoof.body.error!==undefined||spoof.body.result?.isError===true).toBe(true);
+  expect(calls.every(x=>/SELECT/.test(x.sql))).toBe(true);
+});
+
+test('dual identities require registered scope, tenant, active session and valid grant before discovery',async()=>{
+  const normal=await fixture('executor');
+  for(const scope of ['company.work','company.self_upgrade','product.ops','product.iterate product.ops']){
+    expect((await normal.rpc('tools/list',undefined,scope)).status).toBe(401);
+  }
+  for(const opts of [{enabled:false},{wrongTenant:true},{missingSession:true},{revoked:true},{noGrant:true}]){
+    expect((await (await fixture('executor','product.iterate',opts)).rpc('tools/list')).status).toBe(401);
+  }
+});
+
+test('old company.work remains byte-compatible tool names with no work_next',async()=>{
+  const {rpc}=await fixture();
+  const res=await rpc('tools/list');
+  const names=res.body.result.tools.map((x:any)=>x.name).sort();
+  // Docs are not enabled in this fixture.
+  expect(names).toEqual(MCP_LEGACY_TOOLS.filter(name=>!name.startsWith('docs_')).sort());
+  expect(names).not.toContain('work_next');
+});
+
+test('retained executor project utilities reject a cross-project request before GitHub signing',async()=>{
+  const {rpc}=await fixture('executor','product.iterate');
+  const res=await rpc('tools/call',{name:'repo_access',arguments:{project:'other-project'}});
+  expect(res.status).toBe(200);
+  expect(res.body.result.isError).toBe(true);
+  expect(res.body.result.structuredContent.error.code).toBe('forbidden');
+  // Input cannot name an actor or another subject to borrow its grant.
+  const spoof=await rpc('tools/call',{name:'repo_access',arguments:{project:'project-one',subject:'other-sub'}});
+  expect(spoof.body.error!==undefined||spoof.body.result?.isError===true).toBe(true);
+});
+
+test('executor landscape returns only authorized public project projection, no unrelated project or workflow data',async()=>{
+  installLandscapeSource(()=>({version:1,updatedAt:'fixture-landscape',rules:[],
+    hosts:[{id:'fixture-host',kind:'vps',baselineUnits:[]}],
+    repos:[{id:'alpha',github:'example/alpha',project:'project-one',purpose:'fixture',status:'active'},
+      {id:'other-private-marker',github:'example/other-private-marker',project:'outside',purpose:'fixture',status:'active'}],
+    services:[{id:'alpha-unit',repo:'alpha',host:'fixture-host',kind:'systemd',unit:'alpha.service',deploy:'fixture',rollback:'fixture',status:'active'},
+      {id:'other-private-marker-unit',repo:'other-private-marker',host:'fixture-host',kind:'systemd',unit:'other.service',deploy:'fixture',rollback:'fixture',status:'active'}]}));
+  try {
+    const {rpc}=await fixture('executor','product.iterate');
+    const result=await rpc('tools/call',{name:'company_landscape',arguments:{}});
+    expect(result.body.result.isError).not.toBe(true);
+    const value=result.body.result.structuredContent;
+    expect(value.landscape.repos.map((x:any)=>x.id)).toEqual(['alpha']);
+    expect(value.landscape.services.map((x:any)=>x.id)).toEqual(['alpha-unit']);
+    expect(value.observations).toEqual([]);
+    expect(JSON.stringify(value)).not.toContain('other-private-marker');
+    expect(JSON.stringify(value)).not.toContain('fixture-host');
+    expect(JSON.stringify(value)).not.toContain('instruction');
+  } finally { installPrivateLandscapeReader(); }
+});
