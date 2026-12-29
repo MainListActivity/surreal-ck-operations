@@ -53,6 +53,7 @@ import { issueRepoAccess, repoAccessAuditSafe } from '../../src/github-repo-acce
 import { REPORT_DOCUMENT_GUIDANCE, resolveReportReference } from '../../src/mcp-report-reference.ts';
 import { issueVerifyAuthTicket, verifyAuthTicketAuditSafe, type VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
 import { runCloudDiagnose, cloudDiagnoseAuditSafe, CLOUD_DIAGNOSE_ACTION_NAMES, type CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { OAUTH_INCIDENT_ACTION, type OAuthIncidentRunner } from '../../src/mcp-oauth-incident.ts';
 import {
   DEVICE_VERIFY_ACTION_NAMES,
   deviceVerifyAuditSafe,
@@ -131,6 +132,7 @@ export interface McpDeps {
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   cloudDiagnose?: CloudDiagnoseRunner;
+  oauthIncident?: OAuthIncidentRunner;
   /**
    * v0.13.157：独立场景 device_verify 的受控隔离设备执行端口。
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
@@ -1261,7 +1263,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
     description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），映射既有 ops_origin_status/health/logs/backup_summary、ops_release_diagnose、ops_health。目标节点/服务由服务端项目绑定解析；禁止任意 host/IP/命令/shell/路径/密钥转储。不要求员工任务租约；不放宽原运维授权。缺诊断能力时明确 not_configured。`,
     inputSchema: z.object({
       project: z.string().min(1).max(41),
-      action: z.enum([...CLOUD_DIAGNOSE_ACTION_NAMES] as [string, ...string[]]),
+      action: z.enum([...CLOUD_DIAGNOSE_ACTION_NAMES, OAUTH_INCIDENT_ACTION] as [string, ...string[]]),
       env: z.string().min(1).max(41).optional(),
       service: z.string().min(1).max(64).optional(),
       since: z.string().min(2).max(8).optional(),
@@ -1275,6 +1277,18 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
     const principal = await workPrincipalOf(ctx);
     const grant = await workGrantOf(ctx);
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+    if (args.action === OAUTH_INCIDENT_ACTION) {
+      if (Object.keys(args).some(k => k !== 'project' && k !== 'action') ||
+          ctx.access.mode !== 'scenario' || ctx.access.scenarioScopes.length !== 1 ||
+          ctx.access.scenarioScopes[0] !== 'product.ops' || ctx.dualActor?.scope !== 'product.ops' ||
+          !principal.enabled || !grant.enabled || !grant.projects.includes('sck_company') ||
+          args.project !== 'sck_company') throw forbidden('OAuth incident requires its owner-approved product.ops project/session');
+      if (!ctx.deps.oauthIncident) throw new CompanyError('not_configured', 'OAuth incident owner permit not configured');
+      const value = await ctx.deps.oauthIncident.read({sub:ctx.token.sub,sessionId:ctx.dualActor.sessionId,
+        tenantId:ctx.deps.cfg.idp.tenantId,projects:grant.projects,roles:grant.roles,
+        scopeIsProductOps:true,enabled:true}, 'sck_company', ctx.deps.now?.() ?? new Date(), ctx.db);
+      return { actor: `mcp:${ctx.token.sub}`, value };
+    }
     const value = await runCloudDiagnose(args, {
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
