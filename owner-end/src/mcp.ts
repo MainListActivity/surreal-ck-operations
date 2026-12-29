@@ -1432,11 +1432,18 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
     const principal = (await mcpPrincipalsOf(db)).find(p=>p.sub===token.sub);
     let dualActor: DualActor | undefined;
     if (principal?.cloudAgent) {
-      if (!principal.enabled || access.mode !== 'scenario' || access.scenarioScopes.length !== 1 ||
-          access.scenarioScopes[0] !== principal.cloudAgent.scope || principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
+      const ownerScope = principal.cloudAgent.scope;
+      if (!principal.enabled || access.mode !== 'scenario' || !access.scenarioScopes.includes(ownerScope) ||
+          (access.pathScope !== undefined && access.pathScope !== ownerScope) ||
+          principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
         return unauthorized(resource);
       const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
       if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
+      // DCR clients may obtain every advertised scope. For an owner-onboarded
+      // cloud agent the only effective scene is the owner's registered scene,
+      // and that scene must also appear in the authenticated token. Never use
+      // any extra token scope or let it switch the registered alias.
+      access = resolveMcpAccess([ownerScope], url.pathname);
       const identity = principal.cloudAgent.identity;
       if (identity === 'coordinator' || identity === 'executor') {
         const grant = await workGrantOf({db,deps,token,nowSeconds,access});
