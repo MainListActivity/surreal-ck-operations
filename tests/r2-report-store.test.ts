@@ -29,7 +29,10 @@ test('presigned PUT binds exact object, length, type and checksum; HEAD/GET/DELE
     if(['HEAD','DELETE'].includes(req.method)&&q.get('X-Amz-Expires')!=='60')return new Response(null,{status:403});
     q.delete('X-Amz-Signature');
     const canonical=[req.method,u.pathname,[...q.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([a,b])=>encodeURIComponent(a)+'='+encodeURIComponent(b)).join('&'),
-      headers.map(name=>name+':'+(name==='host'?host:req.headers.get(name)!.trim())+'\n').join(''),headers.join(';'),req.headers.get('x-amz-content-sha256')??'UNSIGNED-PAYLOAD'].join('\n');
+      headers.map(name=>name+':'+(name==='host'?host:req.headers.get(name)!.trim())+'\n').join(''),headers.join(';'),
+      // S3 query authentication requires this literal even when a signed checksum header is present.
+      // See https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html
+      'UNSIGNED-PAYLOAD'].join('\n');
     let k=h('AWS4'+env.R2_REPORTS_SECRET_ACCESS_KEY,day);
     for(const part of ['auto','s3','aws4_request']) k=h(k,part);
     if(h(k,['AWS4-HMAC-SHA256',amzDate,scope,createHash('sha256').update(canonical).digest('hex')].join('\n')).toString('hex')!==signature)
@@ -58,14 +61,28 @@ test('presigned PUT binds exact object, length, type and checksum; HEAD/GET/DELE
     expect(s.maxBytes).toBe(2147483648);
     const p=await s.preparePut(key,file);
     expect(new URL(p.uploadUrl).searchParams.get('X-Amz-Expires')).toBe('600');
+    expect(new URL(p.uploadUrl).searchParams.get('X-Amz-SignedHeaders')).toBe(
+      'content-length;content-type;host;if-none-match;x-amz-checksum-sha256;x-amz-content-sha256');
+    expect(p.headers).toEqual({
+      'content-length':String(data.length),'content-type':'image/png','if-none-match':'*',
+      'x-amz-checksum-sha256':createHash('sha256').update(data).digest('base64'),
+      'x-amz-content-sha256':sha256,
+    });
     expect(p.uploadUrl.includes(env.R2_REPORTS_SECRET_ACCESS_KEY)).toBe(false);
     const put=(url:string,headers:Record<string,string>,body:Buffer)=>forward(url,{method:'PUT',headers,body:new Uint8Array(body)});
+    expect(await s.head(key)).toBeNull();
+    // Explicitly pin the production regression before any deliberately tampered request.
+    expect((await put(p.uploadUrl,p.headers,data)).status).toBe(200);
+    await s.remove(key);
     expect(await s.head(key)).toBeNull();
     expect((await put(p.uploadUrl,{...p.headers,'content-type':'image/jpeg'},data)).status).toBe(403);
     const larger=Buffer.concat([data,Buffer.from('x')]);
     expect((await put(p.uploadUrl,{...p.headers,'content-length':String(larger.length)},larger)).status).toBe(403);
     const changed=Buffer.from(data);changed[0]^=1;
     expect((await put(p.uploadUrl,p.headers,changed)).status).toBe(400);
+    expect((await put(p.uploadUrl,{...p.headers,'x-amz-content-sha256':'0'.repeat(64)},data)).status).toBe(403);
+    expect((await put(p.uploadUrl,{...p.headers,'x-amz-checksum-sha256':Buffer.alloc(32).toString('base64')},data)).status).toBe(403);
+    expect((await put(p.uploadUrl,{...p.headers,'if-none-match':'"another-object"'},data)).status).toBe(403);
     expect((await put(p.uploadUrl.replace('/87654321-','/87654322-'),p.headers,data)).status).toBe(403);
     expect((await put(p.uploadUrl,p.headers,data)).status).toBe(200);
     expect((await put(p.uploadUrl,p.headers,data)).status).toBe(412);

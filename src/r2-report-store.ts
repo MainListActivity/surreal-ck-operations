@@ -53,7 +53,9 @@ export function createR2ReportStore(env: Record<string, string | undefined>, opt
       'X-Amz-Date':date, 'X-Amz-Expires':String(expires), 'X-Amz-SignedHeaders':headerNames
     };
     const queryString = Object.keys(query).sort().map(k => encode(k) + '=' + encode(query[k]!)).join('&');
-    const canonical = [method, uri, queryString, canonicalHeaders, headerNames, headers['x-amz-content-sha256'] ?? 'UNSIGNED-PAYLOAD'].join('\n');
+    // S3 query presigning fixes this final field to UNSIGNED-PAYLOAD; PUT's actual digest
+    // remains bound by both signed checksum headers and enforced by R2.
+    const canonical = [method, uri, queryString, canonicalHeaders, headerNames, 'UNSIGNED-PAYLOAD'].join('\n');
     try {
       let k = await mac(enc.encode('AWS4' + secret!), day);
       for (const part of ['auto','s3','aws4_request']) k = await mac(k, part);
