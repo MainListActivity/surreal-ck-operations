@@ -14,6 +14,7 @@ import { audit, decide, type AuditEntry } from '../../src/command-guard.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import type { CompanyDatabase } from '../../src/database.ts';
 import { OutboundMessageStore, type OutboundMessage } from '../../src/outbound-messages.ts';
+import { mcpRunnersOf } from './mcp-runner-host.ts';
 import { MCP_AGENT_COMMANDS, mcpAgentAuditSafe, mcpAgentOwnerCommand } from '../../src/mcp-agent-access.ts';
 import { ownerApi, RUNNER_ONLY_COMMANDS, type OwnerApiContext } from '../../src/owner-api.ts';
 import { OwnerDesk } from '../../src/owner.ts';
@@ -208,7 +209,7 @@ async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: stri
   if (MCP_AGENT_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden','云 Agent 管理仅老板可用');
     const admin = cfg().admin;
-    return mcpAgentOwnerCommand(db,command,input,admin && {...admin,fetch:deps.fetch},who.actor);
+    return mcpAgentOwnerCommand(db,command,input,admin && {...admin,fetch:deps.fetch},who.actor,mcpRunnersOf().reportStore);
   }
   if (ITERATION_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden', '需求决策只能由老板执行');

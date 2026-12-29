@@ -36,6 +36,7 @@ function mcpDepsOf(cfg: ReturnType<typeof readConfig>): McpDeps {
     ...(runners.verifyAuthTicket ? { verifyAuthTicket: runners.verifyAuthTicket } : {}),
     ...(runners.cloudDiagnose ? { cloudDiagnose: runners.cloudDiagnose } : {}),
     ...(runners.deviceVerify ? { deviceVerify: runners.deviceVerify } : {}),
+    ...(runners.reportStore ? { reportStore: runners.reportStore } : {}),
   };
 }
 

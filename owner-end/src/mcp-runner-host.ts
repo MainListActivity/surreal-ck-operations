@@ -10,6 +10,7 @@ export interface InstalledMcpRunners {
   verifyAuthTicket?: VerifyAuthTicketRunner;
   cloudDiagnose?: CloudDiagnoseRunner;
   deviceVerify?: DeviceVerifyRunner;
+  reportStore?: import('../../src/r2-report-store.ts').ReportStore;
 }
 
 let installed: InstalledMcpRunners = {};

@@ -9,6 +9,8 @@ import { MCP_PRINCIPALS_RECORD, mcpPrincipalsOf } from './mcp-principals.ts';
 import type { McpScenarioScope } from './mcp-scopes.ts';
 import { redactText } from './ops/redact.ts';
 import { sha256Hex } from './sha256.ts';
+import type { ReportStore } from './r2-report-store.ts';
+import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAssetInput, sweepReportAssets } from './dual-report-assets.ts';
 
 type Input = Record<string, unknown>;
 export interface DualActor {
@@ -26,7 +28,7 @@ interface Work {
 }
 type Output = Record<string,unknown>;
 type Receipt = {digest:string; result:Output};
-type Entry = {action:string; actor:string; recipientSub?:string; title?:string; message?:string; executorSub?:string; reportId?:string};
+type Entry = {action:string; actor:string; recipientSub?:string; title?:string; message?:string; executorSub?:string; reportId?:string; assetIds?:string[]};
 const leaseSeconds = 30 * 60;
 const taskRef = (id:string) => new RecordId('company_meta','dual:task:'+id);
 const fenceRef = (type:'session'|'sub', id:string) => new RecordId('company_meta','mcp_agent_revoke:'+type+':'+id);
@@ -77,7 +79,7 @@ async function replay(db:Surreal,receipt:RecordId,signature:string):Promise<Outp
 type Guard = 'normal'|'claim'|'held'|'expired'|'release';
 /** Only server constants are interpolated. One grant write also serializes revocation vs in-flight claims. */
 async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry, opts:{
-  actor?:Who; guard?:Guard; receipt?:RecordId; signature?:string; result?:Output;
+  actor?:Who; guard?:Guard; receipt?:RecordId; signature?:string; result?:Output; assets?:{sql:string;vars:Record<string,unknown>};
 }={}):Promise<Output>{
   const mode=opts.guard??'normal';
   const seq=next.version, eventKey=next.taskId+':'+String(seq).padStart(10,'0');
@@ -105,6 +107,7 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
       LET $old = SELECT * FROM ONLY $record;
       IF ($old.version ?? 0) != $expected { THROW 'dual race' };
       ${leaseGuard}
+      ${opts.assets?.sql??''}
       ${before ? 'UPDATE ONLY' : 'CREATE ONLY'} $record CONTENT $next;
       CREATE ONLY $event CONTENT $entry;
       UPDATE ONLY $record SET updatedAt=time::now();
@@ -113,7 +116,7 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
       COMMIT;`;
     const arr=await db.query<unknown[]>(sql,{record:taskRef(next.taskId),event:new RecordId('audit','dual:'+eventKey),
       entry:{...body,at:new Date().toISOString()},next,result,expected:before?.version??0,receipt:opts.receipt,signature:opts.signature,
-      lease_id:before?.lease?.id,...(a?{grant:coordinationRecord('grant',a.sub),sub_fence:fenceRef('sub',a.sub),
+      lease_id:before?.lease?.id,...(opts.assets?.vars??{}),...(a?{grant:coordinationRecord('grant',a.sub),sub_fence:fenceRef('sub',a.sub),
       sid_fence:fenceRef('session',a.sessionId),registration:MCP_PRINCIPALS_RECORD,subject:a.sub,identity:a.identity,
       scope:a.scope,tenant:a.tenantId,project_id:next.project,sid:a.sessionId}:{})});
     const confirmed=arr.slice().reverse().find(x=>x!==null && typeof x==='object' && !Array.isArray(x) && 'taskId' in (x as object)) as Output|undefined;
@@ -125,7 +128,7 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
     const m=e instanceof Error?e.message:'';
     if(/dual forbidden/.test(m))return denial();
     if(/dual lease/.test(m))throw new CompanyError('lease_expired','执行会话或租约已过期');
-    if(/dual race|dual conflict|already exists|transaction.*(conflict|retry)|conflict.*transaction|read or write conflict/i.test(m))return conflict();
+    if(/dual race|dual conflict|asset race|report asset conflict|already exists|transaction.*(conflict|retry)|conflict.*transaction|read or write conflict/i.test(m))return conflict();
     throw e;
   }
 }
@@ -192,7 +195,7 @@ const eligible = `kind='dual_task' AND tenantId=$tenant AND scope=$scope AND pro
   AND (lane=NONE OR lane IN $lanes)`;
 const heldView=(t:Work)=>({status:'claimed',next:{taskId:t.taskId,title:t.title,project:t.project,version:t.version,
   coordinatorSub:t.coordinatorSub,instruction:t.instruction,leaseId:t.lease!.id,expiresAt:t.lease!.expiresAt,
-  guidance:'持本会话租约用 task_submit 提交图文/文字测试报告，或 task_block 说明阻塞；不要发自由聊天。'}});
+  guidance:'持本会话租约用 task_submit 提交真实测试报告，或 task_block 说明阻塞。图片先调用 report_assets_prepare 批量登记，再直传至返回地址；正文引用 asset://<assetId> 并提交对应 assetIds。不要发自由聊天或把签名地址写进正文。'}});
 async function release(db:Surreal,t:Work,reason:'lease_expired'|'lease_revoked'){
   const n={...t,state:'queued' as const,version:t.version+1};delete n.lease;
   await change(db,t,n,{action:reason,actor:'system',executorSub:t.lease!.sub},{guard:reason==='lease_expired'?'expired':'release'});
@@ -224,18 +227,31 @@ async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
   }
   throw new CompanyError('conflict','队列正在并发变化，请重试领取',true);
 }
-async function receive(db:Surreal,a:Who,tool:string,args:Input):Promise<Output>{
+async function receive(db:Surreal,a:Who,tool:string,args:Input,store?:ReportStore):Promise<Output>{
   const id=key(args.taskId,'taskId'),lease=key(args.leaseId,'leaseId'),rk=key(args.requestKey,'requestKey');
   const report=tool==='task_submit',msg=prose(report?args.reportMarkdown:args.reason,report?'reportMarkdown':'reason',report?60000:8000);
   const t=await get(db,id);
   if(!t||!inScope(a,t)||(a.coordinatorSub && a.coordinatorSub!==t.coordinatorSub))return denial();
-  const receipt=receiptRef(JSON.stringify(['receive',a.sub,a.sessionId]),rk),signature=digest(tool,[id,lease,msg]);
-  const prior=await replay(db,receipt,signature);if(prior)return prior;
+  const parsed=report?reportAssetInput(args):undefined;
+  // Preserve phase-one receipt digests for text-only calls; normalize image metadata for retries.
+  const receipt=receiptRef(JSON.stringify(['receive',a.sub,a.sessionId]),rk),signature=digest(tool,[id,lease,msg,...(parsed?.assetIds.length?[parsed.assetIds,parsed.localHints]:[])]);
+  const afterCommit = async(result:Output) => {
+    // Only an authenticated, committed image report can trigger low-water reclamation here.
+    // Keep the immutable receipt unchanged even if storage cleanup needs a later normal request.
+    if(report && store && parsed?.assetIds.length)await sweepReportAssets(db,store,store.maxBytes,true).catch(()=>undefined);
+    return result;
+  };
+  const prior=await replay(db,receipt,signature);if(prior)return afterCommit(prior);
   if(t.state!=='claimed'||!t.lease||t.lease.sub!==a.sub||t.lease.sid!==a.sessionId||t.lease.id!==lease)return denial();
   const n:Work={...t,state:report?'awaiting_reply':'blocked',version:t.version+1,lastExecutor:a.sub};delete n.lease;
   if(report)n.reportId=uuid();else delete n.reportId;
-  return change(db,t,n,{action:report?'report':'block',actor:a.sub,executorSub:a.sub,message:msg,...(n.reportId?{reportId:n.reportId}:{})},
-    {actor:a,guard:'held',receipt,signature});
+  // Validate external objects before the DB transaction. A failure leaves the original lease and
+  // report untouched. The activation statement independently CAS-checks the pending objects
+  // inside the same transaction as the lease, immutable journal and idempotency receipt.
+  const assets=report?await prepareReportAssets(db,a,id,lease,n.reportId!,args,store):undefined;
+  const committed=await change(db,t,n,{action:report?'report':'block',actor:a.sub,executorSub:a.sub,message:msg,...(n.reportId?{reportId:n.reportId}:{}),...(assets?.assetIds.length?{assetIds:assets.assetIds}:{})},
+    {actor:a,guard:'held',receipt,signature,assets});
+  return afterCommit(committed);
 }
 /** Existing VPS minute worker runs this bounded sweep; expired holders also lose authorization
  * at the database clock deadline even if cron is unavailable. Claim performs the same CAS recovery. */
@@ -246,7 +262,7 @@ export async function expireDualLeases(db:Surreal):Promise<number>{
   return count;
 }
 /** Append-only journal keyed by task and monotonic version. Paging is by per-task sequence (not an unstable OFFSET). */
-export async function ownerAudit(db:Surreal,input:Input) {
+export async function ownerAudit(db:Surreal,input:Input,store?:ReportStore) {
   const coordinator=opt(input.coordinatorSub,'coordinatorSub'),executor=opt(input.executorSub,'executorSub'),
     project=opt(input.project,'project'),taskId=opt(input.taskId,'taskId'),after=opt(input.after,'after');
   const limit=input.limit??20;
@@ -255,20 +271,20 @@ export async function ownerAudit(db:Surreal,input:Input) {
   const result=await db.query<[unknown,AuditRow[]]>(`
     LET $allowed_tasks = IF $executor != NONE { SELECT VALUE taskId FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND $executor IN participants
       AND ($task_id=NONE OR taskId=$task_id) AND ($project_id=NONE OR project=$project_id) AND ($coordinator=NONE OR coordinatorSub=$coordinator) };
-    SELECT eventKey,taskId,version,project,coordinatorSub,executorSub,recipientSub,action,actor,message,title,reportId,at,state,lane FROM audit:⟨dual:⟩..⟨dual;⟩
+    SELECT eventKey,taskId,version,project,coordinatorSub,executorSub,recipientSub,action,actor,message,title,reportId,assetIds,at,state,lane FROM audit:⟨dual:⟩..⟨dual;⟩
     WHERE kind='dual_event' AND ($task_id=NONE OR taskId=$task_id) AND ($project_id=NONE OR project=$project_id)
       AND ($coordinator=NONE OR coordinatorSub=$coordinator) AND ($executor=NONE OR taskId IN ($allowed_tasks ?? []) OR executorSub=$executor OR recipientSub=$executor)
       AND ($cursor=NONE OR eventKey>$cursor) ORDER BY eventKey LIMIT $count;
   `,{coordinator,executor,project_id:project,task_id:taskId,cursor:after,count:Number(limit)+1});
   const rows=result[1]??[];
   const events=rows.slice(0,Number(limit));
-  return {events,...(rows.length>Number(limit)?{nextCursor:events[events.length-1]!.eventKey}:{})};
+  return {events:await renderReportAssets(db,events,store),...(rows.length>Number(limit)?{nextCursor:events[events.length-1]!.eventKey}:{})};
 }
-async function desk(db:Surreal,a:Who,tool:string,args:Input):Promise<Output>{
+async function desk(db:Surreal,a:Who,tool:string,args:Input,store?:ReportStore):Promise<Output>{
   if(tool==='coordination_task'){
     const t=owned(a,await get(db,key(args.taskId,'taskId')));
     return {...view(t),project:t.project,title:t.title,ownerMessage:t.ownerMessage,lastCoordinatorReply:t.lastCoordinatorReply,instruction:t.instruction,
-      ...(await ownerAudit(db,{coordinatorSub:a.sub,taskId:t.taskId,after:args.after,limit:args.limit}))};
+      ...(await ownerAudit(db,{coordinatorSub:a.sub,taskId:t.taskId,after:args.after,limit:args.limit},store))};
   }
   const project=opt(args.project,'project'),lane=opt(args.lane,'lane');
   if(project && !a.projects.includes(project))return denial();
@@ -282,7 +298,7 @@ async function desk(db:Surreal,a:Who,tool:string,args:Input):Promise<Output>{
   return {status:actionable?'actionable':tasks.length?'in_progress':'idle',next:actionable??null,tasks};
 
 }
-export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input):Promise<Output>{
+export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input,store?:ReportStore):Promise<Output>{
   const a=await caller(db,actor);
   if(a.identity==='executor'){
     if(tool==='work_next'){
@@ -296,14 +312,15 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
         {sub:a.sub,tenant:a.tenantId,scope:a.scope,projects:a.projects,project:args.project,lane:args.lane,bound:a.coordinatorSub});
       return acceptances.length ? {...result,recentAcceptances:acceptances} : result;
     }
-    if(tool==='task_submit'||tool==='task_block')return receive(db,a,tool,args);
+    if(tool==='report_assets_prepare'){if(!store)throw new CompanyError('not_configured','报告图片存储未配置');return reserveReportAssets(db,a,args,store);}
+    if(tool==='task_submit'||tool==='task_block')return receive(db,a,tool,args,store);
     return denial();
   }
   if(tool==='coordination_create')return open(db,args,a.sub,a);
   if(tool==='coordination_dispatch')return issue(db,a,args);
   if(['coordination_progress','coordination_task','work_next'].includes(tool)){
     if(args.claim===true)return denial();
-    return desk(db,a,tool,args);
+    return desk(db,a,tool,args,store);
   }
   return denial();
 }
