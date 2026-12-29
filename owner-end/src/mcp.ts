@@ -19,7 +19,8 @@ import { CompanyError } from '../../src/core-errors.ts';
 import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { isMcpGrantPath } from '../../src/mcp-grants.ts';
-import { mcpAccessActive, mcpIntrospection, mcpAgentSessionAllowed } from '../../src/mcp-agent-access.ts';
+import { mcpAccessActive, mcpIntrospection, mcpAgentSessionAllowed, mcpExecutorManage } from '../../src/mcp-agent-access.ts';
+import { executorManagerEnabled, auditExecutorManagementDenial } from '../../src/mcp-agent-permissions.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
 import { acceptanceMatrix } from '../../src/dispatcher/acceptance-matrix.ts';
@@ -28,7 +29,7 @@ import { coordinationRecord, type CoordinationGrant } from '../../src/coordinati
 import { isoDateTimeOf } from '../../src/iso-time.ts';
 import {
   MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows,
-  mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, type McpAccess,
+  mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, resolveOnboardedMcpAccess, MCP_SCENARIO_SCOPES, type McpAccess,
 } from '../../src/mcp-scopes.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
 import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
@@ -427,6 +428,7 @@ interface ToolContext {
   nowSeconds: number;
   access: McpAccess;
   dualActor?: DualActor;
+  executorManager?: boolean;
 }
 
 /** 登记主体：未登记或 enabled=false 即拒绝（令牌有效，工具禁用）；每次调用重读，停用立即生效。 */
@@ -611,7 +613,7 @@ async function workGrantOf(ctx: ToolContext): Promise<CoordinationGrant | undefi
   if (raw.codeProjects !== undefined && !codeProjects) return undefined;
   return {
     subject: ctx.token.sub, enabled: true, projects, tasks, roles,
-    ...(codeProjects && codeProjects.length ? { codeProjects } : {}),
+    ...(codeProjects && codeProjects.length && !(ctx.access.mode==='scenario' && ctx.access.scenarioScopes.length===1 && ctx.access.scenarioScopes[0]==='product.ops') ? { codeProjects } : {}),
   };
 }
 
@@ -854,6 +856,17 @@ function dualToolDefinitions(identity: DualActor['identity']) {
   ];
 }
 
+const executorPermissionKey=z.string().min(1).max(128);
+const executorManageInput=z.object({
+  action:z.enum(['inspect','onboard','update']),identityKey:executorPermissionKey.optional(),sub:executorPermissionKey.optional(),
+  requestKey:executorPermissionKey.optional(),expectedRevision:z.number().int().nonnegative().optional(),
+  identity:z.enum(['executor','coordinator']).optional(),scope:z.enum(MCP_SCENARIO_SCOPES).optional(),
+  defaultScope:z.enum(MCP_SCENARIO_SCOPES).optional(),allowedScopes:z.array(z.enum(MCP_SCENARIO_SCOPES)).max(3).optional(),
+  projects:z.array(executorPermissionKey).max(100).optional(),codeProjects:z.array(executorPermissionKey).max(100).optional(),
+  roles:z.array(executorPermissionKey).max(100).optional(),coordinatorSub:executorPermissionKey.nullable().optional(),
+  lanes:z.array(executorPermissionKey).max(100).optional(),label:z.string().max(80).optional(),issueLogin:z.boolean().optional()
+}).strict();
+
 function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   const server = new McpServer(
     { name: 'sck-company', version: '1.0.0' },
@@ -887,6 +900,16 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
           } catch (error) { return toolError(error); }
         }) as never);
     }
+  }
+  if(ctx.dualActor?.identity==='coordinator'&&ctx.executorManager){
+    const actor=ctx.dualActor;
+    server.registerTool('executor_manage',{description:'仅在老板明确委派上限内查看、开通或更新归属自己的执行者。inspect 后以 requestKey / expectedRevision 更新；禁止修改协调者、老板、自己及他人执行者。登录链接仅本次回执，勿写入报告或日志。',
+      inputSchema:executorManageInput
+      } as never,(async(args:Record<string,unknown>)=>{
+      try{return toolSuccess(await mcpExecutorManage(ctx.db,args,ctx.deps.cfg.admin&&{...ctx.deps.cfg.admin,fetch:ctx.deps.fetch,ownerSubjects:ctx.deps.cfg.ownerSubjects},
+        {kind:'coordinator',sub:actor.sub,sessionId:actor.sessionId,scope:actor.scope}));}
+      catch(error){return toolError(error);}
+    }) as never);
   }
   const coordinationKey = z.string().min(1).max(128);
   const coordinationTools = [
@@ -1432,30 +1455,35 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
     const principal = (await mcpPrincipalsOf(db)).find(p=>p.sub===token.sub);
     let dualActor: DualActor | undefined;
     if (principal?.cloudAgent) {
-      const ownerScope = principal.cloudAgent.scope;
-      if (!principal.enabled || access.mode !== 'scenario' || !access.scenarioScopes.includes(ownerScope) ||
-          (access.pathScope !== undefined && access.pathScope !== ownerScope) ||
-          principal.cloudAgent.tenantId !== deps.cfg.idp.tenantId)
-        return unauthorized(resource);
+      if(!principal.enabled||principal.cloudAgent.tenantId!==deps.cfg.idp.tenantId)return unauthorized(resource);
+      try{ access=resolveOnboardedMcpAccess(token.scopes,url.pathname,principal.cloudAgent); }
+      catch{return unauthorized(resource);}
       const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
       if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
-      // DCR clients may obtain every advertised scope. For an owner-onboarded
-      // cloud agent the only effective scene is the owner's registered scene,
-      // and that scene must also appear in the authenticated token. Never use
-      // any extra token scope or let it switch the registered alias.
-      access = resolveMcpAccess([ownerScope], url.pathname);
       const identity = principal.cloudAgent.identity;
       if (identity === 'coordinator' || identity === 'executor') {
         const grant = await workGrantOf({db,deps,token,nowSeconds,access});
         if (!grant || !introspection.sessionId) return unauthorized(resource);
         dualActor = {sub:token.sub,sessionId:introspection.sessionId,identity,projects:grant.projects,
-          scope:principal.cloudAgent.scope,
+          scope:access.scenarioScopes[0]!,
           ...(principal.cloudAgent.coordinatorSub ? {coordinatorSub:principal.cloudAgent.coordinatorSub} : {}),
           ...(principal.cloudAgent.lanes ? {lanes:principal.cloudAgent.lanes} : {})};
       }
     } else if (access.mode === 'scenario' && deps.cfg.gateway &&
       !await mcpAccessActive(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch)) return unauthorized(resource);
-    const server = buildServer({ db, deps, token, nowSeconds, access, dualActor }, access);
+    const executorManager=dualActor?.identity==='coordinator'&&deps.cfg.admin?.tenantId===deps.cfg.idp.tenantId&&
+      !deps.cfg.ownerSubjects.includes(token.sub)&&await executorManagerEnabled(db,
+      {kind:'coordinator',sub:dualActor.sub,sessionId:dualActor.sessionId,scope:dualActor.scope},deps.cfg.idp.tenantId);
+    if(body!==null){
+      // Persist a safe denied management attempt, never arbitrary RPC or credential contents.
+      let rpc:unknown;try{rpc=JSON.parse(new TextDecoder().decode(body));}catch{}
+      if(isRecord(rpc)&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='executor_manage'){
+        const args=isRecord(rpc.params.arguments)?rpc.params.arguments:{};
+        if(!executorManager||!executorManageInput.safeParse(args).success)
+          await auditExecutorManagementDenial(db,token.sub,dualActor?.identity??'unknown',args,executorManager?'invalid':'forbidden');
+      }
+    }
+    const server = buildServer({ db, deps, token, nowSeconds, access, dualActor, executorManager }, access);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
     try {

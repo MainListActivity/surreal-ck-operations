@@ -48,7 +48,7 @@ describe('命令守卫：员工租约', () => {
 
 describe('命令守卫：硬性老板命令与保护清单', () => {
   test('HARD_OWNER_ONLY 命中即拒，对员工、运行器与自动化一视同仁', () => {
-    for (const command of ['guard.protect', 'guard.unprotect', 'agent.policy.set', 'agent.policy.disable', 'owner.login.rotate', 'def.ensure']) {
+    for (const command of ['guard.protect', 'guard.unprotect', 'agent.policy.set', 'agent.policy.disable', 'owner.login.rotate', 'def.ensure', 'mcp.agent.update', 'mcp.agent.audit']) {
       expect(agent(command).allow).toBe(false);
       expect(judge(request('runner', command), {}).allow).toBe(false);
       expect(judge(request('automation', command), {}).allow).toBe(false);

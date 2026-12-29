@@ -1,14 +1,16 @@
 import { expect, test } from 'bun:test';
 import { BACKEND_OWNER_COMMANDS } from '../src/command-routing.ts';
 import { runOwnerCommandOn } from '../src/commands.ts';
+import { auditSummary } from '../src/audit.ts';
 import { COMMAND_CATALOG } from '../src/command-catalog.ts';
+import { isReadOnlyCommand as isReadOnly } from '../src/command-effects.ts';
 import { IDENTITY_COMMANDS } from '../src/idp-commands.ts';
 import { TRANSLATE_COMMANDS } from '../src/messages.ts';
 import { fakeDb } from './_support.ts';
 
 test('服务端执行清单覆盖 dispatch 里所有读配置或调外部服务的命令组', () => {
   for (const command of [...IDENTITY_COMMANDS, 'guard.list', ...TRANSLATE_COMMANDS,
-    'cf.api', 'mcp.agent.onboard', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.session.list', 'mcp.session.revoke', 'message.edit', 'message.edit_rendered', 'message.release', 'message.send']) {
+    'cf.api', 'mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.session.list', 'mcp.session.revoke', 'message.edit', 'message.edit_rendered', 'message.release', 'message.send']) {
     expect(BACKEND_OWNER_COMMANDS.has(command)).toBe(true);
   }
 });
@@ -32,4 +34,19 @@ test('没有服务端配置时（页面直连），服务端命令明确拒绝�
     await expect(runOwnerCommandOn({}, db, 'owner-user', command, {})).rejects.toMatchObject({ code: 'unavailable' });
   }
   expect(calls).toHaveLength(0);
+});
+
+
+test('云 Agent 权限更新只走老板端有风险写命令，审计查询只读；摘要不保留未知输入或委派正文', () => {
+  const update = COMMAND_CATALOG.find(spec => spec.command === 'mcp.agent.update');
+  expect(update).toBeDefined();
+  expect(isReadOnly('mcp.agent.update')).toBe(false);
+  expect(isReadOnly('mcp.agent.audit')).toBe(true);
+  const summary = auditSummary('mcp.agent.update', { sub: 'synthetic-target', expectedRevision: 7,
+    executorDelegation: { unexpected: 'sensitive-synthetic-test' }, loginUrl: 'secret-url-test', extra: 'unsafe-test' });
+  expect(summary).toContain('synthetic-target');
+  expect(summary).toContain('7');
+  expect(summary).not.toContain('secret-url-test');
+  expect(summary).not.toContain('unsafe-test');
+  expect(summary).not.toContain('sensitive-synthetic-test');
 });

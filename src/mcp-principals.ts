@@ -6,7 +6,7 @@
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord, type CoordinationGrant } from './coordination.ts';
-import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
+import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
 export type DualIdentity = 'coordinator' | 'executor';
 export interface DualIdentityFields {
@@ -17,7 +17,10 @@ export interface DualIdentityFields {
 export interface CloudAgentEnrollment extends DualIdentityFields {
   identityKey: string;
   tenantId: string;
+  /** Kept equal to the canonical owner-selected default for legacy records. */
   scope: McpScenarioScope;
+  defaultScope?: McpScenarioScope;
+  allowedScopes?: McpScenarioScope[];
 }
 
 export function parseDualIdentityFields(input: Record<string, unknown>): DualIdentityFields {
@@ -48,7 +51,7 @@ export const MCP_PRINCIPALS_RECORD = new RecordId('company_meta', 'mcp_principal
 export const MCP_PRINCIPAL_SUB = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MCP_PRINCIPAL_PROVIDER = /^[a-z][a-z0-9-]{0,63}$/;
 
-const row = (value: unknown): McpPrincipal | undefined => {
+export const parseMcpPrincipalRow = (value: unknown): McpPrincipal | undefined => {
   if (typeof value !== 'object' || value === null) return undefined;
   const item = value as Record<string, unknown>;
   if (typeof item.sub !== 'string' || !Array.isArray(item.providers)) return undefined;
@@ -57,7 +60,13 @@ const row = (value: unknown): McpPrincipal | undefined => {
   let cloudAgent:CloudAgentEnrollment|undefined;
   if (agent && typeof agent.identityKey === 'string' && typeof agent.tenantId === 'string' &&
       typeof agent.scope === 'string' && isMcpScenarioScope(agent.scope)) {
-    try { cloudAgent = {identityKey:agent.identityKey,tenantId:agent.tenantId,scope:agent.scope,...parseDualIdentityFields(agent)}; }
+    try {
+      const scopes = cloudAgentScopes({scope:agent.scope,defaultScope:agent.defaultScope,allowedScopes:agent.allowedScopes});
+      const dual = parseDualIdentityFields(agent);
+      if (scopes.allowedScopes.length > 1 && dual.identity !== 'executor') throw new Error('invalid multi-scene identity');
+      cloudAgent = {identityKey:agent.identityKey,tenantId:agent.tenantId,scope:scopes.scope,...dual,
+        ...(agent.defaultScope !== undefined ? {defaultScope:scopes.defaultScope,allowedScopes:scopes.allowedScopes} : {})};
+    }
     catch { /* malformed identity metadata disables principal, never falls back to legacy */ }
   }
   return {
@@ -77,7 +86,7 @@ export async function mcpPrincipalsOf(db: Surreal): Promise<McpPrincipal[]> {
   });
   const list = rows?.[0]?.principals;
   if (!Array.isArray(list)) return [];
-  return list.map(row).filter((item): item is McpPrincipal => item !== undefined);
+  return list.map(parseMcpPrincipalRow).filter((item): item is McpPrincipal => item !== undefined);
 }
 
 /** 校验一条登记输入；不合格抛 CompanyError('invalid')。 */

@@ -263,3 +263,33 @@ run('同主体同会话不同项目及泳道的并发认领不产生两个活动
  const done=await submit(g,other.next,'合成报告：第二条仅在第一条完成后领取。');
  await command(other.next.taskId===t1.taskId?c1:c3,other.next.taskId,done.version,'accept','第二条指令完成',{reportId:done.reportId});
 },60000);
+
+run('多场景执行者只认领当前场景；owner open 与定向派工均写授权屏障；收缩泳道拒旧租约和回执',async()=>{
+ const [savedRows]=await db.query<[Array<{principals:any[]}>]>('SELECT principals FROM $row;',{row:MCP_PRINCIPALS_RECORD});
+ const saved=savedRows[0]!.principals;
+ const altCoord={...c3,scope:'product.ops' as const};
+ const altExec={...g,scope:'product.ops' as const};
+ const grant=(subject:string)=>db.select<{dualFence?:number}>(coordinationRecord('grant',subject));
+ const set=(principals:any[])=>db.query('UPDATE ONLY $row SET principals=$principals;',{row:MCP_PRINCIPALS_RECORD,principals});
+ const expanded=saved.map(p=>p.sub===g.sub?{...p,cloudAgent:{...p.cloudAgent,defaultScope:scope,allowedScopes:[scope,'product.ops']}}:
+   p.sub===c3.sub?{...p,cloudAgent:{...p.cloudAgent,scope:'product.ops'}}:p);
+ try{
+   await set(expanded);
+   const beforeOpen=Number((await grant(c3.sub))?.dualFence??0);
+   const t=await ownerOpen(db,{coordinatorSub:c3.sub,project:'beta',scope:'product.ops',title:'multi scene',message:'isolated scene',requestKey:key()},'fixture-owner') as any;
+   expect((await grant(c3.sub))?.dualFence).toBe(beforeOpen+1);
+   const beforeTarget=Number((await grant(g.sub))?.dualFence??0);
+   await command(altCoord,t.taskId,t.version,'dispatch','fixture-only alt scene',{executorSub:g.sub,lane:'blue'});
+   expect((await grant(g.sub))?.dualFence).toBe(beforeTarget+1);
+   expect((await call(g,'work_next',{claim:true,project:'beta'})).status).toBe('idle');
+   const lease=await claim(altExec,t.taskId);
+   await set(expanded.map(p=>p.sub===g.sub?{...p,cloudAgent:{...p.cloudAgent,lanes:['red']}}:p));
+   expect((await next(altExec,true)).status).not.toBe('claimed');
+   await expect(submit(altExec,lease,'unauthorized old lease')).rejects.toMatchObject({code:'forbidden'});
+   await set(expanded);
+   const final=await submit(altExec,lease,'authorized fixture report');
+   await command(altCoord,t.taskId,final.version,'accept','fixture acceptance',{reportId:final.reportId});
+   await set(expanded.map(p=>p.sub===g.sub?{...p,cloudAgent:{...p.cloudAgent,lanes:['red']}}:p));
+   expect(JSON.stringify(await next(altExec,false))).not.toContain('fixture acceptance');
+ }finally{await set(saved);}
+},60000);

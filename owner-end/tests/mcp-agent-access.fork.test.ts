@@ -18,6 +18,10 @@ const issuer='https://cloud-agent-idp.fixture.invalid/t/company', tenant='fixtur
 const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cloud-agent-session-fixture', sibling='cloud-agent-sibling-fixture';
 const dualKey='cloud-agent-dual-fixture',dualSub='cloud-agent-dual-fixture-sub';
 const freshKey='fresh-omitted-fixture',freshSub='fresh-omitted-fixture-sub';
+const managedKey='managed-executor-fixture',managedSub='managed-executor-fixture-sub';
+const slowKey='slow-executor-fixture',slowSub='slow-executor-fixture-sub';
+let delayedProvision:{entered:()=>void;wait:Promise<void>}|undefined;
+let failManagedProvision=false;
 const secret='y'.repeat(43); // synthetic only, never printed
 const link='https://auth.maplayer.top/api/agent-login?code='+secret;
 const ownerInput={identityKey:key,scope:'product.iterate',projects:['prod'],roles:['engineering','qa'],codeProjects:['prod']};
@@ -35,13 +39,15 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
  }
  if(url.pathname.endsWith('/agent-identities')){
   const identityKey=(await req.json() as {identity_key:string}).identity_key;
-  const userSub=identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:sub;
+  if(identityKey===slowKey&&delayedProvision){delayedProvision.entered();await delayedProvision.wait;}
+  if(failManagedProvision&&identityKey===managedKey)return Response.json({error:'fixture-upstream'},{status:503});
+  const userSub=identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
   return Response.json({identity_key:identityKey,user:{id:userSub,user_id:userSub,identity_key:identityKey,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
  }
- if(url.pathname.endsWith('/login-links')){minted++;const userSub=url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:sub;return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
- const view=(sid:string)=>({session_id:sid,user_id:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
+ if(url.pathname.endsWith('/login-links')){minted++;const userSub=url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub;return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
+ const view=(sid:string)=>({session_id:sid,user_id:sid.startsWith('fixture-coord-')?dualSub:sid.startsWith('fixture-managed-')?managedSub:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
  if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
- for(const sid of [session,sibling]) {
+ for(const sid of [session,sibling,'fixture-coord-active','fixture-coord-sibling','fixture-managed-active','fixture-managed-revoke']) {
   if(url.pathname.endsWith('/sessions/'+sid))return Response.json({session:view(sid)});
   if(url.pathname.endsWith('/sessions/'+sid+'/revoke')){
    if(failSessionRevoke)return Response.json({error:'fixture_upstream_failure'},{status:503});
@@ -54,9 +60,9 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
  }
  return new Response('fixture route not found',{status:404});
 };
-async function token(subject:string,scope:string,owner=false,sid:string|null=session) {
+async function token(subject:string,scope:string,owner=false,sid:string|null=session,path='/api/mcp') {
  const result=await new SignJWT({sub:subject,scope,ac:owner?'owner':'agent',rl:owner?['Owner']:[],ns:'mcp_agent_fixture',db:'main',client_id:'fixture-client'})
- .setProtectedHeader({alg:'RS256',kid:'fixture-key'}).setIssuer(issuer).setAudience(owner?'company':origin+'/api/mcp').setIssuedAt().setJti(crypto.randomUUID()).setExpirationTime('15m').sign(priv);
+ .setProtectedHeader({alg:'RS256',kid:'fixture-key'}).setIssuer(issuer).setAudience(owner?'company':origin+path).setIssuedAt().setJti(crypto.randomUUID()).setExpirationTime('15m').sign(priv);
  if(!owner && sid)tokenSessions.set(result,sid);return result;
 }
 beforeAll(async()=>{
@@ -96,8 +102,8 @@ async function cli(command:string,input:unknown) {
  const [raw,err,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
  return {code,body:JSON.parse(raw),leak:err.includes(secret)};
 }
-async function rpc(auth:string,method:string,params?:unknown){
- const response=await fetch(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+async function rpc(auth:string,method:string,params?:unknown,path='/api/mcp'){
+ const response=await fetch(origin+path,{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
  return {status:response.status,body:await response.json() as any};
 }
 run('real DB+HTTP cloud and CLI enrollment/reissue/list/revoke, same credential next request401, no plaintext database',async()=>{
@@ -185,3 +191,124 @@ run('fresh real fork default executor and omission reissue of existing coordinat
  expect(coord.code).toBe(0);expect(coord.body.permissions).toMatchObject({sub:dualSub,identity:'coordinator',projects:['prod'],codeProjects:['prod']});
  expect((await cloud('mcp.agent.onboard',{...ownerInput,identityKey:freshKey,scope:'company.self_upgrade',identity:'coordinator'})).status).toBe(409);
 },60000);
+
+run('owner CLI and cloud update live scenes, explicit delegation and executor management with immutable audit',async()=>{
+ const coordAuth=await token(dualSub,'openid company.work company.self_upgrade product.iterate product.ops',false,'fixture-coord-active');
+ const rpcList=async(auth:string,path='/api/mcp')=>{const r=await rpc(auth,'tools/list',{},path);expect(r.status).toBe(200);return r.body.result.tools.map((x:any)=>x.name) as string[];};
+ const manage=async(auth:string,args:unknown)=>rpc(auth,'tools/call',{name:'executor_manage',arguments:args});
+ const ok=(r:{status:number;body:any})=>{expect(r.status).toBe(200);expect(r.body.error).toBeUndefined();expect(r.body.result.isError).not.toBe(true);return r.body.result.structuredContent;};
+ const bad=(r:{status:number;body:any})=>expect(r.status!==200||r.body.error!==undefined||r.body.result?.isError===true).toBe(true);
+ expect(await rpcList(coordAuth)).not.toContain('executor_manage');
+ bad(await manage(coordAuth,{action:'inspect',sub:freshSub}));
+ const roles=['engineering','qa'],projects=['prod'];
+ await db.db.query("UPSERT ONLY $p CONTENT {name:'extra',repo_path:'fixture/extra',default_branch:'main',release:'fixture',rollback:'fixture',red_lines:[],runbooks:[]};",{p:new RecordId('project','extra')});
+ const cap={scenes:{'product.iterate':{projects,roles,codeProjects:projects,lanes:['lane-a']},'product.ops':{projects:['prod','extra'],roles,codeProjects:[],lanes:['lane-a']}}};
+ const patch={sub:dualSub,requestKey:'delegate-once',expectedRevision:0,executorDelegation:cap};
+ expect((await cloud('mcp.agent.update',patch,'not-owner')).status).toBe(403);
+ const set=await cli('mcp.agent.update',patch);
+ expect(set.code).toBe(0);expect(set.body.permissions.revision).toBe(1);
+ expect((await cli('mcp.agent.update',patch)).body.replayed).toBe(true);
+ expect((await cloud('mcp.agent.update',{sub:dualSub,action:'inspect'})).body.result.permissions.revision).toBe(1);
+ expect(await rpcList(coordAuth)).toContain('executor_manage');
+ bad(await manage(coordAuth,{action:'inspect',sub:dualSub}));
+ bad(await manage(coordAuth,{action:'inspect',sub:'fixture-owner'}));
+ bad(await manage(coordAuth,{action:'inspect',sub:secret}));
+ bad(await manage(coordAuth,{action:'inspect',sub:dualSub,unexpected:'denied by schema'}));
+ bad(await manage(coordAuth,{action:'inspect',sub:freshSub}));
+ const base={action:'onboard',identityKey:managedKey,requestKey:'management-create-001',scope:'product.iterate',identity:'executor',projects,roles,codeProjects:projects,allowedScopes:['product.iterate','product.ops'],lanes:['lane-a']};
+ bad(await manage(coordAuth,{...base,requestKey:'reject-coordinator',identity:'coordinator'}));
+ bad(await manage(coordAuth,{...base,requestKey:'reject-project',projects:['outside'],codeProjects:[]}));
+ bad(await manage(coordAuth,{...base,requestKey:'reject-lane',lanes:['lane-b']}));
+ failManagedProvision=true;
+ bad(await manage(coordAuth,{...base,requestKey:'provision-fails-001'}));
+ expect((await mcpPrincipalsOf(db.db)).some(p=>p.sub===managedSub)).toBe(false);
+ expect(await db.db.select(coordinationRecord('grant',managedSub))).toBeUndefined();
+ failManagedProvision=false;
+ const created=ok(await manage(coordAuth,base));expect(created.status).toBe('created');expect(created.permissions.sub).toBe(managedSub);expect(created.permissions.coordinatorSub).toBe(dualSub);expect(created.loginUrl===link).toBe(true);
+ const replay=ok(await manage(coordAuth,base));expect(replay.replayed).toBe(true);expect(replay.loginUrl).toBeUndefined();
+ const managedAuth=await token(managedSub,'openid company.work company.self_upgrade product.iterate product.ops',false,'fixture-managed-active');
+ const opsAuth=await token(managedSub,'openid product.ops',false,'fixture-managed-active');
+ const aliasAuth=await token(managedSub,'openid company.self_upgrade product.iterate product.ops',false,'fixture-managed-active','/api/mcp/product-ops');
+ expect(await rpcList(managedAuth)).toContain('repo_access');
+ expect(await rpcList(managedAuth)).not.toContain('executor_manage');
+ expect(await rpcList(opsAuth)).not.toContain('repo_access');
+ expect(await rpcList(aliasAuth,'/api/mcp/product-ops')).not.toContain('repo_access');
+ expect((await rpc(managedAuth,'tools/list',{},'/api/mcp/product-ops')).status).toBe(401);
+ const task=(await cloud('mcp.coordination.open',{coordinatorSub:dualSub,project:'prod',title:'permission fixture',message:'synthetic owner task',requestKey:'permission-fixture-task-001'})).body.result;
+ const dispatched=ok(await rpc(coordAuth,'tools/call',{name:'coordination_dispatch',arguments:{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'synthetic permission fixture',requestKey:'permission-fixture-dispatch',executorSub:managedSub,lane:'lane-a'}}));
+ // Race a genuine HTTP claim against an owner session revoke. Either
+ // order is legal, but after the revoke wins no old lease or session is usable.
+ const revokedAuth=await token(managedSub,'openid product.iterate',false,'fixture-managed-revoke');
+ const beforeFence=await db.db.select<any>(coordinationRecord('grant',managedSub));
+ const coordinatorFence=await db.db.select<any>(coordinationRecord('grant',dualSub));
+ const race=await Promise.all([rpc(revokedAuth,'tools/call',{name:'work_next',arguments:{claim:true}}),
+   cloud('mcp.session.revoke',{sessionId:'fixture-managed-revoke'})]);
+ expect(race[1].status).toBe(200);expect(race[1].body.result.revoked).toBe(true);
+ expect((await rpc(revokedAuth,'tools/list')).status).toBe(401);
+ const afterFence=await db.db.select<any>(coordinationRecord('grant',managedSub));
+ expect(Number(afterFence?.dualFence??0)).toBeGreaterThan(Number(beforeFence?.dualFence??0));
+ expect((await db.db.select<any>(coordinationRecord('grant',dualSub)))?.dualFence).toBe(coordinatorFence?.dualFence);
+ const afterRace=await db.db.select<any>(new RecordId('company_meta','dual:task:'+task.taskId));
+ expect(afterRace?.state).toBe('queued');expect(afterRace?.lease).toBeUndefined();
+ const claimed=ok(await rpc(managedAuth,'tools/call',{name:'work_next',arguments:{claim:true}}));
+ expect(claimed.next.taskId).toBe(task.taskId);
+ expect(claimed.next.version).toBeGreaterThan(dispatched.version);
+ // A real DB trigger forces the immutable update audit write to fail. The
+ // authorization row and lease must remain unchanged; denial audit still works.
+ await db.db.query("DEFINE EVENT permission_audit_fail ON TABLE audit WHEN $after.kind='agent_permission' AND $after.action='update' THEN { THROW 'synthetic audit write refused'; };");
+ try{
+   bad(await manage(coordAuth,{action:'update',sub:managedSub,requestKey:'audit-fails-001',expectedRevision:1,lanes:[]}));
+   expect(await db.db.select(coordinationRecord('grant',managedSub))).toMatchObject({permissionRevision:1});
+   expect(await db.db.select(new RecordId('company_meta','dual:task:'+task.taskId))).toMatchObject({state:'claimed'});
+ }finally{await db.db.query('REMOVE EVENT permission_audit_fail ON TABLE audit;');}
+ const shrink={action:'update',sub:managedSub,requestKey:'shrink-once',expectedRevision:1,defaultScope:'product.ops',allowedScopes:['product.ops'],codeProjects:[]};
+ const shrunk=ok(await manage(coordAuth,shrink));expect(shrunk.permissions.revision).toBe(2);
+ expect(await rpcList(managedAuth)).not.toContain('repo_access');
+ const released=await db.db.select<any>(new RecordId('company_meta','dual:task:'+task.taskId));
+ expect(released?.state).toBe('queued');expect(released?.lease).toBeUndefined();
+ bad(await rpc(managedAuth,'tools/call',{name:'task_submit',arguments:{taskId:task.taskId,leaseId:claimed.next.leaseId,requestKey:'old-lease-submit',reportMarkdown:'synthetic stale report'}}));
+
+ expect((await rpc(await token(managedSub,'openid product.iterate',false,'fixture-managed-active'),'tools/list')).status).toBe(401);
+ bad(await manage(coordAuth,{...shrink,requestKey:'stale-revision'}));
+ const noopInput={action:'update',sub:managedSub,requestKey:'noop-update',expectedRevision:2};
+ const both=await Promise.all([manage(coordAuth,noopInput),manage(coordAuth,noopInput)]);
+ expect(both.some(r=>r.status===200&&!r.body.error&&!r.body.result.isError)).toBe(true);
+ const noop=ok(await manage(coordAuth,noopInput));
+ expect(noop.status).toBe('unchanged');expect(noop.permissions.revision).toBe(2);
+ const extra=ok(await manage(coordAuth,{action:'update',sub:managedSub,requestKey:'explicit-extra-project',expectedRevision:2,projects:['extra']}));
+ expect(extra.permissions.projects).toEqual(['extra']);expect(extra.permissions.revision).toBe(3);
+ expect(await db.db.select(coordinationRecord('grant',dualSub))).toMatchObject({projects:['prod']});
+ const rejectedAlias=await token(managedSub,'openid product.iterate product.ops',false,'fixture-managed-active','/api/mcp/product-dev');
+ expect((await rpc(rejectedAlias,'tools/list',{},'/api/mcp/product-dev')).status).toBe(401);
+ expect((await cloud('mcp.agent.update',{sub:dualSub,requestKey:'coordinator-orphan-denied',identity:'executor'})).status).toBe(409);
+
+ const deniedBefore=await cloud('mcp.agent.audit',{sub:managedSub,limit:1},'not-owner');expect(deniedBefore.status).toBe(403);
+ const auditPage=await cloud('mcp.agent.audit',{sub:managedSub,limit:1});expect(auditPage.status).toBe(200);expect(auditPage.body.result.events).toHaveLength(1);
+ const page2=await cli('mcp.agent.audit',{sub:managedSub,after:auditPage.body.result.nextCursor,limit:100});expect(page2.code).toBe(0);
+ expect(page2.body.events.some((x:any)=>x.action==='update'&&x.before?.revision===1&&x.after?.revision===2)).toBe(true);
+ expect(page2.body.events.some((x:any)=>x.outcome==='denied'||x.outcome==='error')).toBe(true);
+ // During external enrollment a same-sub sibling must stay active, but the
+ // revoked coordinator session cannot authorize the later local commit.
+ let entered!:()=>void,release!:()=>void;
+ const started=new Promise<void>(r=>{entered=r;}),hold=new Promise<void>(r=>{release=r;});
+ delayedProvision={entered,wait:hold};
+ const inflight=manage(coordAuth,{...base,identityKey:slowKey,requestKey:'revoke-during-enrollment'});
+ const siblingAuth=await token(dualSub,'openid product.iterate',false,'fixture-coord-sibling');
+ try{
+   await Promise.race([started,Bun.sleep(4000).then(()=>{throw new Error('fixture provider did not start');})]);
+   const beforeRevoke=await db.db.select<any>(coordinationRecord('grant',dualSub));
+   const verdict=await cloud('mcp.session.revoke',{sessionId:'fixture-coord-active'});
+   expect(verdict.status).toBe(200);expect(verdict.body.result.revoked).toBe(true);
+   expect(Number((await db.db.select<any>(coordinationRecord('grant',dualSub)))?.dualFence??0)).toBeGreaterThan(Number(beforeRevoke?.dualFence??0));
+ }finally{release();delayedProvision=undefined;}
+ bad(await inflight);
+ expect((await mcpPrincipalsOf(db.db)).some(p=>p.sub===slowSub)).toBe(false);
+ expect(await db.db.select(coordinationRecord('grant',slowSub))).toBeUndefined();
+ expect((await rpc(coordAuth,'tools/list')).status).toBe(401);
+ expect(await rpcList(siblingAuth)).toContain('executor_manage');
+ const revoked=await cloud('mcp.agent.update',{identityKey:dualKey,requestKey:'remove-delegation-1',expectedRevision:1,executorDelegation:null});
+ expect(revoked.status).toBe(200);expect(await rpcList(siblingAuth)).not.toContain('executor_manage');
+ bad(await manage(siblingAuth,{action:'inspect',sub:managedSub}));
+ const state=await db.db.query('SELECT * FROM company_meta; SELECT * FROM ops_audit; SELECT * FROM audit;');
+ expect(JSON.stringify(state).includes(secret)).toBe(false);
+},90000);
