@@ -108,9 +108,22 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   if (typeof scope !== 'string' || !isMcpScenarioScope(scope)) throw new CompanyError('invalid', '场景无效');
   const label = typeof input.label === 'string' ? input.label.trim() : identityKey;
   if (!label || label.length > 80 || /[\r\n]/.test(label)) throw new CompanyError('invalid', '标签无效');
-  const dual = parseDualIdentityFields(input);
-  const requested = parseCoordinationGrant({subject:'pending', enabled:true, projects:input.projects, tasks:[],
-    roles: input.roles ?? (dual.identity ? ['engineering','qa'] : undefined), codeProjects:input.codeProjects});
+  // Absence of identity is a reissue of the exact persisted enrollment only when this
+  // tenant/identityKey already has a principal. A fresh account always defaults to executor.
+  const before = (await mcpPrincipalsOf(db)).find(p=>p.cloudAgent?.identityKey===identityKey && p.cloudAgent.tenantId===cfg.tenantId);
+  const old = before?.cloudAgent;
+  const inherited = input.identity===undefined && old;
+  const dual = parseDualIdentityFields({
+    ...input,
+    identity: input.identity===undefined ? (before ? old?.identity : 'executor') : input.identity,
+    ...(inherited && input.coordinatorSub===undefined ? {coordinatorSub:old.coordinatorSub} : {}),
+    ...(inherited && input.lanes===undefined ? {lanes:old.lanes} : {}),
+  });
+  const oldGrant = inherited && before ? await db.select<Record<string,unknown>>(coordinationRecord('grant',before.sub)) : undefined;
+  const requested = parseCoordinationGrant({subject:'pending', enabled:true,
+    projects:input.projects ?? oldGrant?.projects, tasks:[],
+    roles:input.roles ?? oldGrant?.roles ?? (dual.identity ? ['engineering','qa'] : undefined),
+    codeProjects:input.codeProjects ?? oldGrant?.codeProjects});
   const validateCoordinator = async (principals: McpPrincipal[]) => {
     if (!dual.coordinatorSub) return;
     const coordinator = principals.find(p=>p.sub===dual.coordinatorSub);
@@ -139,6 +152,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   const grantId = coordinationRecord('grant',sub);
   const beforeGrant = await db.select<Record<string,unknown>>(grantId);
   const grant = {...requested, subject:sub};
+  if (before && before.sub!==sub) throw new CompanyError('conflict','已有主体登记不一致；拒绝重新入职覆盖');
   if (existing) {
     const known = binding(existing,cfg);
     if (!existing.enabled || !known || known.identityKey !== identityKey || known.scope !== scope ||
@@ -147,6 +161,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
         !same(beforeGrant.projects,grant.projects) || !same(beforeGrant.roles,grant.roles) || !same(beforeGrant.codeProjects,grant.codeProjects) ||
         !Array.isArray(beforeGrant.tasks) || beforeGrant.tasks.length !== 0) throw new CompanyError('conflict','已有主体、停用锁或授权不一致；拒绝重新入职覆盖');
   } else {
+    if (!dual.identity || before) throw new CompanyError('conflict','仅既有历史主体可重发旧身份');
     if (beforeGrant || principals.some(p => p.cloudAgent?.identityKey === identityKey && p.cloudAgent?.tenantId === cfg.tenantId))
       throw new CompanyError('conflict','主体已存在或授权登记不一致');
     const principal: McpPrincipal = {sub, providers, label, enabled:true, updated_at:new Date().toISOString(),

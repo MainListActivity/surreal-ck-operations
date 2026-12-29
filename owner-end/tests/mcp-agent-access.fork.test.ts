@@ -8,7 +8,7 @@ import {exportJWK,generateKeyPair,SignJWT} from 'jose';
 import {CompanyDatabase} from '../../src/database.ts';
 import {installNodeHost} from '../../src/host-node.ts';
 import {createOwnerHttp} from '../../src/runner/owner-http.ts';
-import {mcpPrincipalsOf} from '../../src/mcp-principals.ts';
+import {mcpPrincipalsOf,MCP_PRINCIPALS_RECORD} from '../../src/mcp-principals.ts';
 import {coordinationRecord} from '../../src/coordination.ts';
 import worker from '../src/worker.ts';
 import type {Env} from '../src/env.ts';
@@ -17,6 +17,7 @@ const run=test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1');
 const issuer='https://cloud-agent-idp.fixture.invalid/t/company', tenant='fixture-company';
 const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cloud-agent-session-fixture', sibling='cloud-agent-sibling-fixture';
 const dualKey='cloud-agent-dual-fixture',dualSub='cloud-agent-dual-fixture-sub';
+const freshKey='fresh-omitted-fixture',freshSub='fresh-omitted-fixture-sub';
 const secret='y'.repeat(43); // synthetic only, never printed
 const link='https://auth.maplayer.top/api/agent-login?code='+secret;
 const ownerInput={identityKey:key,scope:'product.iterate',projects:['prod'],roles:['engineering','qa'],codeProjects:['prod']};
@@ -34,10 +35,10 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
  }
  if(url.pathname.endsWith('/agent-identities')){
   const identityKey=(await req.json() as {identity_key:string}).identity_key;
-  const userSub=identityKey===dualKey?dualSub:sub;
+  const userSub=identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:sub;
   return Response.json({identity_key:identityKey,user:{id:userSub,user_id:userSub,identity_key:identityKey,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
  }
- if(url.pathname.endsWith('/login-links')){minted++;const userSub=url.pathname.includes('/'+dualKey+'/')?dualSub:sub;return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
+ if(url.pathname.endsWith('/login-links')){minted++;const userSub=url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:sub;return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
  const view=(sid:string)=>({session_id:sid,user_id:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
  if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
  for(const sid of [session,sibling]) {
@@ -100,12 +101,16 @@ async function rpc(auth:string,method:string,params?:unknown){
  return {status:response.status,body:await response.json() as any};
 }
 run('real DB+HTTP cloud and CLI enrollment/reissue/list/revoke, same credential next request401, no plaintext database',async()=>{
+ await db.db.query('UPSERT ONLY $r SET principals=$p; CREATE ONLY $g CONTENT $grant;', {
+  r:MCP_PRINCIPALS_RECORD,p:[{sub,providers:['cloud-agent'],label:key,enabled:true,cloudAgent:{identityKey:key,tenantId:tenant,scope:'product.iterate'}}],
+  g:coordinationRecord('grant',sub),grant:{subject:sub,enabled:true,projects:ownerInput.projects,tasks:[],roles:ownerInput.roles,codeProjects:ownerInput.codeProjects},
+ });
  const denied=await cloud('mcp.agent.onboard',ownerInput,'not-owner');expect(denied.status).toBe(403);expect(minted).toBe(0);
  const first=await cloud('mcp.agent.onboard',ownerInput);
  expect(first.status).toBe(200);expect(first.body.result.loginUrl===link).toBe(true);
  const second=await cli('mcp.agent.onboard',ownerInput);
  expect(second.code).toBe(0);expect(second.body.loginUrl===link).toBe(true);expect(second.leak).toBe(false);expect(minted).toBe(2);
- const principal=(await mcpPrincipalsOf(db.db)).find(p=>p.sub===sub);expect(principal?.cloudAgent).toMatchObject({scope:'product.iterate',identityKey:key,tenantId:tenant});
+ const principal=(await mcpPrincipalsOf(db.db)).find(p=>p.sub===sub);expect(principal?.cloudAgent).toMatchObject({scope:'product.iterate',identityKey:key,tenantId:tenant});expect(principal?.cloudAgent?.identity).toBeUndefined();
  expect(await db.db.select(coordinationRecord('grant',sub))).toMatchObject({enabled:true,projects:['prod'],codeProjects:['prod']});
  const auth=await token(sub,'openid product.iterate');
  const list=await rpc(auth,'tools/list');expect(list.status).toBe(200);
@@ -169,4 +174,14 @@ run('real fork owner API and local CLI open coordinator task, append owner dialo
  expect(wrong.code).toBe(1);
  const state=await db.db.query('SELECT * FROM company_meta; SELECT * FROM ops_audit; SELECT * FROM audit;');
  expect(JSON.stringify(state).includes(secret)).toBe(false);
+},60000);
+
+run('fresh real fork default executor and omission reissue of existing coordinator preserve identities',async()=>{
+ const fresh=await cloud('mcp.agent.onboard',{...ownerInput,identityKey:freshKey,scope:'company.self_upgrade'});
+ expect(fresh.status).toBe(200);expect(fresh.body.result.permissions).toMatchObject({sub:freshSub,identity:'executor'});
+ const stored=(await mcpPrincipalsOf(db.db)).find(p=>p.sub===freshSub);
+ expect(stored?.cloudAgent?.identity).toBe('executor');expect(stored?.providers).toEqual(['cloud-agent']);
+ const coord=await cli('mcp.agent.onboard',{identityKey:dualKey,scope:'product.iterate'});
+ expect(coord.code).toBe(0);expect(coord.body.permissions).toMatchObject({sub:dualSub,identity:'coordinator',projects:['prod'],codeProjects:['prod']});
+ expect((await cloud('mcp.agent.onboard',{...ownerInput,identityKey:freshKey,scope:'company.self_upgrade',identity:'coordinator'})).status).toBe(409);
 },60000);

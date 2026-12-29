@@ -25,9 +25,11 @@ const sessionId='fixture-session-id';
 const grantBase={identityKey:id,scope:'product.iterate',projects:['iteration_verify'],roles:['engineering','qa'],codeProjects:['iteration_verify']};
 const roots:string[]=[];
 afterAll(()=>{for(const root of roots)rmSync(root,{recursive:true,force:true});});
-function fixture() {
- let principals:McpPrincipal[]=[];
- let grant:Record<string,unknown>|undefined;
+function fixture(legacyScope?: 'company.self_upgrade'|'product.iterate'|'product.ops') {
+ let principals:McpPrincipal[]=legacyScope ? [{sub,providers:[legacyScope==='company.self_upgrade'?'company-coordinator':'cloud-agent'],label:id,enabled:true,
+   cloudAgent:{identityKey:id,tenantId:tenant,scope:legacyScope}}] : [];
+ let grant:Record<string,unknown>|undefined=legacyScope ? {subject:sub,enabled:true,projects:grantBase.projects,tasks:[],roles:grantBase.roles,
+   ...(legacyScope==='product.ops'?{}:{codeProjects:grantBase.codeProjects})} : undefined;
  const fences=new Map<string,Record<string,unknown>>();
  const seededGrants=new Map<string,Record<string,unknown>>();
  let active=true, broken=false, identity='agent', failedWrite=false;
@@ -85,7 +87,7 @@ async function rpc(f:ReturnType<typeof fixture>,scope:string,token?:string,metho
  return handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+access,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),{cfg,sessions:fakeSessions(f.db),keys:key.keys,fetch:f.fetcher});
 }
 test('cloud command dispatch enrollment, scope, list + revoke, no one-time material persisted, old command fails closed',async()=>{
- const f=fixture(), cfg={...testConfig({IDP_TENANT_ID:tenant}),admin:f.admin};
+ const f=fixture('product.iterate'), cfg={...testConfig({IDP_TENANT_ID:tenant}),admin:f.admin};
  const call=(command:string,input:Record<string,unknown>)=>runOwnerCommandOn({cfg,fetch:f.fetcher},f.db,'owner-user',command,input);
  const result=await call('mcp.agent.onboard',grantBase) as Record<string,unknown>;
  expect(result.mcpUrl).toBe(origin+'/api/mcp');expect(result.loginUrl===fixtureLink).toBe(true);
@@ -106,7 +108,7 @@ test('cloud command dispatch enrollment, scope, list + revoke, no one-time mater
 });
 test('each enrolled scene advertises exactly its existing tool matrix; no scope expansion',async()=>{
  for(const scope of ['company.self_upgrade','product.iterate','product.ops'] as const) {
-  const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,scope,codeProjects:scope==='product.ops'?[]:grantBase.codeProjects},f.admin,'owner:fixture');
+  const f=fixture(scope);await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,scope,codeProjects:scope==='product.ops'?[]:grantBase.codeProjects},f.admin,'owner:fixture');
   const accepted=await rpc(f,'openid '+scope);
   expect(accepted.status).toBe(200);
   const body=await accepted.json() as {result:{tools:{name:string}[]}};
@@ -116,7 +118,7 @@ test('each enrolled scene advertises exactly its existing tool matrix; no scope 
  }
 });
 test('new cloud subject has no shared employee lease and sees only its approved landscape',async()=>{
- const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ const f=fixture('product.iterate');await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
  installLandscapeSource(()=>({version:1,updatedAt:'synthetic',rules:[],
   hosts:[{id:'host01',kind:'vps',address:'outside-address-fixture',baselineUnits:[]}],
   repos:[{id:'prod-repo',github:'fixture/prod',project:'iteration_verify',localPath:'/private/path',purpose:'fixture',status:'active'},
@@ -144,7 +146,7 @@ test('registration failure, substituted human identity, missing project and inva
  }
 });
 test('same-head IdP logout is online-checked, outage fail-closed; legacy unrelated remains compatible',async()=>{
- const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ const f=fixture('product.iterate');await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
  f.outage();
  expect((await rpc(f,'openid product.iterate')).status).toBe(401);
  expect(await mcpAccessActive('https://o.fixture.invalid',undefined,'fixture-only')).toBe(false);
@@ -155,7 +157,7 @@ test('same-head IdP logout is online-checked, outage fail-closed; legacy unrelat
  expect(reply.status).toBe(200);
 });
 test('owner hard lock preserved: disable cannot be re-enabled by repeat enrollment',async()=>{
- const f=fixture();await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
+ const f=fixture('product.iterate');await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture');
  await mcpPrincipalUpsert(f.db,{sub,label:'fixture',providers:['cloud-agent'],enabled:false});
  expect(f.principals()[0]?.cloudAgent?.identityKey).toBe(id);
  await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',grantBase,f.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
@@ -163,7 +165,7 @@ test('owner hard lock preserved: disable cannot be re-enabled by repeat enrollme
 });
 test('real sck owner subprocess -> authenticated host HTTP -> shared IdP enrollment/list/revoke, unauthorized and retired fail closed',async()=>{
  installNodeHost();
- const f=fixture(), home=mkdtempSync(join(tmpdir(),'mcp-agent-cli-'));roots.push(home);
+ const f=fixture('product.iterate'), home=mkdtempSync(join(tmpdir(),'mcp-agent-cli-'));roots.push(home);
  const handler=createOwnerHttp({home,mcpAgent:f.admin,company:async()=>({db:{db:f.db},core:{},opsRepo:'/fixture'}) as never});
  const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:handler});
  try {
@@ -199,7 +201,8 @@ test('explicit dual identity survives persisted enrollment and rejects cross-ide
  expect(result.permissions.identity).toBe('coordinator');
  expect(c.principals()[0]?.cloudAgent?.identity).toBe('coordinator');
  expect(c.principals()[0]?.providers).toEqual(['company-coordinator']);
- await expect(mcpAgentOwnerCommand(c.db,'mcp.agent.onboard',grantBase,c.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+ const reissued=await mcpAgentOwnerCommand(c.db,'mcp.agent.onboard',grantBase,c.admin,'owner:fixture') as any;
+ expect(reissued.permissions.identity).toBe('coordinator');
  await expect(mcpAgentOwnerCommand(c.db,'mcp.agent.onboard',{...request,identity:'executor'},c.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
  await expect(mcpPrincipalUpsert(c.db,{sub,label:'fixture',providers:['cloud-agent'],enabled:true})).rejects.toMatchObject({code:'conflict'});
  const executor=fixture();
@@ -210,7 +213,7 @@ test('explicit dual identity survives persisted enrollment and rejects cross-ide
  await expect(mcpAgentOwnerCommand(executor.db,'mcp.agent.onboard',{...e,lanes:['other']},executor.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
 });
 test('invalid explicit identities, role mismatch and invisible coordinator fail before issuance',async()=>{
- for(const extra of [{identity:'qa'},{identity:'coordinator',lanes:['engineering']},{lanes:['engineering']},{identity:'executor',coordinatorSub:'other'},{identity:'executor',lanes:['bad lane']}]) {
+ for(const extra of [{identity:'qa'},{identity:'coordinator',lanes:['engineering']},{identity:null},{identity:'executor',coordinatorSub:'other'},{identity:'executor',lanes:['bad lane']}]) {
   const f=fixture();
   await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,...extra},f.admin,'owner:fixture')).rejects.toMatchObject({code:'invalid'});
   expect(f.paths).toHaveLength(0);
@@ -235,4 +238,34 @@ test('executor enrollment can bind only an enabled same-tenant coordinator cover
  const out=await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,identity:'executor',coordinatorSub:base.sub,lanes:['testing']},f.admin,'owner:fixture') as any;
  expect(out.permissions).toMatchObject({identity:'executor',coordinatorSub:base.sub,lanes:['testing']});
  expect(f.principals().find(p=>p.sub===sub)?.cloudAgent?.coordinatorSub).toBe(base.sub);
+});
+
+test('fresh omitted identity defaults to executor even for self-upgrade, legacy reissue remains exact',async()=>{
+ for (const scope of ['company.self_upgrade','product.iterate','product.ops'] as const) {
+  const f=fixture();
+  const requested={...grantBase,scope,codeProjects:scope==='product.ops'?[]:grantBase.codeProjects};
+  const result=await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',requested,f.admin,'owner:fixture') as any;
+  expect(result.permissions.identity).toBe('executor');
+  expect(f.principals()[0]?.providers).toEqual(['cloud-agent']);
+  expect(f.principals()[0]?.cloudAgent?.identity).toBe('executor');
+  await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...requested,identity:'coordinator'},f.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+  const old=fixture(scope);
+  const before=JSON.stringify(old.principals());
+  const legacy=await mcpAgentOwnerCommand(old.db,'mcp.agent.onboard',requested,old.admin,'owner:fixture') as any;
+  expect(legacy.permissions.identity).toBeUndefined();
+  expect(JSON.stringify(old.principals())).toBe(before);
+  await expect(mcpAgentOwnerCommand(old.db,'mcp.agent.onboard',{...requested,identity:'executor'},old.admin,'owner:fixture')).rejects.toMatchObject({code:'conflict'});
+ }
+});
+test('omitted identity reissue preserves dedicated membership, lane and grants without expanding',async()=>{
+ const f=fixture();
+ f.seedCoordinator({sub:'dedicated',providers:['company-coordinator'],label:'fixture',enabled:true,
+   cloudAgent:{identityKey:'dedicated-coord',tenantId:tenant,scope:'product.iterate',identity:'coordinator'}},['iteration_verify']);
+ await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...grantBase,identity:'executor',coordinatorSub:'dedicated',lanes:['testing']},f.admin,'owner:fixture');
+ const reissue={identityKey:id,scope:'product.iterate'};
+ const result=await mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',reissue,f.admin,'owner:fixture') as any;
+ expect(result.permissions).toMatchObject({identity:'executor',coordinatorSub:'dedicated',lanes:['testing'],projects:grantBase.projects,codeProjects:grantBase.codeProjects,roles:grantBase.roles});
+ for(const changed of [{lanes:[]},{codeProjects:[]},{identity:'coordinator'},{roles:['product']},{projects:['unknown']},{coordinatorSub:'other'}]) {
+   await expect(mcpAgentOwnerCommand(f.db,'mcp.agent.onboard',{...reissue,...changed},f.admin,'owner:fixture')).rejects.toBeDefined();
+ }
 });
