@@ -136,6 +136,7 @@ export interface McpDeps {
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   deviceVerify?: DeviceVerifyRunner;
+  reportStore?: import('../../src/r2-report-store.ts').ReportStore;
 }
 
 /** 本请求的 MCP 受保护资源标识：规范端点 <origin>/api/mcp，薄别名 <origin>/api/mcp/<alias>。 */
@@ -816,9 +817,9 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
  */
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
 const DUAL_COORDINATOR_TOOLS = new Set(['work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
-const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block']);
+const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
 const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。';
-const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId，按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。';
+const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId，按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
   const id = z.string().min(1).max(128);
@@ -835,8 +836,15 @@ function dualToolDefinitions(identity: DualActor['identity']) {
   ];
   return [
     workNext,
+    { name:'report_assets_prepare', description:'持本人有效租约批量申请截图直传。按返回 headers 原样 PUT，签名有效 10 分钟；报告只引用 asset://<assetId>，禁止持久化签名链接。',input:z.object({
+      taskId:id,leaseId:id,requestKey:id,files:z.array(z.object({
+        filename:z.string().min(1).max(255),contentType:z.enum(['image/png','image/webp','image/jpeg']),
+        sizeBytes:z.number().int().min(1).max(2*1024*1024),sha256:z.string().regex(/^[0-9a-f]{64}$/),
+      }).strict()).min(1).max(10),
+    }).strict() },
     { name:'task_submit', description:'持本人有效租约交真实测试报告（Markdown）；协调者回复前不结案。',input:z.object({
       taskId:id,leaseId:id,requestKey:id,reportMarkdown:z.string().min(1).max(60000),
+      assetIds:z.array(id).max(10).optional(),localHint:z.object({hostId:id,path:z.string().min(1).max(1024)}).strict().optional(),assetHints:z.array(z.object({assetId:id,localHint:z.object({hostId:id,path:z.string().min(1).max(1024)}).strict()}).strict()).max(10).optional(),
     }).strict() },
     { name:'task_block', description:'持本人有效租约上报具体阻塞，等待协调者补充指令。',input:z.object({
       taskId:id,leaseId:id,requestKey:id,reason:z.string().min(1).max(8000),
@@ -873,7 +881,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
             if (!allowed.has(tool.name)) throw forbidden('身份不允许该工具');
             // Domain transaction records immutable successful events; do not duplicate report bodies
             // or unvalidated/unowned request contents into generic ops audit.
-            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args));
+            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args,ctx.deps.reportStore));
           } catch (error) { return toolError(error); }
         }) as never);
     }

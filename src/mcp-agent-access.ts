@@ -196,8 +196,8 @@ function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string
   return {sessionId:s.session_id,sub:s.user_id,status:s.status,createdAt:s.created_at,expiresAt:s.expires_at};
 }
 
-export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string): Promise<unknown> {
-  if (command === 'mcp.coordination.audit') return ownerAudit(db,input);
+export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string, reportStore?: import('./r2-report-store.ts').ReportStore): Promise<unknown> {
+  if (command === 'mcp.coordination.audit') return ownerAudit(db,input,reportStore);
   if (command === 'mcp.coordination.open') {
     if (input.coordinator === undefined) return ownerOpen(db,input,actor);
     if (input.coordinatorSub !== undefined || !input.coordinator || typeof input.coordinator !== 'object' || Array.isArray(input.coordinator))

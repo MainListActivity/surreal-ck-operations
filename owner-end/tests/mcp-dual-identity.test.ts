@@ -45,7 +45,7 @@ test('explicit coordinator tools expose only role protocol and scoped utilities;
   ]);
   const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
   expect(init.body.result.instructions).toContain('必须明确回复');
-  for(const name of ['task_submit','task_block','task_review','coordination_return','coordination_takeover','company_job','docs_put']){
+  for(const name of ['report_assets_prepare','task_submit','task_block','task_review','coordination_return','coordination_takeover','company_job','docs_put']){
     const res=await rpc('tools/call',{name,arguments:{}});
     expect(res.body.error!==undefined||res.body.result?.isError===true).toBe(true);
   }
@@ -56,10 +56,13 @@ test('explicit executor can claim and return only its own lease; product.ops uti
   const {rpc,calls}=await fixture('executor','product.ops');
   const list=await rpc('tools/list');expect(list.status).toBe(200);
   expect(list.body.result.tools.map((x:any)=>x.name).sort()).toEqual([
-    'cloud_diagnose','company_landscape','device_verify','task_block','task_submit','verify_auth_ticket','work_next',
+    'cloud_diagnose','company_landscape','device_verify','report_assets_prepare','task_block','task_submit','verify_auth_ticket','work_next',
   ]);
   const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
   expect(init.body.result.instructions).toContain('claim=true');
+  expect(init.body.result.instructions).toContain('asset://');
+  const invalidUpload=await rpc('tools/call',{name:'report_assets_prepare',arguments:{taskId:'t',leaseId:'l',requestKey:'r',files:[{filename:'x',contentType:'text/html',sizeBytes:1,sha256:'0'.repeat(64)}]}});
+  expect(invalidUpload.body.error!==undefined||invalidUpload.body.result?.isError===true).toBe(true);
   for(const name of ['coordination_create','coordination_dispatch','coordination_progress','coordination_task','task_review','repo_access','company_ops']){
     const res=await rpc('tools/call',{name,arguments:{}});
     expect(res.body.error!==undefined||res.body.result?.isError===true).toBe(true);

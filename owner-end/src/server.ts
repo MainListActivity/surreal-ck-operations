@@ -7,6 +7,7 @@ import { readConfig, type Env } from './env.ts';
 import { readServerEnvironment, type ServerEnvironment } from './server-env.ts';
 import { createMcpJobRunners } from './mcp-job-runners.ts';
 import { installMcpRunners } from './mcp-runner-host.ts';
+import { readReportStore } from './r2-report-host.ts';
 import { sessionsOf } from './db.ts';
 import worker from './worker.ts';
 
@@ -114,9 +115,9 @@ if (import.meta.main) {
     const cfg = readConfig(env);
     // v0.13.153：经 ops_job 把 verify_auth_ticket / cloud_diagnose 交给 Mac 原生执行端；
     // Worker 不走此分支，未注入时两工具 fail-closed（not_configured）。
-    installMcpRunners(createMcpJobRunners({
+    installMcpRunners({...createMcpJobRunners({
       db: () => sessionsOf(cfg).gateway(),
-    }));
+    }), reportStore: readReportStore()});
     const backend = createOwnerServer({
       env,
       publicOrigin: process.env.OWNER_PUBLIC_ORIGIN ?? 'https://company.maplayer.top',

@@ -10,6 +10,8 @@ import { coordinationRecord } from '../../src/coordination.ts';
 import { MCP_PRINCIPALS_RECORD } from '../../src/mcp-principals.ts';
 import { ownerOpen } from '../../src/dual-queue.ts';
 import { keyFixture,signToken,testConfig,type KeyFixture } from './_support.ts';
+import { runOwnerCommandOn } from '../src/commands.ts';
+import { installMcpRunners } from '../src/mcp-runner-host.ts';
 import { handleCompanyMcp,type McpDeps } from '../src/mcp.ts';
 
 const enabled=process.env.RUN_COORDINATION_FORK_TESTS==='1';
@@ -17,6 +19,7 @@ const run=test.skipIf(!enabled);
 const origin='https://dual-http.fixture.invalid', tenant='fixture-company', ns='dual_http_fixture', scope='product.iterate';
 const password='dual-http-fork-fixture-only';
 const coordinator='coord-http',executor='exec-http',outsider='outsider-http';
+let reportStore:import('../../src/r2-report-store.ts').ReportStore|undefined;
 let company:CompanyDatabase, proc:ReturnType<typeof Bun.spawn>,dir:string,url:string,key:KeyFixture;
 const sessions=new Map<string,string>();
 const keyOf=()=>crypto.randomUUID();
@@ -59,7 +62,7 @@ async function rpc(subject:string,method:string,params:unknown){
   const sid=sessions.get(String(raw.get('token')));
   return Response.json(sid?{active:true,session_id:sid}:{active:false});
  };
- const deps:McpDeps={cfg,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch};
+ const deps:McpDeps={cfg,reportStore,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch};
  const response=await handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),deps);
  return {status:response.status,body:await response.json() as any};
 }
@@ -109,4 +112,39 @@ run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → 
  const done=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:ownerFollow.version,action:'accept',message:'协调者确认报告通过',reportId:result.reportId,requestKey:keyOf()}));
  expect(done.state).toBe('done');
  expect((ok(await call(coordinator,'coordination_task',{taskId:task.taskId}))).state).toBe('done');
+},90000);
+
+run('HTTP MCP report upload metadata, HEAD, signed report lookup and owner plaintext audit isolation',async()=>{
+ const objects=new Map<string,{sizeBytes:number;contentType:string}>();
+ const marker='fixture-in-memory-only';
+ reportStore={maxBytes:10*1024*1024,preparePut:async(key,file)=>({uploadUrl:'https://fixture.invalid/'+key+'?signature='+marker,headers:{'content-type':file.contentType}}),
+ getUrl:async key=>'https://fixture.invalid/'+key+'?signature='+marker,
+ head:async key=>objects.get(key)??null,
+ remove:async key=>{objects.delete(key);}};
+ try{
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'Image report fixture',message:'合成截图验收',requestKey:keyOf()},'fixture-owner') as any;
+ ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'上传一张截图',requestKey:keyOf(),executorSub:executor}));
+ const claim=ok(await call(executor,'work_next',{claim:true})).next;
+ const file={filename:'test.png',contentType:'image/png',sizeBytes:3,sha256:'0'.repeat(64)};
+ const ask={taskId:task.taskId,leaseId:claim.leaseId,requestKey:keyOf(),files:[file]};
+ denied(await call(outsider,'report_assets_prepare',ask));denied(await call(coordinator,'report_assets_prepare',ask));
+ const assets=ok(await call(executor,'report_assets_prepare',ask)).assets;
+ expect(assets).toHaveLength(1);expect(assets[0].uploadUrl).toContain(marker);
+ const id=assets[0].assetId,key='reports/v1/'+task.taskId+'/'+id;
+ const submit={taskId:task.taskId,leaseId:claim.leaseId,requestKey:keyOf(),reportMarkdown:'![合成截图](asset://'+id+')',assetIds:[id],localHint:{hostId:'fixture',path:'/tmp/report.png'}};
+ denied(await call(executor,'task_submit',submit));objects.set(key,file);
+ const report=ok(await call(executor,'task_submit',submit));expect(report.state).toBe('awaiting_reply');
+ const rendered=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
+ expect(rendered.events.find((event:any)=>event.action==='report').reportMarkdown).toContain(marker);
+ expect(rendered.events.find((event:any)=>event.action==='report').assets[0].localHint.path).toBe('/tmp/report.png');
+ installMcpRunners({reportStore});
+ const ownerResult=await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.audit',{taskId:task.taskId});
+ expect(JSON.stringify(ownerResult)).toContain(marker);
+ const [opsAudits]=await company.db.query<[Array<unknown>]>("SELECT * FROM ops_audit;");
+ expect(JSON.stringify(opsAudits)).not.toContain(marker);
+ const [audits]=await company.db.query<[Array<unknown>]>("SELECT * FROM audit WHERE taskId=$id;",{id:task.taskId});
+ expect(JSON.stringify(audits)).not.toContain(marker);
+ expect(JSON.stringify(audits)).toContain('asset://'+id);
+ denied(await call(executor,'coordination_task',{taskId:task.taskId}));denied(await call(outsider,'coordination_task',{taskId:task.taskId}));
+ }finally{reportStore=undefined;installMcpRunners({});}
 },90000);
