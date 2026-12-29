@@ -20,7 +20,7 @@ type State = 'open'|'queued'|'claimed'|'blocked'|'awaiting_reply'|'done';
 interface Work {
   kind:'dual_task'; taskId:string; version:number; state:State; title:string;
   coordinatorSub:string; project:string; scope:McpScenarioScope; tenantId:string;
-  ownerMessage:string; instruction?:string; target?:string; lane?:string; participants:string[];
+  ownerMessage:string; ownerMessageVersion?:number; ownerReplyVersion?:number; lastCoordinatorReply?:string; instruction?:string; target?:string; lane?:string; participants:string[];
   lease?:{id:string; sub:string; sid:string; expiresAt:number}; lastExecutor?:string; reportId?:string;
   parentTaskId?:string;
 }
@@ -146,10 +146,10 @@ async function open(db:Surreal, input:Input, actor:string, a?:Who):Promise<Outpu
   if(provided){
     const t=await get(db,provided);if(!t||t.coordinatorSub!==sub||t.project!==project||t.tenantId!==p.tenantId||t.scope!==p.scope||a)return denial();
     if(t.state==='done')return conflict();
-    return change(db,t,{...t,ownerMessage:message,version:t.version+1},{action:'owner_message',actor,message},{receipt,signature});
+    return change(db,t,{...t,ownerMessage:message,ownerMessageVersion:t.version+1,version:t.version+1},{action:'owner_message',actor,message},{receipt,signature,result:{...view({...t,version:t.version+1}),...(t.lastCoordinatorReply?{lastCoordinatorReply:t.lastCoordinatorReply}:{})}});
   }
   const t:Work={kind:'dual_task',taskId:uuid(),version:1,state:'open',coordinatorSub:sub,project,tenantId:p.tenantId,scope:p.scope,
-    participants:[],title,ownerMessage:message,...(parentId?{parentTaskId:parentId}:{})};
+    participants:[],title,ownerMessage:message,...(!a?{ownerMessageVersion:1}:{}),...(parentId?{parentTaskId:parentId}:{})};
   return change(db,undefined,t,{action:a?'coordinator_open':'owner_open',actor,message,title},{actor:a,receipt,signature});
 }
 export const ownerOpen = (db:Surreal,input:Input,actor:string) => open(db,input,actor);
@@ -161,6 +161,12 @@ async function issue(db:Surreal,a:Who,args:Input):Promise<Output> {
   const receipt=receiptRef(JSON.stringify(['command',a.sub]),rk),signature=digest(action,[t.taskId,expected,msg,reportId,target,lane]);
   const prior=await replay(db,receipt,signature);if(prior)return prior;
   if(t.version!==expected)return conflict();
+  // Boss dialogue is not an employee-to-employee message or a verdict: it cannot consume a pending report.
+  if(action==='reply_owner'){
+    if(target||lane||reportId||t.state==='done'||!t.ownerMessageVersion||t.ownerMessageVersion===t.ownerReplyVersion)return conflict();
+    const n={...t,version:t.version+1,ownerReplyVersion:t.ownerMessageVersion,lastCoordinatorReply:msg};
+    return change(db,t,n,{action,actor:a.sub,message:msg},{actor:a,receipt,signature});
+  }
   const reply=['accept','rework','next'].includes(action);
   if(reply ? t.state!=='awaiting_reply'||!t.reportId||t.reportId!==reportId :
      action==='dispatch' ? t.state!=='open'||reportId!==undefined :
@@ -261,18 +267,18 @@ export async function ownerAudit(db:Surreal,input:Input) {
 async function desk(db:Surreal,a:Who,tool:string,args:Input):Promise<Output>{
   if(tool==='coordination_task'){
     const t=owned(a,await get(db,key(args.taskId,'taskId')));
-    return {...view(t),project:t.project,title:t.title,ownerMessage:t.ownerMessage,instruction:t.instruction,
+    return {...view(t),project:t.project,title:t.title,ownerMessage:t.ownerMessage,lastCoordinatorReply:t.lastCoordinatorReply,instruction:t.instruction,
       ...(await ownerAudit(db,{coordinatorSub:a.sub,taskId:t.taskId,after:args.after,limit:args.limit}))};
   }
   const project=opt(args.project,'project'),lane=opt(args.lane,'lane');
   if(project && !a.projects.includes(project))return denial();
-  const [tasks]=await db.query<[Array<{taskId:string;version:number;state:State;title:string;project:string;reportId?:string}>]>(
-    `SELECT taskId,version,state,title,project,reportId,updatedAt,
-      IF state='awaiting_reply' {0} ELSE IF state='blocked' {1} ELSE IF state='open' {2} ELSE IF state='queued' {3} ELSE {4} AS priority
+  const [tasks]=await db.query<[Array<{taskId:string;version:number;state:State;title:string;project:string;reportId?:string;ownerAwaitingReply?:boolean}>]>(
+    `SELECT taskId,version,state,title,project,reportId,updatedAt,(ownerMessageVersion!=NONE AND ownerMessageVersion!=(ownerReplyVersion ?? 0)) AS ownerAwaitingReply,
+      IF state='awaiting_reply' {0} ELSE IF ownerMessageVersion!=NONE AND ownerMessageVersion!=(ownerReplyVersion ?? 0) {1} ELSE IF state='blocked' {1} ELSE IF state='open' {2} ELSE IF state='queued' {3} ELSE {4} AS priority
       FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND tenantId=$tenant AND scope=$scope AND coordinatorSub=$sub AND project IN $projects AND state!='done'
       AND ($project=NONE OR project=$project) AND ($lane=NONE OR lane=$lane) ORDER BY priority,updatedAt,taskId LIMIT 100;`,
     {sub:a.sub,projects:a.projects,tenant:a.tenantId,scope:a.scope,project,lane});
-  const actionable=tasks.find(row=>['awaiting_reply','blocked','open'].includes(row.state));
+  const actionable=tasks.find(row=>row.ownerAwaitingReply || ['awaiting_reply','blocked','open'].includes(row.state));
   return {status:actionable?'actionable':tasks.length?'in_progress':'idle',next:actionable??null,tasks};
 
 }

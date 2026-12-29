@@ -98,7 +98,15 @@ run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → 
  const noRepository=await call(executor,'repo_access',{project:'beta'});denied(noRepository);
  expect(noRepository.result.structuredContent.error.code).toBe('forbidden');
  expect(JSON.stringify(noRepository)).not.toContain(statement);
- const done=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:result.version,action:'accept',message:'协调者确认报告通过',reportId:result.reportId,requestKey:keyOf()}));
+ const note=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:result.version,action:'reply_owner',message:'给老板：报告已到，正在核对，不是验收裁决。',requestKey:keyOf()}));
+ expect(note.state).toBe('awaiting_reply');expect(note.reportId).toBe(result.reportId);
+ const near=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
+ expect(near.lastCoordinatorReply).toContain('给老板：');
+ expect(JSON.stringify(ok(await call(executor,'work_next',{claim:false})))).not.toContain('给老板：');
+ denied(await call(executor,'coordination_dispatch',{taskId:task.taskId,expectedVersion:note.version,action:'reply_owner',message:'不能假冒协调者',requestKey:keyOf()}));
+ const ownerFollow=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',taskId:task.taskId,message:'老板再次确认，需正式裁决。',requestKey:keyOf()},'fixture-owner');
+ expect(ownerFollow.lastCoordinatorReply).toContain('给老板：');expect(ownerFollow.state).toBe('awaiting_reply');
+ const done=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:ownerFollow.version,action:'accept',message:'协调者确认报告通过',reportId:result.reportId,requestKey:keyOf()}));
  expect(done.state).toBe('done');
  expect((ok(await call(coordinator,'coordination_task',{taskId:task.taskId}))).state).toBe('done');
 },90000);

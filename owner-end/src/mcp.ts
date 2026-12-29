@@ -817,7 +817,7 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
 const DUAL_COORDINATOR_TOOLS = new Set(['work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block']);
-const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。';
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。';
 const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId，按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
@@ -826,8 +826,8 @@ function dualToolDefinitions(identity: DualActor['identity']) {
   if (identity === 'coordinator') return [
     workNext,
     { name:'coordination_create', description:'在本人授权项目内创建协调任务（不进入旧员工队列），使用唯一 requestKey。', input:z.object({project:id,title:z.string().min(3).max(200),message:z.string().min(1).max(20000),requestKey:id,parentTaskId:id.optional()}).strict() },
-    { name:'coordination_dispatch', description:'发布唯一单向指令或明确回复同一任务报告（accept/rework/next）；必须携带版本及幂等请求标识。', input:z.object({
-      taskId:id,action:z.enum(['dispatch','supplement','accept','rework','next']),message:z.string().min(1).max(20000),
+    { name:'coordination_dispatch', description:'发布单向指令、回复老板最新留言（reply_owner），或明确回复同一任务报告（accept/rework/next）；必须携带版本及幂等请求标识。', input:z.object({
+      taskId:id,action:z.enum(['dispatch','supplement','accept','rework','next','reply_owner']),message:z.string().min(1).max(20000),
       requestKey:id,expectedVersion:z.number().int().nonnegative(),executorSub:id.optional(),lane:id.optional(),reportId:id.optional(),
     }).strict() },
     { name:'coordination_task', description:'查询本人协调任务的指令、阻塞、报告正文和回复。',input:z.object({taskId:id,after:id.optional(),limit:z.number().int().min(1).max(100).optional()}).strict() },

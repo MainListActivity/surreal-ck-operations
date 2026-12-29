@@ -2,6 +2,8 @@
 
 仅对 `mcp.agent.onboard` **显式**登记 `identity` 的云 Agent 启用。历史员工岗位和旧 `company.work` 连接不迁移。阶段一不访问 R2、不新增 MCP 工具、不派第三方独立复验。已登记的旧身份不能同名静默升级为新身份。
 
+首次开双身份前，请先确认云端和正在使用的本机 sck 均已切到同一新版。
+
 ## 老板：开通、对话、回放
 
 以下使用合成标识；将项目替换为既有授权项目。本机 `sck owner <命令> '<JSON>'` 与云端已验证老板的 `POST /api/cmd`（`{command,input}`）同义。不要把入职的单次登录 URL 写入任务或报告。
@@ -12,7 +14,7 @@
    sck owner mcp.coordination.open '{"coordinator":{"identityKey":"coord-stage-one","identity":"coordinator","label":"合成协调者","scope":"product.iterate","projects":["iteration_verify"]},"project":"iteration_verify","title":"合成验收","message":"请核验指定流程，并在收到报告后明确回复。","requestKey":"stage1-open-01"}'
    ```
 
-   记下返回的 taskId 和协调者 sub。已有协调者可传 `coordinatorSub` 替代 `coordinator`。之后用同一命令传 coordinatorSub、project、taskId、message、**新** requestKey 续对话，不另开单。对同一请求重试须保留 requestKey。入职重试时返回的一次性链接属于入职流程，不作为工单回执或审计内容。
+   记下返回的 taskId 和协调者 sub。已有协调者可传 `coordinatorSub` 替代 `coordinator`。之后用同一命令传 coordinatorSub、project、taskId、message、**新** requestKey 续对话，不另开单。协调者通过现有 coordination_dispatch(action=reply_owner,taskId,expectedVersion,message,requestKey) 直接回老板最新留言；回放可见原文，下一次老板续话也返回上一份答复。该答复不派给执行者，亦不替代待回复报告的裁决。对同一请求重试须保留 requestKey。入职重试时返回的一次性链接属于入职流程，不作为工单回执或审计内容。
 2. 开执行者：`sck owner mcp.agent.onboard '{"identityKey":"exec-stage-one","identity":"executor","scope":"product.iterate","projects":["iteration_verify"],"coordinatorSub":"<协调者sub>","lanes":["docs"]}'`；省略 coordinatorSub 为项目公共池，省略 lanes 仅领取无泳道指令。专属执行者只能接绑定协调者的同场景、同项目指令。若需要代码权限，显式按既有规则设置 codeProjects、roles。
 3. 按四个可选过滤项回放：`sck owner mcp.coordination.audit '{"coordinatorSub":"<协调者sub>","executorSub":"<执行者sub>","project":"iteration_verify","taskId":"<任务ID>","limit":20}'`。用返回的 nextCursor 作为下一页 after。筛执行者时返回相关任务从老板开单到最终答复的上下文。老板端运维页面提供相同开单、续对话、四维审计/翻页操作；每个任务按版本有序。普通 MCP 主体没有老板命令。
 
