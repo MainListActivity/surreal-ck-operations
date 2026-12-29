@@ -23,24 +23,28 @@ export const analyzeTurnWith = (config: Magpie, fetchImpl: typeof fetch = fetch,
   // 调度器分配一次调用，不在同一轮叠加第二次请求。只读既有配置，不另选模型。
   const previous = retry?.error ?? '';
   const transient = /^model\/primary: upstream_error 译文服务(超时|返回 (403|429|5\d\d))$/u.test(previous);
-  const backup = retry?.previous === 1 && transient && config.fallbackModel && config.fallbackModel !== model
+  const manualTimeout = previous === 'manual: upstream_error 译文服务超时';
+  const backup = (retry?.previous ?? 0) > 0 && (transient || manualTimeout) && config.fallbackModel && config.fallbackModel !== model
     ? config.fallbackModel : undefined;
   const repair = previous.startsWith('validate:') || previous.includes(': invalid ');
   const prompt = repair ? SYSTEM + '\n上一次输出格式不合要求。请重新生成完整 JSON，confidence 只能是 "high" 或 "low"，不要输出说明文字。' : SYSTEM;
   const lane = backup ? 'backup' : 'primary';
+  const started = Date.now();
+  let received = false;
   try {
     const response = await chatText({ ...config, model: backup ?? model }, [
       { role: 'system', content: prompt }, { role: 'user', content: JSON.stringify(input) },
     ], fetchImpl, ANALYSIS_TIMEOUT_MS);
     const output = modelJson(response);
     if (output && typeof output === 'object' && !Array.isArray(output)) (output as { fallbackUsed?: boolean }).fallbackUsed = !!backup;
+    received = true;
     return output;
   } catch (error) {
     if (backup && error instanceof Error) Object.assign(error, { fallbackAttempted: true });
     throw error;
   } finally {
     if (retry?.previous) console.info('turn_analysis: retry', JSON.stringify({
-      attempt: retry.previous + 1, lane, repair, distinctBackup: !!config.fallbackModel && config.fallbackModel !== model,
+      attempt: retry.previous + 1, lane, repair, received, elapsedMs: Date.now() - started, distinctBackup: !!config.fallbackModel && config.fallbackModel !== model,
     }));
   }
 };
