@@ -44,7 +44,7 @@ test('固定前缀保留 API 路径及编码查询，保留方法并禁用自动
   }
 });
 
-test('OAuth 受保护资源标准 metadata 路径转发到后端；其它 well-known 仍走静态资源', async () => {
+test('OAuth 受保护资源标准 metadata 路径转发到后端；其它 well-known 不进 SPA', async () => {
   const seen: Request[] = [];
   const handle = createEdgeHandler(async req => { seen.push(req); return new Response('metadata'); });
   for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/api/mcp/product-dev']) {
@@ -54,10 +54,16 @@ test('OAuth 受保护资源标准 metadata 路径转发到后端；其它 well-k
     expect(seen.at(-1)!.headers.get('x-company-proxy-key')).toBe(KEY);
   }
   const asset = new Response('asset');
-  const staticHandle = createEdgeHandler(async () => new Response('backend'));
+  const staticHandle = createEdgeHandler(async () => { throw Error('must not proxy unknown paths'); });
   const config = env({ ASSETS: { fetch: async () => asset } });
-  expect(await staticHandle(request('/.well-known/security.txt'), config)).toBe(asset);
-  expect(await staticHandle(request('/.well-known/oauth-protected-resourcex'), config)).toBe(asset);
+  for (const path of ['/.well-known', '/.well-known/', '/.well-known/security.txt', '/.well-known/oauth-authorization-server',
+    '/.well-known/oauth-protected-resourcex', '/.well-known/oauth-protected-resource/api/mcp/nonexistent']) {
+    const missing = await staticHandle(request(path, { headers: { accept: 'text/html' } }), config);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get('content-type')).toContain('application/json');
+    expect(await missing.json()).toEqual({ error: 'Not Found' });
+  }
+  expect(await staticHandle(request('/projects/detail', { headers: { accept: 'text/html' } }), config)).toBe(asset);
 });
 
 test('覆盖代理密钥和可信 IP，移除转发旁路头，保留业务 Bearer 与真实 Origin', async () => {

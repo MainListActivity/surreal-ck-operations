@@ -143,7 +143,7 @@ describe('公司 MCP 验签与元数据', () => {
 
     const unauthenticated = await handleCompanyMcp(rpc('tools/list'), deps(db));
     expect(unauthenticated.status).toBe(401);
-    expect(unauthenticated.headers.get('www-authenticate')).toContain(`resource_metadata="${ORIGIN}/api/mcp/.well-known/oauth-protected-resource"`);
+    expect(unauthenticated.headers.get('www-authenticate')).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/mcp"`);
 
     const attacker = await keyFixture('other');
     const wrongKey = await signToken(attacker, { sub: SUB, scope: 'openid company.work' }, { audience: RESOURCE });

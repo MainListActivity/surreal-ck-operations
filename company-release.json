@@ -1,12 +1,13 @@
 {
-  "version": "0.13.165",
-  "title": "修复 R2 query 预签名 PUT",
+  "version": "0.13.166",
+  "title": "修复 MCP OAuth discovery 标准地址与未命中响应",
   "changes": [
-    "按 S3 query 签名规范固定 CanonicalRequest 的最后一项为 UNSIGNED-PAYLOAD，修复真实 R2 合法 PUT 的签名拒绝。"
+    "规范端点 401 宣告 RFC 9728 标准 metadata 地址；旧嵌套地址及根地址同样可读。",
+    "未命中的 well-known 路径返回 JSON 404，不再落入 SPA。"
   ],
   "impact": [
-    "完整保留大小、类型、双 SHA256 校验和条件写入这五个签名头。有效期和已有角色、上传及回收边界不变。"
+    "三别名、规范端点元数据内容、scope、工具集、现有令牌兼容性以及 SPA 普通路由不变。"
   ],
   "migration": "沿用 schema 078，不改数据库结构。",
-  "rollback": "可回退到 0.13.164；旧版预签名 PUT 可能遭 R2 拒绝，不影响已保存的文字及既有图片索引。"
+  "rollback": "可回退到 0.13.165；旧版 discovery 可能遇到 SPA 误响应或旧版非标准挑战头。"
 }

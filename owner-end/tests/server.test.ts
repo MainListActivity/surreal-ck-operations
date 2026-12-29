@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { Surreal } from 'surrealdb';
 import { createOwnerServer, readServerEnvironment } from '../src/server.ts';
+import { createEdgeHandler } from '../src/edge.ts';
 import { handleFeedbackRequest } from '../src/feedback.ts';
 import { DAILY_CRON, MINUTE_CRON } from '../src/cron.ts';
 import { readConfig } from '../src/env.ts';
@@ -75,6 +76,53 @@ test('真实 HTTP：OAuth metadata 标准路径需代理密钥并原样交给业
     expect(response.status).toBe(200);
     expect(seen.at(-1)).toBe(publicOrigin + path);
     expect((await fetch(new URL('/.well-known/other', backend.server.url), { headers })).status).toBe(404);
+  } finally { await backend.stop(); }
+});
+
+test('真实 HTTP：边缘至 Bun 后端 discovery，三规范 metadata 同内容且未命中不回 SPA', async () => {
+  const backend = createOwnerServer({ env: env(), publicOrigin, proxyKey, port: 0 });
+  const edge = createEdgeHandler(req => fetch(new URL(new URL(req.url).pathname, backend.server.url), {
+    method: req.method, headers: req.headers,
+  }));
+  const edgeEnv = { ASSETS: { fetch: async () => new Response('<html>SPA</html>') },
+    OWNER_BACKEND_ORIGIN: 'https://fixture-backend.test', OWNER_PROXY_KEY: proxyKey };
+  const get = (path: string) => edge(new Request(publicOrigin + path, { headers: { accept: 'text/html' } }), edgeEnv);
+  try {
+    const canonical = await edge(new Request(publicOrigin + '/api/mcp', { method: 'POST' }), edgeEnv);
+    expect(canonical.status).toBe(401);
+    expect(canonical.headers.get('www-authenticate')).toContain(`resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource/api/mcp"`);
+    const paths = ['/.well-known/oauth-protected-resource/api/mcp', '/api/mcp/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource'];
+    const bodies = await Promise.all(paths.map(async path => {
+      const response = await get(path);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toContain('application/json');
+      return response.json();
+    }));
+    expect(bodies[0]).toEqual(bodies[1]);
+    expect(bodies[0]).toEqual(bodies[2]);
+    expect(bodies[0]).toEqual({ resource: publicOrigin + '/api/mcp', authorization_servers: [source.IDP_ISSUER],
+      scopes_supported: ['openid', 'company.work', 'company.self_upgrade', 'product.iterate', 'product.ops'], bearer_methods_supported: ['header'] });
+    for (const [alias, scope] of [['self-upgrade', 'company.self_upgrade'], ['product-dev', 'product.iterate'], ['product-ops', 'product.ops']]) {
+      const path = '/api/mcp/' + alias;
+      const challenge = await edge(new Request(publicOrigin + path, { method: 'POST' }), edgeEnv);
+      expect(challenge.status).toBe(401);
+      expect(challenge.headers.get('www-authenticate')).toContain(`resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource${path}"`);
+      const standard = await get('/.well-known/oauth-protected-resource' + path);
+      const nested = await get(path + '/.well-known/oauth-protected-resource');
+      expect(standard.status).toBe(200);
+      expect(nested.status).toBe(200);
+      const expected = { resource: publicOrigin + path, issuer: source.IDP_ISSUER, authorization_servers: [source.IDP_ISSUER], scopes_supported: [scope], bearer_methods_supported: ['header'] };
+      expect(await standard.json()).toEqual(expected);
+      expect(await nested.json()).toEqual(expected);
+    }
+    for (const path of ['/.well-known', '/.well-known/', '/.well-known/oauth-authorization-server', '/.well-known/unknown', '/.well-known/oauth-protected-resource/api/mcp/unknown']) {
+      for (const response of [await get(path), await fetch(new URL(path, backend.server.url), { headers: { ...headers, accept: 'text/html' } })]) {
+        expect(response.status).toBe(404);
+        expect(response.headers.get('content-type')).toContain('application/json');
+        expect(await response.json()).toEqual({ error: 'Not Found' });
+      }
+    }
+    expect(await (await get('/projects/detail')).text()).toBe('<html>SPA</html>');
   } finally { await backend.stop(); }
 });
 
