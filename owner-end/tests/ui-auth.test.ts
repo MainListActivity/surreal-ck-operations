@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   PKCE_KEY, SESSION_KEY, accessToken, beginLogin, buildAuthorizeUrl, challengeOf, clearConfigCache, clearSession, codeExchangeBody, completeLogin,
   currentSession, loadConfig, needsRefresh, newState, newVerifier, parseCallback, parseMeFromToken, parseTokenResponse, refreshBody, refreshSession, savePkce,
-  setAuthStorage, stateMatches, storeSession, takePkce, type AuthConfig, type StorageLike,
+  safeReturnHash, signOutLocal, openOwnerTabRelay, setAuthStorage, stateMatches, storeSession, takePkce, type AuthConfig, type StorageLike,
 } from '../src/ui/auth.ts';
 import { onUnauthorized, outcomeOf, readMe } from '../src/ui/api.ts';
 
@@ -288,5 +288,80 @@ describe('本地 JWT 解码与 0 HTTP readMe', () => {
       clearConfigCache();
       clearSession();
     }
+  });
+});
+
+
+describe('登录后仅回到本标签的白名单深链', () => {
+  const target = '#daily-reports/' + 'a'.repeat(64);
+  test('兼容所有已知首页、详情、快照版本和合规筛选；不接受任意 URL 或 query', () => {
+    for (const raw of ['#today','#projects','#projects/sck_company','#overview','#coordination','#coordination-tasks',
+      '#coordination-tasks/t-1','#daily-reports',target,'#requirements','#requirements/r-1','#tasks','#tasks/t-2',
+      '#messages','#notes','#staff','#ops',target+'?version=6&project=sck_company','#coordination-tasks/t-1?state=done',
+      '#daily-reports?keyword=%E6%97%A5%E6%8A%A5','#overview?project=pr_1','#requirements?p=pr_1&view=feedback', '#tasks?s=waiting'])
+      expect(safeReturnHash(raw)).toBe(raw);
+    for (const raw of [null,{},'#today/z','#unknown','#projects//id','//elsewhere.example','#/today',
+      '#daily-reports/../notes','#daily-reports/http:thing','https://example.test/#ops','javascript:test',
+      '#tasks/t%2Fid','#tasks/id#ops','#daily-reports/id\n','#daily-reports/id\u0000',target+'?version=1%0A',
+      target+'?next=x',target+'?version=0',target+'?version=1&version=2','#daily-reports?keyword=%252F',
+      '#overview?project=abc%2Fdef','#tasks/'+'a'.repeat(250)])
+      expect(safeReturnHash(raw)).toBeUndefined();
+  });
+  test('完整点击→授权回调后成功；合法目标只在 PKCE 记录，OAuth URL 不携带目标', async () => {
+    const { fetcher } = fakeFetch(() => Response.json({ access_token: 'fixture', expires_in: 300 }));
+    const auth = new URL(await beginLogin('https://owner.example.test', fetcher, target));
+    expect(auth.href.includes('daily-reports')).toBe(false);
+    expect(JSON.parse(storage.getItem(PKCE_KEY)!).returnHash).toBe(target);
+    const result = await completeLogin('?code=code&state='+auth.searchParams.get('state'),auth.origin,fetcher);
+    expect(result).toEqual({ok:true,returnHash:target});
+    expect(storage.has(PKCE_KEY)).toBe(false);
+  });
+  test('换票拒绝、配置失败、无授权码、state 不匹配、远端取消均保留原目标且只消费一次', async () => {
+    const { fetcher } = fakeFetch(() => new Response('', {status:400}));
+    for (const query of ['?code=c&state=s','?state=s','?code=c&state=no','?error=access_denied']) {
+      savePkce({state:'s', verifier:'v', returnHash:target});
+      expect(await completeLogin(query,'https://owner.example.test',fetcher)).toMatchObject({ok:false,returnHash:target});
+      expect(storage.has(PKCE_KEY)).toBe(false);
+    }
+    clearConfigCache();
+    savePkce({state:'s',verifier:'v',returnHash:target});
+    expect(await completeLogin('?code=c&state=s','https://owner.example.test',async()=>{throw Error('offline');}))
+      .toMatchObject({ok:false,returnHash:target});
+  });
+  test('存取双重校验：非法目标不持久化，损坏存储或回调 query 也不得引入外部目标', async()=>{
+    const {fetcher}=fakeFetch(()=>Response.json({access_token:'fixture',expires_in:300}));
+    await beginLogin('https://owner.example.test',fetcher,'#//outside');
+    expect(JSON.parse(storage.getItem(PKCE_KEY)!)).not.toHaveProperty('returnHash');
+    storage.setItem(PKCE_KEY, JSON.stringify({state:'s',verifier:'v',returnHash:'//outside.example'}));
+    expect(await completeLogin('?code=c&state=s&returnHash=%23staff','https://owner.example.test',fetcher)).toEqual({ok:true});
+  });
+  test('401 重新登录后准确回到此前协调任务',async()=>{
+    const hash='#coordination-tasks/task-17';
+    storeSession({accessToken:'fixture-old',expiresAt:Date.now()+100000});
+    await outcomeOf(Response.json({error:{code:'unauthorized'}},{status:401}));
+    expect(currentSession()).toBeUndefined();
+    const {fetcher}=fakeFetch(()=>Response.json({access_token:'fixture-new',expires_in:300}));
+    const url=new URL(await beginLogin('https://owner.example.test',fetcher,hash));
+    expect(await completeLogin('?code=c&state='+url.searchParams.get('state'),'https://owner.example.test',fetcher))
+      .toEqual({ok:true,returnHash:hash});
+  });
+  test('本地或跨标签登出后，延迟换票与刷新不能复活旧会话',async()=>{
+    for(const mode of ['exchange','refresh'] as const){
+      let proceed!:()=>void, started!:()=>void;
+      const pending=new Promise<void>(r=>proceed=r), fetching=new Promise<void>(r=>started=r);
+      const fetcher=async(url:string)=>{
+        if(url==='/api/config')return Response.json(CONFIG);
+        started();await pending;return Response.json({access_token:'late',expires_in:300});
+      };
+      savePkce({verifier:'v',state:'s',returnHash:target});
+      storeSession({accessToken:'old',refreshToken:'r-old',expiresAt:Date.now()+1000});
+      const result=mode==='exchange'?completeLogin('?state=s&code=c','https://owner.example.test',fetcher):refreshSession(fetcher);
+      await fetching;signOutLocal();proceed();await result;
+      expect(currentSession()).toBeUndefined();expect(storage.has(SESSION_KEY)).toBe(false);
+    }
+  });
+  test('无浏览器环境透明降级，不横向寻找会话',async()=>{
+    const relay=openOwnerTabRelay(()=>{throw Error('must not fire');});
+    expect(await relay.recover()).toBe(false);relay.signout();relay.close();
   });
 });

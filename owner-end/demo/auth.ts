@@ -12,5 +12,8 @@ export function parseMeFromToken(token:string){
 }
 export type Fetcher=(input:string,init?:RequestInit)=>Promise<Response>;
 
+// Isolated design preview must not join the production owner-session channel.
+export function openOwnerTabRelay(){return {recover:async()=>false,cancel(){},signout(){},close(){}};}
+
 export const LOGIN_LABEL="进入本地设计预览";
 export const LOGIN_HINT="使用静态示例数据，无需账号，不连接身份服务或生产库。";

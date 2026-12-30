@@ -1,0 +1,109 @@
+// Real browser integration, never a production credential. GitHub's Linux image
+// supplies Chrome and WebDriver; locally opt in with SCK_UI_CHROMIUM=1.
+import { expect, test } from 'bun:test';
+import { createHash, randomBytes } from 'node:crypto';
+import { resolve } from 'node:path';
+import { jwtVerify, SignJWT } from 'jose';
+
+const live = process.env.SCK_UI_CHROMIUM === '1' ||
+  (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux');
+const root = resolve(import.meta.dir, '..');
+
+(live ? test : test.skip)('真实 Chromium：冷 PKCE 回跳、独立标签直接读取日报/任务、远端核验、全标签退出', async () => {
+  const driver = Bun.which('chromedriver');
+  if (!driver) throw Error('此验收需要 GitHub Linux 镜像中的 chromedriver');
+  const build = Bun.spawn([process.execPath, '--no-env-file', 'scripts/build-ui.ts'], { cwd:root, stdout:'ignore', stderr:'inherit' });
+  expect(await build.exited).toBe(0);
+  const reportId='report-e2e-2026', taskId='task-e2e-2026', secret=randomBytes(32);
+  let origin, authorizations=0, exchanges=0, meChecks=0;
+  const challenges=new Map(), projected=[];
+  const ok=result=>Response.json({ok:true,result});
+  const granted=new Map();
+  const srv=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+    const {pathname:p,searchParams:q}=new URL(req.url);
+    if(p==='/api/config')return Response.json({issuer:origin,clientId:'e2e-owner',authorizeUrl:origin+'/fixture/authorize',tokenUrl:origin+'/fixture/token',audience:'fixture-owner'});
+    if(p==='/fixture/authorize'){
+      const c=q.get('code_challenge'),state=q.get('state'),red=q.get('redirect_uri');
+      if(!c||!state||red!==origin+'/auth/callback'||q.get('code_challenge_method')!=='S256')return new Response('bad fixture request',{status:400});
+      const code=crypto.randomUUID();challenges.set(code,c);authorizations++;
+      return Response.redirect(red+'?'+new URLSearchParams({code,state}),302);
+    }
+    if(p==='/fixture/token'){
+      const form=new URLSearchParams(await req.text()), code=form.get('code'),c=challenges.get(code);challenges.delete(code);
+      if(!c||form.get('grant_type')!=='authorization_code'||form.get('redirect_uri')!==origin+'/auth/callback'||
+        createHash('sha256').update(form.get('code_verifier')??'').digest('base64url')!==c)return new Response('invalid fixture grant',{status:400});
+      const exp=Math.floor(Date.now()/1000)+600,sub='synthetic-local-owner';
+      const access=await new SignJWT({sub,ac:'owner',rl:['Owner']}).setProtectedHeader({alg:'HS256'}).setIssuer(origin).setAudience('fixture-owner').setExpirationTime(exp).sign(secret);
+      granted.set(access,{sub,exp,roles:['Owner']}); exchanges++;
+      return Response.json({access_token:access,token_type:'Bearer',expires_in:600,refresh_token:crypto.randomUUID()});
+    }
+    if(p==='/api/me'||p==='/api/cmd'){
+      const access=(req.headers.get('authorization')??'').replace(/^Bearer /,'');
+      const me=granted.get(access); if(!me)return new Response('unauthorized',{status:401});
+      try{ await jwtVerify(access,secret,{algorithms:['HS256'],issuer:origin,audience:'fixture-owner'}); }catch{return new Response('unauthorized',{status:401});}
+      if(p==='/api/me'){meChecks++;return ok(me);}
+      const {command,input}=await req.json();projected.push([command,input]);
+      if(command==='mcp.daily_report.list'&&input.action==='get'&&input.reportId===reportId)
+        return ok({report:{reportId,date:'2026-12-30',title:'隔离日报详情',reportMarkdown:'合成正文独有标记',taskIds:[],version:2,taskCount:0,coordinatorSub:'coord-fixture'},revisions:[]});
+      if(command==='mcp.coordination.list'&&input.taskId===taskId)
+        return ok({tasks:[{taskId,title:'隔离协调任务',state:'done',project:'fixture',coordinatorSub:'coord-fixture',version:3}]});
+      if(command==='mcp.coordination.audit'&&input.taskId===taskId)return ok({events:[]});
+      return new Response('unknown fixture projection',{status:404});
+    }
+    if(p==='/'||p==='/auth/callback')return new Response(Bun.file(resolve(root,'public/index.html')));
+    if(/^\/(?:app\.(?:js|css)|chunks\/[a-zA-Z0-9_-]+\.js)$/.test(p))return new Response(Bun.file(resolve(root,'public','.'+p)));
+    return new Response('not found',{status:404});
+  }});
+  origin=srv.url.origin;
+  const portProbe=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response()});
+  const port=portProbe.port;portProbe.stop(true);
+  const base='http://127.0.0.1:'+port;
+  const proc=Bun.spawn([driver,'--port='+port,'--allowed-ips=127.0.0.1'],{stdout:'ignore',stderr:'ignore'});
+  let sid='';
+  async function wd(method,path,payload){
+    const r=await fetch(base+path,{method,headers:{'content-type':'application/json'},body:payload===undefined?undefined:JSON.stringify(payload)}), v=(await r.json()).value;
+    if(!r.ok||v?.error)throw Error('WebDriver '+method+' '+path.split('/').pop()+' '+r.status+' '+(v?.error??''));
+    return v;
+  }
+  async function waitFor(check,what){
+    const end=Date.now()+14000;
+    while(Date.now()<end){if(await check())return;await Bun.sleep(70);}
+    throw Error('Chromium timed out at '+what);
+  }
+  try{
+    await waitFor(async()=>{try{return(await fetch(base+'/status')).ok;}catch{return false;}},'driver startup');
+    const cap=await wd('POST','/session',{capabilities:{alwaysMatch:{browserName:'chrome','goog:chromeOptions':{args:['--headless=new','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking','--window-size=1280,900']}}}});
+    sid='/session/'+cap.sessionId;
+    const script=s=>wd('POST',sid+'/execute/sync',{script:s,args:[]});
+    const nav=url=>wd('POST',sid+'/url',{url});
+    const untilText=t=>waitFor(()=>script('return document.body.innerText.includes('+JSON.stringify(t)+')'),'UI text '+t);
+    const first=await wd('GET',sid+'/window');
+    const daily='#daily-reports/'+reportId+'?version=2';
+    await nav(origin+'/'+daily); await untilText('登录后将直接打开目标页面');
+    await script('document.querySelector("button.primary").click()'); await untilText('合成正文独有标记');
+    expect(await script('return [location.pathname,location.search,location.hash]')).toEqual(['/','',daily]);
+    expect([authorizations,exchanges]).toEqual([1,1]);
+    const newTab=async target=>{
+      const {handle}=await wd('POST',sid+'/window/new',{type:'tab'});
+      await wd('POST',sid+'/window',{handle}); await nav(origin+'/'+target);
+      return handle;
+    };
+    const dailyTab=await newTab(daily); await untilText('合成正文独有标记');
+    expect(await script('return location.hash')).toBe(daily);
+    expect(await script('return Boolean(JSON.parse(sessionStorage.getItem("sck.owner.session")).refreshToken)')).toBe(false);
+    const task='#coordination-tasks/'+taskId, taskTab=await newTab(task);await untilText(taskId);
+    expect(await script('return document.querySelector(".ct-task-id code")?.textContent')).toBe(taskId);
+    expect(await script('return location.hash')).toBe(task);
+    expect([authorizations,exchanges,meChecks]).toEqual([1,1,2]);
+    expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
+    await script('document.querySelector("button.signout").click()');
+    for(const handle of [taskTab,dailyTab,first]){
+      await wd('POST',sid+'/window',{handle});await untilText('用 ma_hono 账号登录');
+      expect(await script('return sessionStorage.getItem("sck.owner.session")===null')).toBe(true);
+    }
+    expect(challenges.size).toBe(0);
+  }finally{
+    if(sid)try{await wd('DELETE',sid);}catch{}
+    proc.kill(); await proc.exited; srv.stop(true);granted.clear();challenges.clear();secret.fill(0);
+  }
+},90000);

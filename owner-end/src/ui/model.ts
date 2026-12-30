@@ -451,7 +451,9 @@ export function routeOf(hash: string): Route {
   const params: Record<string, string> = {};
   for (const [k, v] of new URLSearchParams(query)) if (v) params[k] = v;
   const [name = '', ...rest] = path.split('/');
-  const id = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
+  let id: string | undefined;
+  try { id = rest.length ? decodeURIComponent(rest.join('/')) : undefined; }
+  catch { return { page: 'today', params: {} }; }
   if (name === 'board') return { page: 'overview', params };
   if (name === 'feedback') return { page: 'requirements', params: { ...params, view: 'feedback' } };
   const page = (PAGES as readonly string[]).includes(name) ? name as PageId : 'today';

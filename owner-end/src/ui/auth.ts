@@ -5,6 +5,10 @@
  * 不使用 localStorage，不使用 cookie。过期前 60 秒用 refresh_token 续期；续期失败或接口返回 401 则清空并回到登录页。
  */
 
+import { makeOwnerRelay, noOwnerRelay, OWNER_AUTH_CHANNEL, type OwnerTabRelay } from './owner-tab-relay.ts';
+import { safeReturnHash } from './safe-return-hash.ts';
+export { safeReturnHash };
+
 /** 网关 GET /api/config 的返回。 */
 export interface AuthConfig {
   issuer: string;
@@ -32,6 +36,7 @@ export interface Session {
 export interface PkcePending {
   state: string;
   verifier: string;
+  returnHash?: string;
 }
 
 export interface StorageLike {
@@ -159,6 +164,8 @@ export function needsRefresh(session: Session, now: number): boolean {
 
 let storage: StorageLike | undefined = defaultStorage();
 let memory: Session | undefined;
+/** Never let a delayed exchange/refresh complete after logout, including a remote-tab logout. */
+let sessionGeneration = 0;
 
 function defaultStorage(): StorageLike | undefined {
   try {
@@ -170,6 +177,7 @@ function defaultStorage(): StorageLike | undefined {
 
 /** 测试或特殊环境可替换存储；传 undefined 表示无存储（只用内存）。 */
 export function setAuthStorage(next: StorageLike | undefined): void {
+  sessionGeneration++;
   storage = next;
   memory = undefined;
   configCache = undefined;
@@ -209,6 +217,7 @@ export function storeSession(session: Session): void {
 }
 
 export function clearSession(): void {
+  sessionGeneration++;
   memory = undefined;
   try {
     storage?.removeItem(SESSION_KEY);
@@ -219,7 +228,8 @@ export function clearSession(): void {
 
 export function savePkce(pending: PkcePending): void {
   try {
-    storage?.setItem(PKCE_KEY, JSON.stringify(pending));
+    const returnHash = safeReturnHash(pending.returnHash);
+    storage?.setItem(PKCE_KEY, JSON.stringify({ state: pending.state, verifier: pending.verifier, ...(returnHash && { returnHash }) }));
   } catch {
     // 忽略：回调时会因为缺少 PKCE 项而提示重新登录
   }
@@ -234,7 +244,10 @@ export function takePkce(): PkcePending | undefined {
     const value: unknown = JSON.parse(raw);
     if (value && typeof value === 'object') {
       const v = value as Record<string, unknown>;
-      if (typeof v.state === 'string' && typeof v.verifier === 'string') return { state: v.state, verifier: v.verifier };
+      if (typeof v.state === 'string' && typeof v.verifier === 'string') {
+        const returnHash = safeReturnHash(v.returnHash);
+        return { state: v.state, verifier: v.verifier, ...(returnHash && { returnHash }) };
+      }
     }
   } catch {
     // 损坏的临时项视为不存在
@@ -331,30 +344,35 @@ export function parseMeFromToken(token: string, now: number = Date.now()): Parse
 }
 
 /** 生成 PKCE 临时项并返回授权地址；调用方负责跳转。 */
-export async function beginLogin(origin: string, fetcher: Fetcher = fetch): Promise<string> {
+export async function beginLogin(origin: string, fetcher: Fetcher = fetch, returnHash?: string): Promise<string> {
+  const generation = sessionGeneration;
   const cfg = await loadConfig(fetcher);
   const verifier = newVerifier();
   const state = newState();
   const challenge = await challengeOf(verifier);
-  savePkce({ state, verifier });
+  if (generation !== sessionGeneration) throw new Error('登录操作已取消，请重新登录');
+  savePkce({ state, verifier, returnHash });
   return buildAuthorizeUrl(cfg, { redirectUri: `${origin}${CALLBACK_PATH}`, state, challenge });
 }
 
-export type CallbackResult = { ok: true } | { ok: false; message: string };
+export type CallbackResult = ({ ok: true } | { ok: false; message: string }) & { returnHash?: string };
 
 /** 回调页：核对 state，换取令牌并保存。失败时返回可显示的中文原因。 */
 export async function completeLogin(search: string, origin: string, fetcher: Fetcher = fetch, now: number = Date.now()): Promise<CallbackResult> {
   const params = parseCallback(search);
   const pending = takePkce();
-  if (params.error) return { ok: false, message: `登录被拒绝：${params.errorDescription ?? params.error}` };
-  if (!pending) return { ok: false, message: '登录状态已失效，请重新登录' };
-  if (!params.code) return { ok: false, message: '回调缺少授权码，请重新登录' };
-  if (!stateMatches(pending.state, params.state)) return { ok: false, message: '登录校验失败（state 不一致），请重新登录' };
+  const generation = sessionGeneration;
+  const target = pending?.returnHash ? { returnHash: pending.returnHash } : {};
+  const failure = (message: string): CallbackResult => ({ ...target, ok: false, message });
+  if (params.error) return failure(`登录被拒绝：${params.errorDescription ?? params.error}`);
+  if (!pending) return failure('登录状态已失效，请重新登录');
+  if (!params.code) return failure('回调缺少授权码，请重新登录');
+  if (!stateMatches(pending.state, params.state)) return failure('登录校验失败（state 不一致），请重新登录');
   let cfg: AuthConfig;
   try {
     cfg = await loadConfig(fetcher);
   } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : '登录配置读取失败' };
+    return failure(error instanceof Error ? error.message : '登录配置读取失败');
   }
   const redirectUri = `${origin}${CALLBACK_PATH}`;
   let res: Response;
@@ -365,13 +383,14 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
       body: codeExchangeBody({ code: params.code, redirectUri, clientId: cfg.clientId, verifier: pending.verifier }),
     });
   } catch {
-    return { ok: false, message: '网络错误，无法完成登录' };
+    return failure('网络错误，无法完成登录');
   }
   const json: unknown = await res.json().catch(() => undefined);
   const session = res.ok ? parseTokenResponse(json, now) : undefined;
-  if (!session) return { ok: false, message: '令牌换取失败，请重新登录' };
+  if (!session) return failure('令牌换取失败，请重新登录');
+  if (generation !== sessionGeneration) return failure('登录操作已取消，请重新登录');
   storeSession(session);
-  return { ok: true };
+  return { ok: true, ...target };
 }
 
 let refreshing: Promise<Session | undefined> | undefined;
@@ -385,6 +404,8 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
   refreshing = (async () => {
     const current = currentSession();
     if (!current) return undefined;
+    const generation = sessionGeneration;
+    const stillCurrent = () => generation === sessionGeneration && currentSession() === current;
     if (!current.refreshToken) {
       if (now >= current.expiresAt) clearSession();
       return now >= current.expiresAt ? undefined : current;
@@ -398,6 +419,7 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
       });
       const json: unknown = await res.json().catch(() => undefined);
       const parsed = res.ok ? parseTokenResponse(json, now) : undefined;
+      if (!stillCurrent()) return undefined;
       if (!parsed) {
         clearSession();
         return undefined;
@@ -406,7 +428,7 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
       storeSession(next);
       return next;
     } catch {
-      clearSession();
+      if (stillCurrent()) clearSession();
       return undefined;
     }
   })();
@@ -437,6 +459,33 @@ export function signOutLocal(): void {
   } catch {
     // 忽略
   }
+}
+
+/**
+ * No channel for embedded contexts, unrelated paths or non-secure pages. The browser
+ * restricts participants by origin and storage partition. The requesting tab never
+ * shares the sender's refresh credential or treats a local JWT decode as authorization.
+ */
+export function openOwnerTabRelay(loggedOut: () => void): OwnerTabRelay {
+  try {
+    if (typeof window === 'undefined' || window.top !== window || !window.isSecureContext ||
+        !['/', CALLBACK_PATH].includes(window.location.pathname) ||
+        typeof BroadcastChannel !== 'function' || !crypto.subtle || typeof crypto.randomUUID !== 'function') return noOwnerRelay;
+    const origin = window.location.origin;
+    return makeOwnerRelay(new BroadcastChannel(OWNER_AUTH_CHANNEL), {
+      origin, read: currentSession, store: storeSession, parse: parseMeFromToken, loggedOut,
+      async verify(session, me, signal) {
+        try {
+          const response = await fetch('/api/me', { headers: { Accept: 'application/json', Authorization: 'Bearer ' + session.accessToken },
+            credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal });
+          if (!response.ok) return false;
+          const body = await response.json();
+          return body?.ok === true && body.result?.sub === me.sub && body.result.exp === me.exp &&
+            Array.isArray(body.result.roles) && body.result.roles.includes('Owner');
+        } catch { return false; }
+      },
+    });
+  } catch { return noOwnerRelay; }
 }
 
 export const LOGIN_LABEL = "用 ma_hono 账号登录";
