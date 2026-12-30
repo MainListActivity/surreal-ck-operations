@@ -23,7 +23,7 @@ function normalizedKey(value:string):string{return probe(value).replace(/[-_.\s]
 function secretField(value:string):boolean {
   const key=normalizedKey(value);
   return /(?:token|password|passwd|secret|apikey|privatekey|accesskey|credential|cookie|tokenhash|secrethash|accesskeyid|privatekeypem|credentials|secrets|apikeys|privatekeys|accesskeys)$/.test(key)
-    || /^(?:auth|authentication|oauth|private|tokens|keys|authorization|proxyauthorization|authorizationheader|proxyauthorizationheader|cookie|cookies|setcookie|headers|requestheaders|responseheaders|loginurl|logingrant|loginchallenge|activationurl|codeverifier|authorizationcode|oauthcode|clientassertion|assertion|signature|sig|sessionid|sessionkey|ticket|xamz.*|customer|customerdata|requestbody|responsebody|body|rawbody|payload|environment|env)$/.test(key);
+    || /^(?:auth|authentication|oauth|private|tokens|keys|passwords|passwds|jwt|jwts|sessions|accesstokens|refreshtokens|idtokens|authorizationcodes|oauthcodes|secrettokens|clientassertions|authorization|proxyauthorization|authorizationheader|proxyauthorizationheader|cookie|cookies|setcookie|headers|requestheaders|responseheaders|loginurl|logingrant|loginchallenge|activationurl|codeverifier|authorizationcode|oauthcode|clientassertion|assertion|signature|sig|sessionid|sessionkey|ticket|xamz.*|customer|customerdata|requestbody|responsebody|body|rawbody|payload|environment|env)$/.test(key);
 }
 const urlPattern=/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
 function secretUrl(value:string):boolean {
@@ -76,20 +76,22 @@ function plain(value:string,fixedMetadata=false):string {
   if(a)out=out.slice(0,a.start)+a.prefix+MASK;
   return dualDisplayText(redactText(out));
 }
-function structured(value:unknown,depth:number):unknown {
+// The allowance belongs only to the parsed top-level release record; never
+// propagate it to a nested object, array, or JSON-encoded message string.
+function structured(value:unknown,depth:number,allowRelease=false):unknown {
   if(depth>12)return MASK;
   if(typeof value==='string')return value?redactRows(splitRows(value),{fixedMetadata:false}).join('\n'):'';
-  if(Array.isArray(value))return value.map(item=>structured(item,depth+1));
+  if(Array.isArray(value))return value.map(item=>structured(item,depth+1,false));
   if(value&&typeof value==='object'){
     const row=value as Record<string,unknown>;
-    const releaseObject=typeof row.version==='string'&&!/\s/.test(row.version)&&releaseVersion.test(row.version)
-      ||typeof row.event==='string'&&releaseEvents.has(row.event);
+    const releaseObject=allowRelease&&depth===0&&(typeof row.version==='string'&&!/\s/.test(row.version)&&releaseVersion.test(row.version)
+      ||typeof row.event==='string'&&releaseEvents.has(row.event));
     return Object.fromEntries(Object.entries(row).map(([key,item])=>[plain(key),
       // The secret-field test always wins, including an entire sensitive
       // parent object. Only an exact sha field with explicit release/commit
       // semantics is preserved, never an opaque payload or generic value.
       secretField(key)?MASK:releaseObject&&key==='sha'&&typeof item==='string'&&item.length===40&&releaseSha.test(item)
-        ?item:structured(item,depth+1)]));
+        ?item:structured(item,depth+1,false)]));
   }
   return value;
 }
@@ -106,7 +108,7 @@ function redactLine(value:string,fixedMetadata:boolean):string {
   if(part){
     try{
       const parsed:unknown=JSON.parse(part.body);
-      if(parsed&&typeof parsed==='object')return part.prefix+JSON.stringify(structured(parsed,0));
+      if(parsed&&typeof parsed==='object')return part.prefix+JSON.stringify(structured(parsed,0,fixedMetadata));
     }catch{return part.prefix+MASK;} // unparseable/truncated structured data has no safe boundaries
   }
   return plain(value,fixedMetadata);

@@ -238,3 +238,38 @@ test('obvious credential containers cannot disguise 40-hex values as release-sha
     expect(text).toContain('[redacted]');expect(text).not.toContain(secret);
   }
 });
+
+test('release allowance is top-level only and cannot reset in nested objects, arrays or JSON strings',()=>{
+  const publicSha='1234567890abcdef1234567890abcdef12345678';
+  const secret='9876543210fedcba9876543210fedcba98765432';
+  const forged={version:'0.13.177',sha:secret};
+  const forgedEvent={event:'release',sha:secret};
+  const containers=['passwords','jwt','jwts','sessions','accessTokens','refreshTokens','idTokens','authorizationCodes','secretTokens'];
+  const row={version:'0.13.177',sha:publicSha,inputTokens:321,outputTokens:42,
+    ...Object.fromEntries(containers.map(key=>[key,forged])),
+    details:[forged,{nested:forgedEvent}],message:JSON.stringify(forged),
+    nested:{message:JSON.stringify([forged,forgedEvent]),object:forgedEvent},
+    escaped:JSON.stringify({message:JSON.stringify(forged)})};
+  const projected=redactDiagnosticLog(JSON.stringify(row));
+  const decoded=JSON.parse(projected);
+  expect(projected).not.toContain(secret);
+  expect(decoded.sha).toBe(publicSha);expect(decoded.inputTokens).toBe(321);expect(decoded.outputTokens).toBe(42);
+  for(const key of containers)expect(decoded[key]).toBe('[redacted]');
+  expect(decoded.details[0].sha).toBe('[redacted]');
+  expect(decoded.details[1].nested.sha).toBe('[redacted]');
+  expect(JSON.parse(decoded.message).sha).toBe('[redacted]');
+  expect(JSON.parse(decoded.nested.message)[0].sha).toBe('[redacted]');
+  expect(JSON.parse(decoded.escaped).message).not.toContain(secret);
+  expect(decoded.nested.object.sha).toBe('[redacted]');
+  for(const raw of [JSON.stringify([forged]),JSON.stringify({details:forged}),JSON.stringify({message:JSON.stringify(forged)}),
+    JSON.stringify({message:'priority=0 '+JSON.stringify(forgedEvent)})]){
+    expect(redactDiagnosticLog(raw)).not.toContain(secret);
+    expect(redactDiagnosticLog(raw)).toContain('[redacted]');
+  }
+  const stored=JSON.parse(storeCloudAssetResult({asset:'mac-native',exitCode:0,timedOut:false,truncated:false,stdout:JSON.stringify(row),stderr:''}));
+  expect(stored.stdout).not.toContain(secret);expect(stored.stdout).toContain(publicSha);
+  expect(redactDiagnosticLog(stored.stdout)).not.toContain(secret);
+  const j=projectSafeJournalMessages(journal([JSON.stringify(row),JSON.stringify([forged])]));
+  expect(j.valid).toBe(true);expect(j.stdout).toContain(publicSha);expect(j.stdout).not.toContain(secret);
+  expect(redactDiagnosticLog(j.stdout)).not.toContain(secret);
+});
