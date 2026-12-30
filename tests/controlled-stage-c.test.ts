@@ -1,10 +1,11 @@
 import { expect,test } from 'bun:test';
-import { mkdtempSync,mkdirSync,writeFileSync,symlinkSync,readFileSync,rmSync,realpathSync } from 'node:fs';
+import { mkdtempSync,mkdirSync,chmodSync,writeFileSync,symlinkSync,readFileSync,rmSync,realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir,platform,totalmem } from 'node:os';
 import { compileControlledCommand,type ControlledCommandPolicy } from '../src/cloud/controlled-command.ts';
 import { controlledSshArgv,executeControlledCommand,type ControlledTarget } from '../src/cloud/controlled-host-exec.ts';
 import { executeControlledFileProjection,projectSafeDiagnosticLine,projectSafeJournalMessages } from '../src/cloud/controlled-files.ts';
+import { diagnosticLogLines } from '../src/cloud/diagnostic-log-redaction.ts';
 import { executeControlledRestart,type RestartStep,type RestartObservation } from '../src/cloud/controlled-restart.ts';
 
 const linux:ControlledCommandPolicy={platform:'linux',scope:'product.ops',services:['fixture-worker.service','fixture-alias.service','sshd.service'],
@@ -40,33 +41,34 @@ test('stage C canonical restart adapter accepts only actual approved noncore Id 
   await expect(executeControlledRestart(compileControlledCommand('launchctl kickstart org.fixture.worker',mac),mac,async()=>{throw new Error('must not call mac command')})).rejects.toMatchObject({code:'not_configured',details:{need:['service_restart_privilege']}});
 });
 
-test('stage C fixed journal argv and actual synthetic safe log records never reveal unknown/credential/customer fields',()=>{
+test('stage D fixed journal argv and synthetic registered logs retain real diagnostic text but hide credentials/customer fields',()=>{
   const plan=compileControlledCommand('journalctl -u fixture-worker.service -n 20 --since 30m',linux);
   const argv=controlledSshArgv(plan,linux,ssh).at(-1)!;
   expect(argv).toContain("'--output-fields=PRIORITY,MESSAGE'");expect(argv).toContain("'--since=-1800s'");
   const marker='synthetic-private-customer-marker';
   const safeLine=JSON.stringify({event:'connection_error',code:'timeout',count:2,at:'2026-12-30T12:00:00Z'});
   const raw=[{MESSAGE:safeLine,PRIORITY:'4'},{MESSAGE:JSON.stringify({event:'health',ok:true,customer:marker}),PRIORITY:'3'},
-    {MESSAGE:'free form '+marker,PRIORITY:'4'}].map(x=>JSON.stringify(x)).join('\n');
+    {MESSAGE:'ERROR backend connection failed customer='+marker,PRIORITY:'4'}].map(x=>JSON.stringify(x)).join('\n');
   const projected=projectSafeJournalMessages(raw);
   expect(projected.valid).toBe(true);expect(projected.stdout).toContain('connection_error');expect(projected.stdout).toContain('"count":2');expect(projected.stdout).not.toContain(marker);
-  expect(projected.stdout.match(/已隐藏/g)?.length).toBe(2);
+  expect(projected.stdout).toContain('ERROR backend connection failed');expect(projected.stdout.match(/\[redacted\]/g)?.length).toBe(2);
   expect(projectSafeJournalMessages(JSON.stringify({MESSAGE:safeLine,PRIORITY:'4',EXTRA:marker}))).toEqual({stdout:'',valid:false});
   expect(projectSafeDiagnosticLine('service ready')).toBe('service ready');
   expect(projectSafeDiagnosticLine('version=1.2.3 sha='+'a'.repeat(40))).toContain('version=1.2.3');
-  expect(projectSafeDiagnosticLine('service ready '+marker)).not.toContain(marker);
+  expect(projectSafeDiagnosticLine('service ready customer='+marker)).not.toContain(marker);
 });
 
-test('stage C true synthetic local files cannot be opened through untrusted same-UID ancestor or symlink; safe lines projected independently',async()=>{
+test('stage D group-writable synthetic ancestor and symlink remain denied; actual synthetic text projection retained',async()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'sck-verify-fixture-')));
   try{
+    chmodSync(root,0o770); // Same UID alone is no longer a deny reason; writable ancestor still is.
     const logs=join(root,'logs');mkdirSync(logs);const path=join(logs,'work.log');
     const marker='synthetic-file-marker-never-output';
-    writeFileSync(path,['service ready',JSON.stringify({event:'heartbeat',count:3,status:'ok'}),marker].join('\n'));
+    writeFileSync(path,['service ready',JSON.stringify({event:'heartbeat',count:3,status:'ok'}),'password='+marker].join('\n'));
     // Read only the fixture THIS TEST CREATED to exercise its real safety
-    // projection. Production path access refuses the untrusted ancestor;
-    // don't claim a real owner-root path read has been proven here.
-    const projected=readFileSync(path,'utf8').split('\n').map(projectSafeDiagnosticLine).join('\n');
+    // projection as a single batch. Production path access refuses the
+    // group-writable ancestor; the new positive path has dedicated tests.
+    const projected=diagnosticLogLines(readFileSync(path,'utf8'),500).join('\n');
     expect(projected).toContain('service ready');expect(projected).toContain('"count":3');expect(projected).not.toContain(marker);
     const mac:ControlledCommandPolicy={platform:'darwin',logFiles:{'fixture-log':{root:logs,path}}};
     await expect(executeControlledFileProjection(compileControlledCommand('tail -n 3 fixture-log',mac),mac)).rejects.toMatchObject({code:'not_configured',details:{need:['safe_log_source']}});

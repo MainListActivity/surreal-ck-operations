@@ -11,7 +11,7 @@ const denied=():never=>{throw new CompanyError('forbidden','未确认可重启�
 export async function executeControlledRestart(plan:unknown,policy:ControlledCommandPolicy,
   invoke:(step:RestartStep)=>Promise<RestartObservation>):Promise<RestartProjection>{
   const verified=validateControlledPlan(plan,policy);
-  if(verified.kind!=='service-restart'||verified.pipeline.length||!safeRestartUnit(verified.unit,policy.platform))return denied();
+  if(verified.kind!=='service-restart'||verified.pipeline.length||!safeRestartUnit(verified.unit,policy.platform,policy.allowOwnerBackendRestart===true))return denied();
   // launchctl list cannot establish a service's canonical launchd domain;
   // launchctl print may expose ProgramArguments and secrets. Do not guess a
   // domain or try a destructive command just to discover permissions.
@@ -31,7 +31,7 @@ export async function executeControlledRestart(plan:unknown,policy:ControlledCom
   // Every actual Name must be positively approved, non-core; canonical Id
   // must equal the requested name. No hidden cross-project alias restarts.
   if(fields.get('Id')!==unit||fields.get('LoadState')!=='loaded'||!names.includes(unit)||!names.length||
-    names.some(name=>!safeRestartUnit(name,'linux')||!policy.services?.includes(name)||!policy.restartableServices?.includes(name)))return denied();
+    names.some(name=>!safeRestartUnit(name,'linux',policy.allowOwnerBackendRestart===true)||!policy.services?.includes(name)||!policy.restartableServices?.includes(name)))return denied();
   const result=await invoke({bin:'/usr/bin/systemctl',args:[...options,'restart','--',unit]});
   const durationMs=Math.max(0,Math.floor(performance.now()-start));
   if(result.timedOut||result.truncated)return {exitCode:result.exitCode,timedOut:result.timedOut,truncated:result.truncated,

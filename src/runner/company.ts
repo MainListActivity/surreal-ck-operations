@@ -428,7 +428,12 @@ export function company(): Promise<Company> {
               knownHostsPath:join(homedir(),'.ssh','known_hosts'),
             }:{kind:'local-runner' as const,platform:policy.platform,
               ...(runtime?{runtime:{version:runtime.version,sha:runtime.sha}}:{})};
-            return executeControlledCommand(plan,policy,target,timeoutSec);
+            // Resolve symbolic IDs here, on the authorized Mac runtime, never
+            // in the VPS gateway/Worker. Paths remain private and get the
+            // controlled-files root/ownership/symlink validation.
+            const {resolveLocalComputePolicy}=await import('../cloud/compute-assets.ts');
+            const actualPolicy=target.kind==='local-runner'?resolveLocalComputePolicy(policy,serviceHome()):policy;
+            return executeControlledCommand(plan,actualPolicy,target,timeoutSec);
           }
         }});
       },

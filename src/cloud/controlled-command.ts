@@ -12,6 +12,11 @@ export type ControlledCommandPolicy = {
   directories?:Readonly<Record<string,ControlledPathRegistration>>;
   repositories?:Readonly<Record<string,ControlledPathRegistration>>;
   restartableServices?:readonly string[];restartDomains?:Readonly<Record<string,'gui'|'user'>>;
+  /** Stable IDs resolved only inside the authorized local runner. No
+   * service-home paths, caller paths or guessed usernames cross the gateway. */
+  runtimeServiceHomeIds?:{logFiles?:readonly string[];directories?:readonly string[];repositories?:readonly string[]};
+  /** Owner-approved stage D exception, set only by the trusted builtin project/asset policy. */
+  allowOwnerBackendRestart?:true;
 };
 type ProcessName='bun'|'node'|'surreal'|'sck'|'paseo'|'sshd'|'systemd';
 export type ControlledFilter={kind:'head'|'tail';count:number}|{kind:'count'}|{kind:'grep';term:string};
@@ -58,26 +63,34 @@ export function safeRegisteredPath(value:unknown):value is string {
     !/^(?:private|vault|sck-vault|proc|keychain)$/i.test(part)&&
     !/(?:secret|token|credential|key|id_rsa|id_ed25519)/i.test(part));
 }
-function sourceId(value:string|undefined,rows?:Readonly<Record<string,ControlledPathRegistration>>,need:'safe_log_source'|'safe_file_root'|'isolated_repository'='safe_file_root'):string{
-  if(!value||!rows)return unconfigured(need);
-  const matches=Object.entries(rows).filter(([id,entry])=>registeredId.test(id)&&
+function sourceId(value:string|undefined,rows?:Readonly<Record<string,ControlledPathRegistration>>,need:'safe_log_source'|'safe_file_root'|'isolated_repository'='safe_file_root',runtimeIds?:readonly string[]):string{
+  if(!value||(!rows&&!runtimeIds?.length))return unconfigured(need);
+  const matches=Object.entries(rows??{}).filter(([id,entry])=>registeredId.test(id)&&
     entry&&safeRegisteredPath(entry.root)&&safeRegisteredPath(entry.path)&&
     (entry.path===entry.root||entry.path.startsWith(entry.root+'/'))&&
     (need!=='safe_log_source'||(entry.root.endsWith('/logs')&&entry.path.startsWith(entry.root+'/')&&/\.(?:log|jsonl)$/.test(entry.path)))&&
     (value===id||value===entry.path));
-  if(matches.length!==1)return denied();return matches[0]![0];
+  const registered=matches.map(([id])=>id);
+  // A runtime entry authorizes its exact symbolic ID only. Matching an
+  // absolute path still requires an owner-registered concrete path.
+  if(registeredId.test(value)&&runtimeIds?.includes(value)&&!Object.hasOwn(rows??{},value))registered.push(value);
+  if(registered.length!==1)return denied();
+  return registered[0]!;
 }
 /** A positive owner approval remains mandatory. Core and infrastructure
  * labels cannot be made restartable even by that broad config. */
-export function safeRestartUnit(unit:string,platform:ControlledCommandPolicy['platform']):boolean {
+export function safeRestartUnit(unit:string,platform:ControlledCommandPolicy['platform'],allowOwnerBackendRestart=false):boolean {
   const grammar=platform==='linux'?/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,118}\.service$/:unitDarwin;
+  // Stage D owner approval is exact: this one business backend unit,
+  // never a wildcard and never another sck-owner or infrastructure service.
+  if(allowOwnerBackendRestart&&platform==='linux'&&unit==='sck-owner-backend.service')return true;
   return typeof unit==='string'&&grammar.test(unit)&&
     !/(?:ssh|vault|mac[-_.]?native|org\.surrealck\.native|systemd|network|netplan|wpa[_-]?supplicant|dbus|journald|resolved|timesync|firewall|iptables|nftables|ufw|launchd|loginwindow|kernel|sck[-_.]?owner|caddy|nginx|surrealdb|tikv|docker|containerd|(?:^|[-_.])(?:pd|cron|crond)(?:[-_.]|$))/i.test(unit);
 }
 function authorizeRestart(unit:string|undefined,policy:ControlledCommandPolicy):string{
   if(policy.scope!=='company.self_upgrade'&&policy.scope!=='product.ops')return denied();
   const approved=authorizeUnit(unit,policy);
-  if(!safeRestartUnit(approved,policy.platform)||!policy.restartableServices?.includes(approved))return denied();
+  if(!safeRestartUnit(approved,policy.platform,policy.allowOwnerBackendRestart===true)||!policy.restartableServices?.includes(approved))return denied();
   return approved;
 }
 function sinceSeconds(value:string|undefined):number{
@@ -184,7 +197,7 @@ function operation(tokens:string[],policy:ControlledCommandPolicy):Operation{
     case 'git':{
       if(equalArgs(args,['--version']))return {kind:'git-version'};
       if(args[0]!=='-C'||args.length<3)return denied();
-      const src=sourceId(args[1],policy.repositories,'isolated_repository'),rest=args.slice(2);
+      const src=sourceId(args[1],policy.repositories,'isolated_repository',policy.runtimeServiceHomeIds?.repositories),rest=args.slice(2);
       if(equalArgs(rest,['rev-parse','HEAD']))return {kind:'repo-head',sourceId:src};
       if(equalArgs(rest,['status','--short']))return {kind:'repo-status',sourceId:src};
       if(rest.length===4&&rest[0]==='log'&&rest[1]==='-n'&&rest[3]==='--oneline')return {kind:'repo-log',sourceId:src,lines:count(rest[2],20)};
@@ -192,14 +205,14 @@ function operation(tokens:string[],policy:ControlledCommandPolicy):Operation{
     }
     case 'tail':
       if(policy.platform!=='darwin'||args.length!==3||args[0]!=='-n')return denied();
-      return {kind:'log-tail',sourceId:sourceId(args[2],policy.logFiles,'safe_log_source'),lines:count(args[1],500)};
+      return {kind:'log-tail',sourceId:sourceId(args[2],policy.logFiles,'safe_log_source',policy.runtimeServiceHomeIds?.logFiles),lines:count(args[1],500)};
     case 'ls':
       if(args.length!==2||args[0]!=='-la')return denied();
-      return {kind:'dir-list',sourceId:sourceId(args[1],policy.directories)};
+      return {kind:'dir-list',sourceId:sourceId(args[1],policy.directories,'safe_file_root',policy.runtimeServiceHomeIds?.directories)};
     case 'stat':
-      if(args.length!==1)return denied();return {kind:'dir-stat',sourceId:sourceId(args[0],policy.directories)};
+      if(args.length!==1)return denied();return {kind:'dir-stat',sourceId:sourceId(args[0],policy.directories,'safe_file_root',policy.runtimeServiceHomeIds?.directories)};
     case 'readlink':
-      if(args.length!==1)return denied();return {kind:'dir-link',sourceId:sourceId(args[0],policy.directories)};
+      if(args.length!==1)return denied();return {kind:'dir-link',sourceId:sourceId(args[0],policy.directories,'safe_file_root',policy.runtimeServiceHomeIds?.directories)};
     case 'systemctl':
       if(policy.platform!=='linux'||args.length!==2)return denied();
       if(args[0]==='restart')return {kind:'service-restart',unit:authorizeRestart(args[1],policy)};

@@ -274,6 +274,7 @@ export function cloudDiagnoseAuditSafe(value: unknown): unknown {
 import type { Surreal } from 'surrealdb';
 import type { McpScenarioScope } from './mcp-scopes.ts';
 import { listComputeAssets,resolveComputeAsset } from './cloud/compute-assets.ts';
+import { redactDiagnosticLog } from './cloud/diagnostic-log-redaction.ts';
 import { compileControlledRequest,applyControlledPipeline,validateControlledPlan,type ControlledCommandPolicy,type ControlledPlan } from './cloud/controlled-command.ts';
 
 export const CLOUD_ASSET_ACTIONS=['assets','exec'] as const;
@@ -364,7 +365,12 @@ export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAs
   const result=await deps.exec.runAsset({subject:ctx.subject,projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
     tenantId:ctx.tenantId,scope:ctx.scope,expiresAt:new Date(expiresAt).toISOString(),project,assetId:asset.assetId,
     plan:cloudAssetJobPlan(project,asset.assetId,ctx.scope,{...plan,pipeline:[]}),timeoutSec});
-  return {...result,stdout:pipeline.length?applyControlledPipeline(result.stdout,pipeline):result.stdout};
+  // Defence in depth against old/malformed runner output: filter only the
+  // fully redacted text, never use or expose raw log lines or search literals.
+  const isLog=plan.kind==='log-tail'||plan.kind==='journal-log';
+  const stdout=isLog?redactDiagnosticLog(result.stdout):result.stdout;
+  const stderr=isLog?redactDiagnosticLog(result.stderr):result.stderr;
+  return {...result,stderr,stdout:pipeline.length?applyControlledPipeline(stdout,pipeline):stdout};
 }
 
 /** Diagnostics can expose only enumerated capability prerequisites, never

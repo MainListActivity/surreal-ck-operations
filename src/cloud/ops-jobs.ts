@@ -5,6 +5,7 @@
 import { DOT_ROUTE_OPEN_SQL } from '../dot-lane.ts';
 import { RecordId, type Surreal } from 'surrealdb';
 import { redactJson, redactText } from '../ops/redact.ts';
+import { redactDiagnosticLog } from './diagnostic-log-redaction.ts';
 import { retryAfterSessionRecovery, type SessionRecovery } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
 import { MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
@@ -247,11 +248,9 @@ export function storeCloudAssetResult(value:unknown):string {
     (row.exitCode!==null&&(typeof row.exitCode!=='number'||!Number.isInteger(row.exitCode)))||
     typeof row.timedOut!=='boolean'||typeof row.truncated!=='boolean'||typeof row.stdout!=='string'||typeof row.stderr!=='string')
     throw invalid('asset_result_invalid');
-  const secure=(text:string)=>scrub(text)
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{8,}/gi,'[redacted]')
-    .replace(/([?&](?:X-Amz-[A-Za-z-]+|sig|signature|token|code|access_token|refresh_token)=)[^\s&"'<>]+/gi,'$1[redacted]')
-    .replace(/(\blogin_?url[ "'\s]*[:=]\s*)[^\s,;}]+/gi,'$1[redacted]');
-  const stdout=secure(row.stdout),stderr=secure(row.stderr);
+  // The strong text projection also preserves valid redacted JSON, so repeating
+  // it at storage and gateway cannot damage an already-masked event.
+  const stdout=redactDiagnosticLog(row.stdout),stderr=redactDiagnosticLog(row.stderr);
   let budget=RESULT_LIMIT_BYTES-256;
   const fixed={asset:row.asset,exitCode:row.exitCode,timedOut:row.timedOut};
   for(;;){
