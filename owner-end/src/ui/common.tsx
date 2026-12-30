@@ -331,11 +331,4 @@ export function RoleSelect({ value, onChange, allowBlank, blankText, withOwner, 
   );
 }
 
-/** 显示时间：ms 转本地 yyyy-mm-dd HH:MM；无法解析时原样返回。 */
-export function timeText(value: unknown): string {
-  if (value === undefined || value === null || value === '') return '';
-  const date = typeof value === 'number' ? new Date(value) : new Date(String(value));
-  if (Number.isNaN(date.getTime())) return String(value);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
+export { timeText } from "./local-time.ts";

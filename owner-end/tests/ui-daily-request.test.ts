@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {
- beijingReportDate,dailyRequestArgs,dailyRequestListArgs,requestDraftError,pendingRequestsOf,
+ dailyRequestArgs,dailyRequestListArgs,requestDraftError,pendingRequestsOf,
  DAILY_REPORT_REQUEST_CMD,type DailyPendingRequest,type DailyRequestPage,
 } from '../src/ui/daily-reports.ts';
 import {DailyRequestStatus} from '../src/ui/pages/DailyReports.tsx';
@@ -11,10 +11,13 @@ function textNodes(value:unknown):string[]{
  if(value&&typeof value==='object'&&'props' in value)return textNodes((value as {props:{children?:unknown}}).props.children);
  return [];
 }
-test('催报日期按北京时间跨日，默认全体不是浏览器所在日',()=>{
- expect(beijingReportDate(new Date('2026-12-29T15:59:59Z'))).toBe('2026-12-29');
- expect(beijingReportDate(new Date('2026-12-29T16:00:00Z'))).toBe('2026-12-30');
- expect(beijingReportDate(new Date('2026-12-31T16:00:00Z'))).toBe('2027-01-01');
+test('催报默认使用浏览器本地日，UTC 日期键不会被误转换',()=>{
+ const probe=(zone:string)=>{
+  const r=Bun.spawnSync([process.execPath,new URL('./fixtures/ui-local-time-probe.ts',import.meta.url).pathname],{env:{...process.env,TZ:zone},stdout:'pipe',stderr:'pipe'});
+  expect(r.exitCode).toBe(0);return JSON.parse(r.stdout.toString());
+ };
+ expect(probe('America/Los_Angeles').date).toBe('2026-12-29');
+ expect(probe('Asia/Tokyo').defaultRequestDate).toBe('2026-12-31');
 });
 test('唯一老板写命令仅发送催报字段，选择全体省略主体，指定目标精确绑定',()=>{
  const base={date:'2026-12-30',coordinatorSub:'',note:''};

@@ -1,0 +1,38 @@
+/** Browser display helpers. Keep API timestamps and calendar-date keys unchanged. */
+const pad = (n: number, width = 2) => String(n).padStart(width, '0');
+
+function parsedDate(value: unknown): Date | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const d = value instanceof Date ? value : new Date(typeof value === 'number' ? value : String(value));
+  return Number.isFinite(d.getTime()) ? d : undefined;
+}
+
+export function localDateKey(d: Date = new Date()): string {
+  return `${pad(d.getFullYear(), 4)}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+}
+
+export function timeText(value: unknown): string {
+  if (value === undefined || value === null || value === '') return '';
+  const d = parsedDate(value);
+  if (!d) return String(value);
+  return `${localDateKey(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function clientTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区';
+}
+
+/** Window bounds include milliseconds and the actual offset at each instant
+ * so that a repeated/skipped local hour at a DST transition is unambiguous. */
+function preciseLocalTime(d: Date): string {
+  const offset = -d.getTimezoneOffset(), absolute = Math.abs(offset);
+  return `${timeText(d)}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)} UTC${offset<0?'-':'+'}${pad(Math.floor(absolute/60))}:${pad(absolute%60)}`;
+}
+export function reportWindowText(start: unknown, end: unknown, hours?: number): string | undefined {
+  const a = parsedDate(start), b = parsedDate(end);
+  if (!a || !b || b.getTime() <= a.getTime()) return undefined;
+  const duration = (b.getTime()-a.getTime())/3600000;
+  // Do not round, infer or silently invent a window for legacy rows.
+  if (hours !== undefined && hours !== duration) return undefined;
+  return `${preciseLocalTime(a)} ~ ${preciseLocalTime(b)}（${clientTimeZone()}，${duration} 小时）`;
+}

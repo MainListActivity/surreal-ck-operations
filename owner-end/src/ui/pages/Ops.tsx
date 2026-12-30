@@ -234,7 +234,7 @@ function QuotaPanel() {
                 <span class="tag danger">额度耗尽冷却中</span>
               </div>
               <div class="hint">
-                {row.until ? `冷却至 ${timeText(new Date(row.until * 1000).toISOString())}` : '冷却中'}
+                {row.until ? `冷却至 ${timeText(row.until * 1000)}` : '冷却中'}
                 {row.last_error ? ` · 最近错误：${row.last_error.slice(0, 200)}` : ''}
               </div>
             </li>

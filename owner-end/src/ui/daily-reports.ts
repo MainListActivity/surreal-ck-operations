@@ -40,11 +40,12 @@ export const dailyStatLabels = [
 ] as const;
 type DailyStatKey=typeof dailyStatLabels[number][0];
 export type DailyStats=Partial<Record<DailyStatKey,number>>;
-export interface DailyRow {
+export interface DailyWindow { generatedAt?:string;windowStart?:string;windowEnd?:string;windowHours?:number }
+export interface DailyRow extends DailyWindow {
   reportId:string;date:string;project?:string;coordinatorSub:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;
   title:string;version:number;stats?:DailyStats;updatedAt:string;taskCount:number;
 }
-export interface DailyRevision {version:number;title:string;updatedAt:string}
+export interface DailyRevision extends DailyWindow {version:number;title:string;updatedAt:string}
 export interface DailyTask {taskId:string;title?:string;project?:string;state?:string;version?:number}
 export interface DailyReport extends DailyRow {reportMarkdown:string;taskIds:string[];tasks?:DailyTask[];createdAt?:string}
 export interface DailyList {reports:DailyRow[];nextCursor?:string}
@@ -86,11 +87,7 @@ export interface DailyRequestPage {
 }
 export interface DailyRequestDraft {date:string;coordinatorSub:string;note:string}
 export interface DailyRequestReceipt {requestId:string;date:string;requestedAt:string;targetCount:number}
-/** Timezone is explicit; a US/UTC browser still requests today's Beijing report. */
-export function beijingReportDate(now:Date=new Date()):string{
-  const pieces=Intl.DateTimeFormat('en-US',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now);
-  return ['year','month','day'].map(k=>pieces.find(p=>p.type===k)?.value??'').join('-');
-}
+export { localDateKey as localReportDate } from "./local-time.ts";
 export function requestDraftError(draft:DailyRequestDraft):string{
   if(!validDailyDate(draft.date))return '请选择有效的日报日期。';
   if(draft.coordinatorSub.trim()&&!/^[A-Za-z0-9_:-][A-Za-z0-9_.:-]{0,127}$/.test(draft.coordinatorSub.trim()))return '请输入合法的协调者标识。';

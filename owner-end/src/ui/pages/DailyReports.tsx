@@ -7,18 +7,23 @@ import { useLiveRefresh } from '../realtime.ts';
 import {
   dailyDetailArgs,dailyFilterArgs,dailyFilterError,dailyFiltersOf,dailyListArgs,dailyStatEntries,
   orderedRevisions,parseDailyVersion,reportTasks,uniqueReportRows,
-  DAILY_REPORT_REQUEST_CMD,DAILY_REPORT_REQUEST_NOTE_MAX,beijingReportDate,dailyRequestArgs,dailyRequestListArgs,pendingRequestsOf,requestDraftError,
+  DAILY_REPORT_REQUEST_CMD,DAILY_REPORT_REQUEST_NOTE_MAX,localReportDate,dailyRequestArgs,dailyRequestListArgs,pendingRequestsOf,requestDraftError,
   type DailyCoordinatorOption,type DailyRequestDraft,type DailyRequestPage,type DailyRequestReceipt,
-  type DailyDetail,type DailyFilters,type DailyList,type DailyRow,type DailyStats,
+  type DailyDetail,type DailyFilters,type DailyList,type DailyRow,type DailyStats,type DailyWindow,
 } from '../daily-reports.ts';
 import { shortSub,stateNames,type TaskState } from '../coordination-tasks.ts';
 import { hrefOf,type Route } from '../model.ts';
+import { reportWindowText,clientTimeZone } from '../local-time.ts';
 
 const PAGE='daily-reports' as const, CMD='mcp.daily_report.list';
 const refreshIcon=<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M20 10a8 8 0 1 0-1.7 7.1M20 4v6h-6"/></svg>;
 function DailyPerson({row}:{row:DailyRow}){
   const name=[row.coordinatorLabel,row.coordinatorIdentityKey].find(v=>v&&v!==row.coordinatorSub);
   return <span class="ct-person">{name&&<span>{presentText(name)}</span>}<code>{presentText(shortSub(row.coordinatorSub))}</code></span>;
+}
+export function DailyWindowDisplay({row}:{row:DailyWindow}) {
+  const window=reportWindowText(row.windowStart,row.windowEnd,row.windowHours);
+  return <div class="hint dr-window"><div>生成 {row.generatedAt?timeText(row.generatedAt):"历史记录未提供"}（{clientTimeZone()}）</div><div>统计覆盖窗口：{window??"历史记录未提供完整窗口"}</div></div>;
 }
 function DailyStatPills({stats}:{stats?:DailyStats}){
   return <div class="dr-stats" aria-label="日报记录的任务事实统计">
@@ -56,7 +61,7 @@ function coordinatorText(option:DailyCoordinatorOption):string{
   return (name?presentText(name)+' · ':'')+presentText(shortSub(option.sub));
 }
 function DailyRequestDialog({coordinators,close,submitted}:{coordinators:DailyCoordinatorOption[];close():void;submitted(receipt:DailyRequestReceipt):void}){
-  const [draft,setDraft]=useState<DailyRequestDraft>(()=>({date:beijingReportDate(),coordinatorSub:'',note:''}));
+  const [draft,setDraft]=useState<DailyRequestDraft>(()=>({date:localReportDate(),coordinatorSub:'',note:''}));
   const [target,setTarget]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   const latch=useRef(false),pending=useRef<{serialized:string;key:string}|undefined>(undefined);
   const safeClose=()=>{if(!latch.current)close();};
@@ -81,7 +86,7 @@ function DailyRequestDialog({coordinators,close,submitted}:{coordinators:DailyCo
   return <Dialog title="请求更新日报" onClose={safeClose}>
     <form class="ct-form dr-request-form" onSubmit={submit}>
       <p class="hint">仅通知协调者撰写或修订对应日期的日报，不会自动生成日报，也不会修改已发布正文。</p>
-      <Field label="日报日期（北京时间）" required><input type="date" required data-autofocus value={draft.date} disabled={busy} onInput={e=>setDraft({...draft,date:e.currentTarget.value})}/></Field>
+      <Field label="日报日期（客户端本地）" required><input type="date" required data-autofocus value={draft.date} disabled={busy} onInput={e=>setDraft({...draft,date:e.currentTarget.value})}/></Field>
       <Field label="协调者"><select value={target} disabled={busy} onChange={e=>{
         const selected=e.currentTarget.value;setTarget(selected);setDraft({...draft,coordinatorSub:selected.startsWith('sub:')?selected.slice(4):''});
       }}><option value="">全部协调者（当前已启用）</option>
@@ -143,7 +148,7 @@ function DailyIndex({params}:{params:Record<string,string>}){
   };
   return <div class="page dr-page ct-page">
     <PageHeader crumbs={[{label:'老板端',href:hrefOf('today')},{label:'双身份协作'}]} title="日报"
-      description="查看协调者按日期发布的任务事实、工作进展和修订记录。仅展示协调者已发布的日报。"
+      description="查看协调者发布的滚动 24 小时任务事实、工作进展和修订记录。仅展示协调者已发布的日报；历史版本以记录为准。"
       actions={<>
         <button type="button" onClick={()=>{void list.refresh();void pendingRequests.refresh();}} disabled={list.busy||!!appliedError}>{refreshIcon} 刷新列表</button>
         <button type="button" class="primary" onClick={()=>setRequestOpen(true)}>请求更新日报</button>
@@ -170,10 +175,11 @@ function DailyIndex({params}:{params:Record<string,string>}){
       {list.busy&&!reports.length&&<Loading label="正在读取日报…" rows={3}/>}
       {!list.busy&&!reports.length&&!list.error&&!appliedError&&<EmptyState title="没有符合条件的日报">可调整筛选条件。日报由对应协调者发布，老板端不会自动生成。</EmptyState>}
       {!!reports.length&&<ul class="dr-report-list">{reports.map(r=><li class="dr-card" key={r.reportId}>
-        <div class="dr-card-meta"><time dateTime={r.date}>{presentText(r.date)}</time><span class="ct-project-tag">{projectText(r.project)}</span><span class="ct-version">v{r.version}</span></div>
+        <div class="dr-card-meta"><time dateTime={r.date} title="报告日期键（非生成时间）">{presentText(r.date)}</time><span class="ct-project-tag">{projectText(r.project)}</span><span class="ct-version">v{r.version}</span></div>
         <h3><a href={hrefOf(PAGE,r.reportId,dailyFilterArgs(applied))}>{presentText(r.title)}</a></h3>
         <p class="dr-identity">协调者 <DailyPerson row={r}/></p>
         <DailyStatPills stats={r.stats}/>
+        <DailyWindowDisplay row={r}/>
         <div class="dr-card-foot"><span class="hint">更新 {timeText(r.updatedAt)}</span>
           <span class="hint">关联任务 {r.taskCount}</span><a aria-label={`查看日报：${presentText(r.title)}`} href={hrefOf(PAGE,r.reportId,dailyFilterArgs(applied))}>查看详情 →</a></div>
       </li>)}</ul>}
@@ -199,11 +205,12 @@ function DailyDetailView({id,params}:{id:string;params:Record<string,string>}){
     {!malformed&&!report&&!data.busy&&!data.error&&<EmptyState title="未找到该日报">请核对报告编号或返回列表。</EmptyState>}
     {report&&<>
       <section class="panel dr-summary" aria-label="日报摘要">
-        <div class="dr-card-meta"><time dateTime={report.date}>{presentText(report.date)}</time><span class="ct-project-tag">{projectText(report.project)}</span>
+        <div class="dr-card-meta"><time dateTime={report.date} title="报告日期键（非生成时间）">{presentText(report.date)}</time><span class="ct-project-tag">{projectText(report.project)}</span>
           <span class="ct-version">v{report.version}</span><span class="dr-version-label">{latest?'最新版本':'历史版本'}</span></div>
         <dl><div><dt>协调者</dt><dd><DailyPerson row={report}/></dd></div><div><dt>更新时间</dt><dd>{timeText(report.updatedAt)}</dd></div>
           <div><dt>报告编号</dt><dd><code>{presentText(report.reportId)}</code></dd></div></dl>
         <DailyStatPills stats={report.stats}/>
+        <DailyWindowDisplay row={report}/>
       </section>
       <section class="panel dr-body" aria-label="日报正文"><div class="ct-list-head"><h2>日报正文</h2><span class="hint">v{report.version}</span></div>
         <CoordinationReport markdown={report.reportMarkdown}/></section>
@@ -218,7 +225,7 @@ function DailyDetailView({id,params}:{id:string;params:Record<string,string>}){
         {!revisions.length&&<p class="hint">暂无其他修订记录。</p>}
         <ul class="dr-revision-list">{revisions.map(r=><li key={r.version}><a href={selectVersion(r.version)} aria-current={r.version===report.version?'page':undefined}>
           <span class="dr-revision-badge">v{r.version}</span><span>{presentText(r.title)}</span>
-          {r.version===report.version&&<small class="dr-version-label">正在查看</small>}<time>{timeText(r.updatedAt)}</time></a></li>)}</ul>
+          {r.version===report.version&&<small class="dr-version-label">正在查看</small>}<time>{timeText(r.updatedAt)}</time></a><DailyWindowDisplay row={r}/></li>)}</ul>
         {data.hasMore&&<div class="ct-more"><button type="button" disabled={data.busy} onClick={()=>void data.more()}>{data.busy?'正在读取…':'加载更多修订'}</button></div>}
       </section>
     </>}
