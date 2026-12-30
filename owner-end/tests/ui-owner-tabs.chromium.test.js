@@ -8,6 +8,11 @@ import { jwtVerify, SignJWT } from 'jose';
 const live = process.env.SCK_UI_CHROMIUM === '1' ||
   (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux');
 const root = resolve(import.meta.dir, '..');
+const cspFromHeader = (await Bun.file(resolve(root,'public/_headers')).text()).match(/^  Content-Security-Policy: (.*)$/m)?.[1];
+const probeJs = `window.__loginSeen=false;window.__cspViolations=[];
+window.addEventListener('securitypolicyviolation', e=>window.__cspViolations.push(e.effectiveDirective));
+const check=()=>{if([...document.querySelectorAll("button")].some(x=>x.textContent.includes("用 ma_hono 账号登录")))window.__loginSeen=true};
+new MutationObserver(records=>{check();for(const r of records)for(const n of r.addedNodes)if(n.textContent?.includes("用 ma_hono 账号登录"))window.__loginSeen=true}).observe(document.documentElement,{childList:true,subtree:true,characterData:true});`;
 
 (live ? test : test.skip)('真实 Chromium：冷 PKCE 回跳、关旧标签后持久会话直达、双标签无 WebLocks 静默旋转、全标签退出', async () => {
   const driver = Bun.which('chromedriver');
@@ -58,11 +63,13 @@ const root = resolve(import.meta.dir, '..');
       if(command==='mcp.coordination.audit'&&input.taskId===taskId)return ok({events:[]});
       return new Response('unknown fixture projection',{status:404});
     }
+    if(p==='/fixture/probe.js')return new Response(probeJs,{headers:{'Content-Type':'application/javascript'}});
     if(p==='/fixture/blank')return new Response('<!doctype html><title>fixture</title>',{headers:{'Content-Type':'text/html'}});
     if(p==='/'||p==='/auth/callback'){
       const html=await Bun.file(resolve(root,'public/index.html')).text();
-      const probe='<script>window.__loginSeen=false;const check=()=>{if([...document.querySelectorAll("button")].some(x=>x.textContent.includes("用 ma_hono 账号登录")))window.__loginSeen=true};new MutationObserver(records=>{check();for(const r of records)for(const n of r.addedNodes)if(n.textContent?.includes("用 ma_hono 账号登录"))window.__loginSeen=true}).observe(document.documentElement,{childList:true,subtree:true,characterData:true});</script>';
-      return new Response(html.replace(/<head[^>]*>/i,m=>m+probe),{headers:{'Content-Type':'text/html'}});
+      if(!cspFromHeader)throw Error('production CSP header missing');
+      const probe='<script src="/fixture/probe.js"></script>';
+      return new Response(html.replace('</head>',probe+'</head>'),{headers:{'Content-Type':'text/html','Content-Security-Policy':cspFromHeader}});
     }
     if(/^\/(?:app\.(?:js|css)|chunks\/[a-zA-Z0-9_-]+\.js)$/.test(p))return new Response(Bun.file(resolve(root,'public','.'+p)));
     return new Response('not found',{status:404});
@@ -110,11 +117,13 @@ const root = resolve(import.meta.dir, '..');
     await nav(origin+'/'+daily); const dailyTab=blank; await untilText('合成正文独有标记');
     expect(await script('return location.hash')).toBe(daily);
     expect(await script('return window.__loginSeen')).toBe(false);
+    expect(await script('return window.__cspViolations')).toEqual([]);
     expect(await script('return Boolean(JSON.parse(localStorage.getItem("sck.owner.session")).refreshToken)')).toBe(true);
     const task='#coordination-tasks/'+taskId, taskTab=await newTab(task);await untilText(taskId);
     expect(await script('return document.querySelector(".ct-task-id code")?.textContent')).toBe(taskId);
     expect(await script('return location.hash')).toBe(task);
     expect(await script('return window.__loginSeen')).toBe(false);
+    expect(await script('return window.__cspViolations')).toEqual([]);
     expect([authorizations,exchanges,meChecks]).toEqual([1,1,0]);
     // Expired local access metadata must renew silently, without the login card.
     // Create two independent tabs, disable WebLocks in those tabs before app
@@ -141,6 +150,7 @@ const root = resolve(import.meta.dir, '..');
       await untilText('合成正文独有标记');
       expect(await script('return location.hash')).toBe(daily);
       expect(await script('return window.__loginSeen')).toBe(false);
+    expect(await script('return window.__cspViolations')).toEqual([]);
     }
     expect([authorizations,exchanges,meChecks,refreshes]).toEqual([1,1,0,1]);
     expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);

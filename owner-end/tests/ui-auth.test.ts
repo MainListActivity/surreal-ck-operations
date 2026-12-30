@@ -446,3 +446,15 @@ test('token endpoint 裸 401 与不一致 endpoints 不误登出/外传凭据', 
   expect(calls).toEqual(['/api/config']);
   expect(currentSession()).toEqual(stale);
 });
+
+test('正式静态 CSP header/meta 同一策略：同源 JS，合法公司身份/数据库连接、受控 R2 报告图片', async () => {
+  const header = (await Bun.file(new URL('../public/_headers',import.meta.url)).text()).match(/^  Content-Security-Policy: (.*)$/m)?.[1];
+  const meta = (await Bun.file(new URL('../public/index.html',import.meta.url)).text()).match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
+  expect(header).toBe(meta + "; frame-ancestors 'none'");
+  const directives = new Map(meta?.split('; ').map(d => {const [k,...v]=d.split(' ');return [k,v];}));
+  expect(directives.get('script-src')).toEqual(["'self'"]);
+  expect(directives.get('connect-src')).toEqual(["'self'",'https://o.maplayer.top','https://data.maplayer.top','wss://data.maplayer.top']);
+  expect(directives.get('img-src')).toEqual(["'self'",'https://*.r2.cloudflarestorage.com/sck/reports/v1/']);
+  expect(directives.get('object-src')).toEqual(["'none'"]);
+  expect(directives.get('base-uri')).toEqual(["'none'"]);
+});
