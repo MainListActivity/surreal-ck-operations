@@ -37,7 +37,15 @@ export function redactControlledOutput(value:string):string{
     .replace(/(\bhttps?:\/\/)[^\s/]+@/gi,'$1[redacted]@');
 }
 const healthOf=(policy:ControlledCommandPolicy):string=>{
-  const value=compileControlledCommand('health',policy);
+  // An asset's running release is attested by its registered local health
+  // endpoint, not a different public project service. If there is exactly
+  // one local health route use that; otherwise require an unambiguous policy.
+  const loopback=[...new Set((policy.healthUrls??[]).flatMap(url=>{
+    const canonical=controlledHealthUrl(url);
+    return canonical?.startsWith('http://127.0.0.1:')?[canonical]:[];
+  }))];
+  if(loopback.length!==1)return fail('缺少无歧义的本机版本健康回执','health_url');
+  const value=compileControlledCommand('curl '+loopback[0],policy);
   if(value.kind!=='health')return fail('固定健康地址未配置','health_url');
   return value.url;
 };
@@ -54,7 +62,7 @@ function commandOf(plan:ControlledPlan,policy:ControlledCommandPolicy,timeout:nu
   switch(plan.kind){
     case 'os-version':return {bin:'/usr/bin/uname',args:['-srm']};
     case 'uptime':return {bin:'/usr/bin/uptime',args:['-p']};
-    case 'disk':return {bin:'/bin/df',args:['-Pk','/']};
+    case 'disk':return {bin:'/bin/df',args:['--block-size=1024','--output=size,used,avail,pcent','/']};
     // Never request command, argv, environ, users or filesystem paths.
     case 'processes':return linux?{bin:'/bin/ps',args:['-eo','pid=,ppid=,stat=']}:
       {bin:'/bin/ps',args:['-axo','pid=,ppid=,state=']};
@@ -218,7 +226,7 @@ function project(plan:ControlledPlan,raw:string,policy:ControlledCommandPolicy):
     }
     case 'uptime':return /^up (?:[0-9]+ (?:years?|weeks?|days?|hours?|minutes?)(?:, )?)+$/.test(raw.trim())?{stdout:raw.trim(),valid:true}:{stdout:'',valid:false};
     case 'disk':{
-      const m=/\s(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+\/$/.exec(raw.trim());
+      const m=/(?:^|\n)\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s*$/.exec(raw.trim());
       return m?{stdout:[kv('sizeKiB',m[1]),kv('usedKiB',m[2]),kv('availableKiB',m[3]),kv('usedPercent',m[4])].join('\n'),valid:true}:{stdout:'',valid:false};
     }
     case 'processes':

@@ -27,6 +27,9 @@ test('fixed SSH transport and remote env+timeout, never forward raw commands or 
   const https=controlledSshArgv(compileControlledCommand('curl https://l.maplayer.top/health',linux),linux,target).at(-1)!;
   expect(https).toContain("'/usr/bin/curl' '--disable' '--noproxy' '*' '--proto' '=https' '--proto-redir' '=https'");
   expect(https).toContain("'--no-location' '--max-redirs' '0'");expect(https).not.toContain("'--insecure'");expect(https).not.toContain("'--data'");
+  expect(controlledSshArgv(compileControlledCommand('version',linux),linux,target).at(-1)).toContain("'http://127.0.0.1:39125/healthz'");
+  expect(controlledSshArgv(compileControlledCommand('df -h',linux),linux,target).at(-1)).toContain("'--output=size,used,avail,pcent'");
+
 });
 
 test('missing trusted SSH key metadata fails closed before contacting any remote host',async()=>{
