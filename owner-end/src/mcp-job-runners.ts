@@ -6,15 +6,17 @@
  *
  * v0.13.154：verify_auth 经 ECDH 短效密封交付——私钥只留本进程内存，作业库无明文 ticket。
  */
-import type { Surreal } from 'surrealdb';
+import { RecordId,type Surreal } from 'surrealdb';
 import { CompanyError } from '../../src/core-errors.ts';
 import {
   MCP_CLOUD_DIAGNOSE_JOB,
+  MCP_CLOUD_ASSET_JOB,
   MCP_DEVICE_VERIFY_JOB,
   MCP_VERIFY_AUTH_JOB,
   mcpBoundJobResultAuditSafe,
 } from '../../src/mcp-bound-jobs.ts';
-import type { CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { parseMcpCloudAssetJobInput } from '../../src/mcp-bound-jobs.ts';
+import type { CloudDiagnoseRunner, CloudAssetExecRunner } from '../../src/mcp-cloud-diagnose.ts';
 import { deviceVerifyEvidenceSafe, type DeviceVerifyRunner } from '../../src/mcp-device-verify.ts';
 import { createMcpTicketSealKeypair, isMcpSealedTicket } from '../../src/mcp-ticket-seal.ts';
 import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
@@ -39,28 +41,33 @@ async function runBoundJob(
   command: string,
   input: Record<string, unknown>,
   subject: string,
+  waitOverride?: number,
 ): Promise<{ jobId: string; result: unknown }> {
   const db = await deps.db();
-  const jobId = await enqueueJob(db, {
-    command,
-    input,
-    actorKind: 'agent',
-    actor: `mcp:${subject}`.slice(0, 200),
-  }, deps.now?.());
-  const outcome = await waitForJob(db, jobId, deps.waitMs ?? JOB_WAIT_MS);
-  if (outcome.state === 'pending') {
-    throw new CompanyError('temporarily_unavailable', '执行端未在时限内完成 MCP 绑定作业', true, {
-      need: ['native-runner', command],
-    });
-  }
-  if (outcome.state === 'error') throw jobFailure(outcome);
-  return { jobId, result: outcome.result };
+  try{
+    const jobId = await enqueueJob(db, {
+      command,
+      input,
+      actorKind: 'agent',
+      actor: `mcp:${subject}`.slice(0, 200),
+    }, deps.now?.());
+    const outcome = await waitForJob(db, jobId, deps.waitMs ?? waitOverride ?? JOB_WAIT_MS);
+    if (outcome.state === 'pending') {
+      if(command===MCP_CLOUD_ASSET_JOB)await db.query("UPDATE ONLY $job SET state='error', error='temporarily_unavailable: asset_wait_timeout',finished_at=time::now() WHERE state='queued';",{job:new RecordId('ops_job',jobId)}).catch(()=>undefined);
+      throw new CompanyError('temporarily_unavailable', '执行端未在时限内完成 MCP 绑定作业', true, {
+        need: ['native-runner', command], jobId,
+      });
+    }
+    if (outcome.state === 'error') throw jobFailure(outcome);
+    return { jobId, result: outcome.result };
+  }finally{if(command===MCP_CLOUD_ASSET_JOB)await db.close().catch(()=>undefined);}
 }
 
 /** 构造可注入 McpDeps 的真实执行器（verify_auth / cloud_diagnose / device_verify）。 */
 export function createMcpJobRunners(deps: McpJobRunnerDeps): {
   verifyAuthTicket: VerifyAuthTicketRunner;
   cloudDiagnose: CloudDiagnoseRunner;
+  cloudAssetExec: CloudAssetExecRunner;
   deviceVerify: DeviceVerifyRunner;
 } {
   return {
@@ -142,6 +149,18 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
           summary: row.summary ?? row,
           status: row.status === 'unknown' ? 'unknown' : 'ok',
         };
+      },
+    },
+    cloudAssetExec: {
+      async runAsset(input) {
+        const job=parseMcpCloudAssetJobInput(input);
+        const {jobId,result}=await runBoundJob(deps,MCP_CLOUD_ASSET_JOB,job as unknown as Record<string,unknown>,job.subject,
+          (job.timeoutSec+25)*1000);
+        const row=asRecord(result);
+        if(row.asset!==job.assetId||(row.exitCode!==null&&(typeof row.exitCode!=='number'||!Number.isInteger(row.exitCode)))||
+          typeof row.timedOut!=='boolean'||typeof row.truncated!=='boolean'||typeof row.stdout!=='string'||typeof row.stderr!=='string')
+          throw new CompanyError('upstream_error','asset_result_invalid');
+        return {asset:job.assetId,exitCode:row.exitCode as number|null,timedOut:row.timedOut,stdout:row.stdout,stderr:row.stderr,truncated:row.truncated,jobId};
       },
     },
     // v0.13.157：隔离设备验证。发布源与设备由执行端从 company_meta 重读，VPS 侧只做透传与结果形态校验。

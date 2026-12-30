@@ -4,11 +4,23 @@
  * landscape-report.ts 存库并发老板通知；实机采集在 owner-end 与插件各自的周期循环里。
  */
 import { CompanyError } from './core-errors.ts';
+import { MCP_SCENARIO_SCOPES, type McpScenarioScope } from './mcp-scopes.ts';
 
 export type HostKind = 'vps' | 'mac' | 'cloudflare';
 export type ServiceKind = 'systemd' | 'timer' | 'launchd' | 'paseo-plugin' | 'worker' | 'pages';
 export type ServiceStatus = 'active' | 'review' | 'retire' | 'stale';
 
+/** Optional owner-deployed compute binding on the SAME private host registry.
+ * No request-supplied target or secret file references. SSH uses the registered host
+ * address, the restricted sck-agent account and the executing node's own key policy. */
+export interface LandscapeComputeBinding {
+  assetId: string;
+  label: string;
+  kind: 'ssh' | 'local-runner';
+  projects: string[];
+  scopes: McpScenarioScope[];
+  nodeId: string;
+}
 export interface LandscapeHost {
   id: string;
   kind: HostKind;
@@ -17,6 +29,7 @@ export interface LandscapeHost {
   notes?: string;
   /** 不属于任何登记服务也不算未登记的主机自带单元；支持 * 通配。 */
   baselineUnits: string[];
+  compute?: LandscapeComputeBinding;
 }
 
 export interface LandscapeRepo {
@@ -89,6 +102,36 @@ const oneOf = <T extends string>(value: unknown, options: readonly T[], field: s
   return value as T;
 };
 
+const ASSET_ID = /^[a-z][a-z0-9_-]{0,63}$/;
+const NODE_ID = /^(?:native:)?[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const PROJECT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const ASSET_LABEL = /^[\p{L}\p{N} _-]{1,80}$/u;
+function parseCompute(raw: unknown, kind: HostKind, address: string | undefined): LandscapeComputeBinding | undefined {
+  if (raw === undefined) return undefined;
+  const invalid = ():never => {throw new CompanyError('invalid','landscape: 计算资产绑定无效');};
+  if (!isRecord(raw)||Object.keys(raw).some(key=>!['assetId','label','kind','projects','scopes','nodeId'].includes(key))||
+    typeof raw.assetId!=='string'||!ASSET_ID.test(raw.assetId)||typeof raw.label!=='string'||!ASSET_LABEL.test(raw.label)||
+    typeof raw.nodeId!=='string'||!NODE_ID.test(raw.nodeId))return invalid();
+  if (raw.kind!=='ssh'&&raw.kind!=='local-runner')return invalid();
+  if ((raw.kind==='ssh'&&(kind!=='vps'||!address||!validComputeAddress(address))) ||
+    (raw.kind==='local-runner'&&kind!=='mac'&&kind!=='vps'))return invalid();
+  if(!Array.isArray(raw.projects)||raw.projects.length<1||raw.projects.length>100||
+    raw.projects.some(p=>typeof p!=='string'||!PROJECT_ID.test(p))||new Set(raw.projects).size!==raw.projects.length||
+    !Array.isArray(raw.scopes)||raw.scopes.length<1||raw.scopes.length>3||
+    raw.scopes.some(sc=>!(MCP_SCENARIO_SCOPES as readonly unknown[]).includes(sc))||new Set(raw.scopes).size!==raw.scopes.length)return invalid();
+  return {assetId:raw.assetId,label:raw.label,kind:raw.kind,projects:[...raw.projects] as string[],scopes:[...raw.scopes] as McpScenarioScope[],nodeId:raw.nodeId};
+}
+/** Addresses are read only from the private registry. Still refuse option/URI/userinfo/path
+ * syntax so even a malformed deployment file cannot turn an SSH target into command arguments. */
+export function validComputeAddress(v: string): boolean {
+  if(v.length<1||v.length>253||v.startsWith('-')||/[\s/@\\?#%\[\]]/.test(v))return false;
+  if(v.includes(':')){
+    if(!/^[0-9a-fA-F:]+$/.test(v))return false;
+    try{return new URL('http://['+v+']/').hostname.startsWith('[');}catch{return false;}
+  }
+  return v.split('.').every(part=>/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(part));
+}
+
 /** 解析并校验登记表；结构不合法抛 CompanyError('invalid')。 */
 export function parseLandscape(raw: unknown): Landscape {
   if (!isRecord(raw)) throw new CompanyError('invalid', 'landscape: 根必须是对象');
@@ -103,10 +146,14 @@ export function parseLandscape(raw: unknown): Landscape {
   };
   const hosts: LandscapeHost[] = raw.hosts.map((row, index) => {
     if (!isRecord(row)) throw new CompanyError('invalid', `landscape: hosts[${index}] 不是对象`);
+    const kind=oneOf(row.kind, HOST_KINDS, `hosts[${index}].kind`);
+    const address=optionalText(row.address, `hosts[${index}].address`);
+    const compute=parseCompute(row.compute,kind,address);
     return {
       id: requireText(row.id, `hosts[${index}].id`),
-      kind: oneOf(row.kind, HOST_KINDS, `hosts[${index}].kind`),
-      address: optionalText(row.address, `hosts[${index}].address`),
+      kind,
+      address,
+      ...(compute?{compute}:{}),
       names: row.names === undefined ? undefined : textArray(row.names, `hosts[${index}].names`),
       notes: optionalText(row.notes, `hosts[${index}].notes`),
       baselineUnits: textArray(row.baselineUnits, `hosts[${index}].baselineUnits`),
@@ -127,6 +174,11 @@ export function parseLandscape(raw: unknown): Landscape {
   unique(repos.map(repo => repo.id), 'repos');
   const projects = repos.map(repo => repo.project).filter((project): project is string => project !== undefined);
   unique(projects, 'repo.project');
+  const bindings=hosts.flatMap(host=>host.compute?[host.compute]:[]);
+  unique(bindings.map(binding=>binding.assetId), 'compute.assetId');
+  const activeProjects=new Set(repos.flatMap(repo=>repo.project&&repo.status==='active'?[repo.project]:[]));
+  if(bindings.some(binding=>binding.projects.some(project=>!activeProjects.has(project))))
+    throw new CompanyError('invalid','landscape: 计算资产项目必须已登记为有效仓库项目');
   const hostIds = new Set(hosts.map(host => host.id));
   const repoIds = new Set(repos.map(repo => repo.id));
   const services: LandscapeService[] = raw.services.map((row, index) => {
@@ -166,6 +218,11 @@ export function deploymentLandscape(): Landscape {
 }
 export function optionalDeploymentLandscape(): Landscape | undefined {
   try { return deploymentLandscape(); } catch { return undefined; }
+}
+/** Existing landscape viewers predate compute bindings. Keep their public/legacy shape;
+ * the private compute target is consumed ONLY by the new registry execution path. */
+export function legacyLandscapeView(landscape:Landscape):Landscape {
+  return {...landscape,hosts:landscape.hosts.map(({compute:_,...host})=>host)};
 }
 
 /** 采集器注入的外部命令执行器：本机 execFile 的简化契约，测试用假实现。 */

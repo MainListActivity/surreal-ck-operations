@@ -6,7 +6,7 @@
  * 本模块保持 Worker 依赖图干净：无 node:fs / child_process / broker / origin。
  */
 import { CompanyError } from './core-errors.ts';
-import { CLOUD_DIAGNOSE_ACTIONS, cloudDiagnoseAuditSafe, type CloudDiagnoseAction } from './mcp-cloud-diagnose.ts';
+import { CLOUD_DIAGNOSE_ACTIONS, cloudDiagnoseAuditSafe, boundedCloudAssetTimeout, cloudAssetJobPlan, type CloudDiagnoseAction, type CloudAssetJobRequest } from './mcp-cloud-diagnose.ts';
 import {
   DEVICE_VERIFY_ACTIONS,
   deviceVerifyAuditSafe,
@@ -15,15 +15,17 @@ import {
 import { mcpTicketDeliverySealOf, type McpTicketDeliverySeal } from './mcp-ticket-seal.ts';
 import { SYNTHETIC_ALIAS_PREFIX, verifyAuthTicketAuditSafe } from './mcp-verify-auth-ticket.ts';
 import { ROLES, type Role } from './contracts.ts';
+import { isMcpScenarioScope } from './mcp-scopes.ts';
 
 /** 执行端认领的固定命令名（非 ops_*，不要求员工任务租约）。 */
 export const MCP_VERIFY_AUTH_JOB = 'mcp.verify_auth.issue';
 export const MCP_CLOUD_DIAGNOSE_JOB = 'mcp.cloud_diagnose.run';
+export const MCP_CLOUD_ASSET_JOB = 'mcp.cloud_asset.exec';
 /** v0.13.157：隔离设备验证（下载/安装/启动/synthetic-登录验证/清理）经既有绑定作业通道交给执行端。 */
 export const MCP_DEVICE_VERIFY_JOB = 'mcp.device_verify.run';
 
 export const MCP_BOUND_JOB_COMMANDS = [
-  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB,
+  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB, MCP_CLOUD_ASSET_JOB,
 ] as const;
 export type McpBoundJobCommand = (typeof MCP_BOUND_JOB_COMMANDS)[number];
 
@@ -154,7 +156,7 @@ export function parseMcpCloudDiagnoseJobInput(raw: unknown): McpCloudDiagnoseJob
   const auth = boundAuthOf(row);
   const project = projectIdOf(row.project);
   if (!auth.projects.includes(project)) fail('forbidden', '项目不在作业绑定授权范围内');
-  if (typeof row.action !== 'string' || !(row.action in CLOUD_DIAGNOSE_ACTIONS)) {
+  if (typeof row.action !== 'string' || !Object.hasOwn(CLOUD_DIAGNOSE_ACTIONS,row.action)) {
     fail('invalid', 'action 不在固定诊断名单');
   }
   const action = row.action as CloudDiagnoseAction;
@@ -219,4 +221,23 @@ export function mcpBoundJobResultAuditSafe(command: string, value: unknown): unk
   if (command === MCP_CLOUD_DIAGNOSE_JOB) return cloudDiagnoseAuditSafe(value);
   if (command === MCP_DEVICE_VERIFY_JOB) return deviceVerifyAuditSafe(value);
   return value;
+}
+
+/** Strict v0.13.173 asset job. No caller raw shell, host, arbitrary environment
+ * or credential descriptors may survive parsing; canonical plan is resolved
+ * against the same trusted asset policy again before use. */
+export function parseMcpCloudAssetJobInput(raw:unknown):CloudAssetJobRequest {
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))fail('invalid','asset_job_invalid');
+  const row=raw as Record<string,unknown>;
+  const keys=['subject','projects','roles','expiresAt','sessionId','tenantId','scope','project','assetId','plan','timeoutSec'];
+  if(Object.keys(row).some(k=>!keys.includes(k)))fail('invalid','asset_job_invalid');
+  const auth=boundAuthOf(row),project=projectIdOf(row.project);
+  if(auth.projects.length!==1||auth.projects[0]!==project)fail('forbidden','asset_job_project_denied');
+  const sessionId=subjectOf(row.sessionId),tenantId=subjectOf(row.tenantId);
+  const scope=row.scope;
+  if(typeof scope!=='string'||!isMcpScenarioScope(scope))fail('forbidden','asset_job_scope_denied');
+  if(typeof row.assetId!=='string'||! /^[a-z0-9][a-z0-9_-]{0,63}$/.test(row.assetId))fail('invalid','asset_job_invalid');
+  const timeoutSec=boundedCloudAssetTimeout(row.timeoutSec);
+  const plan=cloudAssetJobPlan(project,row.assetId,scope,row.plan);
+  return {...auth,project,sessionId,tenantId,scope,assetId:row.assetId,plan,timeoutSec};
 }

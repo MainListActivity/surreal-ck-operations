@@ -30,7 +30,7 @@ import { coordinationRecord, type CoordinationGrant } from '../../src/coordinati
 import { isoDateTimeOf } from '../../src/iso-time.ts';
 import {
   MCP_LEGACY_SCOPE, McpScopeError, isMcpScenarioScope, mcpAccessAllows,
-  mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, resolveOnboardedMcpAccess, MCP_SCENARIO_SCOPES, type McpAccess,
+  mcpMetadataUrlOf, mcpResourceForPath, resolveMcpAccess, resolveOnboardedMcpAccess, cloudAgentScopes, MCP_SCENARIO_SCOPES, type McpAccess,
 } from '../../src/mcp-scopes.ts';
 import { queueDotJob, acceptOffer, checkRound, dotEnabled, dotOffer, varsFor, LIVE, ACCEPTED, DOT_DEF, DOT_PROVIDER, DOT_TOOL } from './dot-round.ts';
 import { persistDocsAttemptOrOutcome } from './knowledge/docs-audit-relay.ts';
@@ -54,7 +54,8 @@ import { MCP_OPS_ALLOW } from '../../src/mcp-ops.ts';
 import { issueRepoAccess, repoAccessAuditSafe } from '../../src/github-repo-access.ts';
 import { REPORT_DOCUMENT_GUIDANCE, resolveReportReference } from '../../src/mcp-report-reference.ts';
 import { issueVerifyAuthTicket, verifyAuthTicketAuditSafe, type VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
-import { runCloudDiagnose, cloudDiagnoseAuditSafe, CLOUD_DIAGNOSE_ACTION_NAMES, type CloudDiagnoseRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { runCloudDiagnose, cloudDiagnoseAuditSafe, CLOUD_DIAGNOSE_ACTION_NAMES, CLOUD_ASSET_ACTIONS, runCloudAssetAction, cloudAssetAuditAction, cloudAssetNeedOf, type CloudDiagnoseRunner, type CloudAssetExecRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { listComputeAssets,computeAssetIdsForLandscapeHost,registeredComputeHealth,resolveComputeAsset } from '../../src/cloud/compute-assets.ts';
 import { OAUTH_INCIDENT_ACTION, type OAuthIncidentRunner } from '../../src/mcp-oauth-incident.ts';
 import {
   DEVICE_VERIFY_ACTION_NAMES,
@@ -134,6 +135,7 @@ export interface McpDeps {
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   cloudDiagnose?: CloudDiagnoseRunner;
+  cloudAssetExec?: CloudAssetExecRunner;
   oauthIncident?: OAuthIncidentRunner;
   /**
    * v0.13.157：独立场景 device_verify 的受控隔离设备执行端口。
@@ -194,9 +196,11 @@ function toolErrorNeed(error: CompanyError): string[] | undefined {
 
 function toolError(error: unknown) {
   const need = error instanceof CompanyError ? toolErrorNeed(error) : undefined;
+  const rawJobId=error instanceof CompanyError&&error.code==='temporarily_unavailable'&&isRecord(error.details)?error.details.jobId:undefined;
+  const jobId=typeof rawJobId==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(rawJobId)?rawJobId:undefined;
   const payload = error instanceof CompanyError
     ? { error: { code: error.code, message: clip(redactText(error.message), 200),
-      ...(need ? { need } : {}),
+      ...(need ? { need } : {}),...(jobId?{jobId}:{}),
       ...(error instanceof DocsClientError ? { category: error.category, ...(error.field ? { field: error.field } : {}) } : {}) } }
     : { error: { code: 'internal', message: '工具执行失败' } };
   return {
@@ -446,11 +450,44 @@ async function principalOf(ctx: ToolContext, coordination = false): Promise<McpP
   return principal;
 }
 
+/** Keep the legacy schema for legacy/non-enrolled clients. New fields are
+ * exposed only to a verified two-seat session, not to company.work. */
+const legacyCloudDiagnoseFields={
+  project:z.string().min(1).max(41), action:z.enum([...CLOUD_DIAGNOSE_ACTION_NAMES,OAUTH_INCIDENT_ACTION] as [string,...string[]]),
+  env:z.string().min(1).max(41).optional(),service:z.string().min(1).max(64).optional(),since:z.string().min(2).max(8).optional(),
+  lines:z.number().int().min(1).max(500).optional(),grep:z.string().min(1).max(100).optional(),
+  priority:z.enum(['err','warning','info']).optional(),limit:z.number().int().min(1).max(10).optional(),sha:z.string().length(40).optional(),
+};
+const legacyCloudDiagnoseInput=z.object(legacyCloudDiagnoseFields).strict();
+const cloudDiagnoseInput=z.object({...legacyCloudDiagnoseFields,project:legacyCloudDiagnoseFields.project.optional(),
+  action:z.enum([...CLOUD_DIAGNOSE_ACTION_NAMES,OAUTH_INCIDENT_ACTION,...CLOUD_ASSET_ACTIONS] as [string,...string[]]),
+  asset:z.string().min(1).max(64).optional(),command:z.string().max(4096).optional(),timeoutSec:z.number().int().min(1).max(120).optional()
+}).strict();
+function isCloudAssetAttempt(args:unknown):boolean {
+  return cloudAssetAuditAction(args)!=='invalid'||isRecord(args)&&['asset','command','timeoutSec'].some(k=>Object.hasOwn(args,k));
+}
+function cloudAssetErrorCode(error:unknown):'forbidden'|'invalid'|'not_configured'|'temporarily_unavailable'|'upstream_error' {
+  if(error instanceof CompanyError&&['forbidden','invalid','not_configured','temporarily_unavailable'].includes(error.code))
+    return error.code as 'forbidden'|'invalid'|'not_configured'|'temporarily_unavailable';
+  return 'upstream_error';
+}
+/** Only enum action/outcome and stable authenticated subject survive a rejected request. */
+async function auditCloudAsset(ctx:ToolContext,args:unknown,outcome:'ok'|'denied'|'error',reason:string,approved?:{project:string;asset:string;jobId?:string}){
+  const action=cloudAssetAuditAction(args);
+  // approved is created solely from the validated registry binding or server-generated result.
+  const metadata={action,...(approved??{})};
+  await audit(ctx.db,{actorKind:'agent',actor:`mcp:${ctx.token.sub}`,command:'mcp.cloud_diagnose',args:metadata,outcome,
+    reason:`mcp:asset:${reason}`,summary:`asset ${action} ${reason}`+(approved?` ${approved.project} ${approved.asset}`:'')});
+}
+
 /** 记一条 ops_audit（含被拒），reason 前缀 mcp:；审计失败不盖掉原错误。 */
 async function auditCall(
   ctx: ToolContext,
   entry: { actor: string; task?: string; command: string; args: unknown; outcome: 'ok' | 'denied' | 'error'; reason?: string; result?: unknown },
 ): Promise<void> {
+  if(entry.command==='mcp.cloud_diagnose'&&isCloudAssetAttempt(entry.args)){
+    await auditCloudAsset(ctx,entry.args,entry.outcome,entry.outcome==='ok'?'completed':'rejected');return;
+  }
   const safeArgs = isRecord(entry.args) ? Object.fromEntries(Object.entries(entry.args).filter(([k])=>k !== 'offer' && k !== 'roundHandle')) : {};
   // 含秘密的工具回执只回执调用方；审计剥除 token/ticket 等字段。
   const safeResult = entry.command === 'mcp.repo_access' ? repoAccessAuditSafe(entry.result)
@@ -495,6 +532,11 @@ function guard<T extends Record<string, unknown>>(
       await auditCall(ctx, { actor, task, command: name, args, outcome: 'ok', result: value });
       return toolSuccess(value);
     } catch (error) {
+      if(name==='mcp.cloud_diagnose'&&isCloudAssetAttempt(args)){
+        const code=cloudAssetErrorCode(error);
+        await auditCloudAsset(ctx,args,code==='forbidden'||code==='invalid'?'denied':'error',code).catch(()=>undefined);
+        return toolError(new CompanyError(code,'受控资产诊断未完成：'+code,code==='temporarily_unavailable',error instanceof CompanyError&&code==='temporarily_unavailable'?error.details:code==='not_configured'?{need:cloudAssetNeedOf(error)}:undefined));
+      }
       const reason = error instanceof CompanyError ? error.message : '工具执行失败';
       const refusal = error instanceof McpToolRefusal ? error : undefined;
       await auditCall(ctx, {
@@ -1000,11 +1042,15 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
         const allowedRepos = new Set(repos.map(repo=>repo.id));
         const services = landscape.services.filter(service=>allowedRepos.has(service.repo) &&
           (args.host === undefined || args.host === service.host));
+        const approvedProjects=args.repo===undefined?grant.projects:[...new Set(repos.flatMap(r=>r.project?[r.project]:[]))];
+        const hostAssetIds=typeof args.host==='string'?computeAssetIdsForLandscapeHost(args.host):undefined;
+        const assets=ctx.dualActor?(await listComputeAssets(ctx.db,approvedProjects,ctx.dualActor.scope)).filter(a=>!hostAssetIds||hostAssetIds.includes(a.assetId)):undefined;
         // No shared host inventory, observations, localPath, deployment commands or unrelated project names.
         return {actor:`mcp:${ctx.token.sub}`,value:{scope:{projects:grant.projects},landscape:{
           version:landscape.version,updatedAt:landscape.updatedAt,
           repos:repos.map(repo=>({id:repo.id,github:repo.github,project:repo.project,status:repo.status})),
           services:services.map(service=>({id:service.id,repo:service.repo,kind:service.kind,status:service.status,verified:service.verified})),
+          ...(assets?{assets}:{}),
         },observations:[]}};
       }
       if (candidate.providers.includes('company-coordinator')) throw forbidden('该身份只能使用已授权的协调工具');
@@ -1294,24 +1340,31 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   }));
 
   register('cloud_diagnose', {
-    title: '项目内受控只读云诊断',
-    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），映射既有 ops_origin_status/health/logs/backup_summary、ops_release_diagnose、ops_health。目标节点/服务由服务端项目绑定解析；禁止任意 host/IP/命令/shell/路径/密钥转储。不要求员工任务租约；不放宽原运维授权。缺诊断能力时明确 not_configured。`,
-    inputSchema: z.object({
-      project: z.string().min(1).max(41),
-      action: z.enum([...CLOUD_DIAGNOSE_ACTION_NAMES, OAUTH_INCIDENT_ACTION] as [string, ...string[]]),
-      env: z.string().min(1).max(41).optional(),
-      service: z.string().min(1).max(64).optional(),
-      since: z.string().min(2).max(8).optional(),
-      lines: z.number().int().min(1).max(500).optional(),
-      grep: z.string().min(1).max(100).optional(),
-      priority: z.enum(['err', 'warning', 'info']).optional(),
-      limit: z.number().int().min(1).max(10).optional(),
-      sha: z.string().length(40).optional(),
-    }).strict(),
+    title:'项目内受控云诊断',
+    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），由服务端项目绑定解析目标。禁止密钥转储。${ctx.dualActor?' assets 列出已批准资产（project可省略）；exec 需要 project/asset/command，可用 timeoutSec 1..120。只接受受控语法及已授权公司资产，禁止任意解释器、跨资产外传及读取秘密；缺执行隔离能力即拒绝。':''}`,
+    inputSchema:ctx.dualActor?cloudDiagnoseInput:legacyCloudDiagnoseInput,
   }, guard<Record<string, unknown>>(ctx, 'mcp.cloud_diagnose', async (args) => {
     const principal = await workPrincipalOf(ctx);
     const grant = await workGrantOf(ctx);
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
+    if(isCloudAssetAttempt(args)){
+      const a=ctx.dualActor;
+      if(!a||ctx.access.mode!=='scenario'||ctx.access.scenarioScopes.length!==1||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+        throw forbidden('asset_session_denied');
+      const value=await runCloudAssetAction(args,{subject:a.sub,enabled:principal.enabled&&grant.enabled,
+        projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,tenantId:ctx.deps.cfg.idp.tenantId,
+        scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},{db:ctx.db,exec:ctx.deps.cloudAssetExec,
+        now:(ctx.deps.now?.()??new Date()).getTime(),beforeExec:entry=>auditCloudAsset(ctx,args,'ok','authorized',entry)});
+      const livePrincipal=await workPrincipalOf(ctx),liveGrant=await workGrantOf(ctx);
+      if(!livePrincipal.cloudAgent||livePrincipal.cloudAgent.identity!==a.identity||
+        livePrincipal.cloudAgent.tenantId!==ctx.deps.cfg.idp.tenantId||
+        !cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||!liveGrant||
+        !grant.roles.some(role=>liveGrant.roles.includes(role))||
+        (typeof args.project==='string'?!liveGrant.projects.includes(args.project):!grant.projects.every(p=>liveGrant.projects.includes(p)))||
+        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+        throw forbidden('asset_authorization_changed');
+      return {actor:`mcp:${ctx.token.sub}`,value};
+    }
     if (args.action === OAUTH_INCIDENT_ACTION) {
       if (Object.keys(args).some(k => k !== 'project' && k !== 'action') ||
           ctx.access.mode !== 'scenario' || ctx.access.scenarioScopes.length !== 1 ||
@@ -1323,6 +1376,42 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
         tenantId:ctx.deps.cfg.idp.tenantId,projects:grant.projects,roles:grant.roles,
         scopeIsProductOps:true,enabled:true}, 'sck_company', ctx.deps.now?.() ?? new Date(), ctx.db);
       return { actor: `mcp:${ctx.token.sub}`, value };
+    }
+    if(ctx.dualActor&&args.action==='health'&&args.project==='sck_company'&&(args.env===undefined||args.env==='production')&&
+        Object.keys(args).every(k=>['project','action','env'].includes(k))){
+      const a=ctx.dualActor;
+      if(!grant.enabled||!grant.projects.includes('sck_company')||!grant.roles.length||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+        throw forbidden('asset_health_denied');
+      const observation=await registeredComputeHealth(ctx.db,'sck_company',a.scope);
+      const probes=[];
+      for(const entry of observation.assets.filter(v=>v.assetId==='arm-free-1'||v.assetId==='mac-native')){
+        const bound=resolveComputeAsset('sck_company',entry.assetId,a.scope);
+        if(bound.policy.healthUrls.length!==1){probes.push({asset:entry.assetId,status:'not_configured'});continue;}
+        // The URL and operation are derived exclusively from the registry, not the caller.
+        const params={project:'sck_company',action:'exec',asset:entry.assetId,command:'health',timeoutSec:10};
+        try {
+          const probe=await runCloudAssetAction(params,{subject:a.sub,enabled:true,projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,
+            tenantId:ctx.deps.cfg.idp.tenantId,scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},
+            {db:ctx.db,exec:ctx.deps.cloudAssetExec,now:(ctx.deps.now?.()??new Date()).getTime(),
+              beforeExec:v=>auditCloudAsset(ctx,params,'ok','health_probe_authorized',v)});
+          const result=probe as import('../../src/mcp-cloud-diagnose.ts').CloudAssetExecResult;
+          probes.push({status:result.exitCode===0&&!result.timedOut?'probe_succeeded':'probe_failed',
+            ...result,stdout:clip(redactText(result.stdout),2048),stderr:clip(redactText(result.stderr),512)});
+        } catch(error){
+          const code=cloudAssetErrorCode(error);
+          await auditCloudAsset(ctx,params,code==='forbidden'||code==='invalid'?'denied':'error',code).catch(()=>undefined);
+          probes.push({asset:entry.assetId,status:code,...(cloudAssetNeedOf(error)?{need:cloudAssetNeedOf(error)}:{})});
+        }
+      }
+      const livePrincipal=await workPrincipalOf(ctx),liveGrant=await workGrantOf(ctx);
+      if(!livePrincipal.cloudAgent||livePrincipal.cloudAgent.identity!==a.identity||
+        livePrincipal.cloudAgent.tenantId!==ctx.deps.cfg.idp.tenantId||!cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||
+        !liveGrant?.projects.includes('sck_company')||!grant.roles.some(role=>liveGrant.roles.includes(role))||
+        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))throw forbidden('asset_health_denied');
+      // A recent runner heartbeat is not a successful application probe.
+      return {actor:`mcp:${ctx.token.sub}`,value:{project:'sck_company',env:'production',action:'health',opsTool:'ops_health',
+        status:probes.length&&probes.every(p=>p.status==='probe_succeeded')?'ok':'unknown',
+        summary:{...observation,probes,coverage:'真实资产心跳/观测 + 已登记固定健康探针；未配置或未成功的应用不宣称健康'}}};
     }
     const value = await runCloudDiagnose(args, {
       subject: ctx.token.sub,
@@ -1495,6 +1584,15 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
         // denying a guessed direct call (and never renewing an executor lease).
         return Response.json({jsonrpc:'2.0',id:rpc.id,result:toolError(forbidden('仅协调者可生成和发布日报'))},
           {headers:{'cache-control':'no-store'}});
+      }
+      if(request.method==='POST'&&isRecord(rpc)&&rpc.jsonrpc==='2.0'&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='cloud_diagnose'
+        &&(typeof rpc.id==='string'||typeof rpc.id==='number')&&isCloudAssetAttempt(rpc.params.arguments)){
+        if(!dualActor||!cloudDiagnoseInput.safeParse(rpc.params.arguments).success){
+          const code=dualActor?'invalid':'forbidden';
+          await auditCloudAsset({db,deps,token,nowSeconds,access,dualActor},rpc.params.arguments,'denied',code).catch(()=>undefined);
+          return Response.json({jsonrpc:'2.0',id:rpc.id,result:toolError(new CompanyError(code,'受控资产诊断请求被拒绝'))},
+            {headers:{'cache-control':'no-store'}});
+        }
       }
       if(isRecord(rpc)&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='executor_manage'){
         const args=isRecord(rpc.params.arguments)?rpc.params.arguments:{};

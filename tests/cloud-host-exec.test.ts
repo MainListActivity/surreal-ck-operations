@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hostExec, RUNNER_HOSTS, sshArgs } from '../src/cloud/host-exec.ts';
+import { installLandscapeSource } from '../src/landscape.ts';
 
 const HOST = 'arm-free-1';
 const KEY = '/fake/test-identity-path';
@@ -54,6 +55,18 @@ describe('白名单与 sshArgs', () => {
     expect(args.slice(separator + 1)).toEqual([TARGET, 'uptime; whoami']);
   });
 
+  test('新私有计算资产不扩展旧 raw SSH 命令（含持旧租约的员工）', async () => {
+    installLandscapeSource(()=>({version:1,updatedAt:'fixture',rules:[],
+      hosts:[{id:'synthetic-build',kind:'vps',address:'synthetic-build.fixture.invalid',baselineUnits:[],
+        compute:{assetId:'build-lab',label:'合成构建机',kind:'ssh',projects:['fixture'],scopes:['product.ops'],nodeId:'fixture-runner'}}],
+      repos:[{id:'fixture',github:'fixture/repo',project:'fixture',purpose:'fixture',status:'active'}],
+      services:[{id:'fixture-service',host:'synthetic-build',repo:'fixture',kind:'systemd',unit:'fixture.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true}]}));
+    try{
+      const marker=join(dir,`new-asset-marker-${counter}`),sshBin=fakeSsh(`touch "${marker}"`);
+      await expect(hostExec({host:'build-lab',command:'uptime'},{keyPath:KEY,sshBin})).rejects.toThrow();
+      expect(existsSync(marker)).toBe(false);expect(()=>sshArgs('synthetic-build.fixture.invalid',KEY,'uptime')).toThrow();
+    }finally{installLandscapeSource(undefined);}
+  });
   test('sshArgs 对未知主机抛错', () => {
     expect(() => sshArgs('nope', KEY, 'id')).toThrow();
   });

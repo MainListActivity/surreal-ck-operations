@@ -11,6 +11,8 @@ import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
 import {
   MCP_CLOUD_DIAGNOSE_JOB,
+  MCP_CLOUD_ASSET_JOB,
+  parseMcpCloudAssetJobInput,
   MCP_DEVICE_VERIFY_JOB,
   MCP_VERIFY_AUTH_JOB,
   mcpBoundAuthAlive,
@@ -32,6 +34,13 @@ import {
 } from './mcp-device-verify.ts';
 import type { OpsBroker } from './ops/broker.ts';
 import { clip, redactText } from './ops/redact.ts';
+import { audit } from './command-guard.ts';
+import { mcpAgentSessionAllowed } from './mcp-agent-access.ts';
+import { cloudAgentScopes } from './mcp-scopes.ts';
+import { resolveComputeAsset } from './cloud/compute-assets.ts';
+import { controlledPolicyOf, cloudAssetJobPlan, cloudAssetNeedOf, type CloudAssetJobRequest } from './mcp-cloud-diagnose.ts';
+import type { ControlledCommandPolicy,ControlledPlan } from './cloud/controlled-command.ts';
+
 
 export interface McpBoundExecDeps {
   db: Surreal;
@@ -42,6 +51,14 @@ export interface McpBoundExecDeps {
    */
   device?: DeviceVerifyRunner['run'];
   now?: () => number;
+  assetExec?: {
+    runnerId:string;
+    actor:string;
+    jobId?:string;
+    execute(asset:ReturnType<typeof resolveComputeAsset>,policy:ControlledCommandPolicy,plan:ControlledPlan,timeoutSec:number):Promise<{
+      exitCode:number|null;timedOut:boolean;stdout:string;stderr:string;truncated:boolean;
+    }>;
+  };
 }
 
 function fail(code: 'invalid' | 'forbidden' | 'not_configured' | 'upstream_error', message: string, details?: Record<string, unknown>): never {
@@ -89,6 +106,60 @@ export async function assertMcpBoundStillAuthorized(
   return { role: liveRoles[0]! };
 }
 
+async function assertMcpAssetAuthorized(deps:McpBoundExecDeps,job:CloudAssetJobRequest,now:number){
+  await assertMcpBoundStillAuthorized(deps.db,job,job.project,now);
+  const actor=deps.assetExec;
+  if(!actor||actor.actor!==`mcp:${job.subject}`)fail('forbidden','asset_actor_mismatch');
+  const principal=(await mcpPrincipalsOf(deps.db)).find(p=>p.sub===job.subject);
+  if(!principal?.enabled||!principal.cloudAgent||
+      !['coordinator','executor'].includes(principal.cloudAgent.identity??'')||
+      principal.cloudAgent.tenantId!==job.tenantId||
+      !cloudAgentScopes(principal.cloudAgent).allowedScopes.includes(job.scope)||
+      !await mcpAgentSessionAllowed(deps.db,job.subject,job.sessionId))
+    fail('forbidden','asset_session_denied');
+  const asset=resolveComputeAsset(job.project,job.assetId,job.scope);
+  if(asset.target.nodeId!==actor.runnerId)fail('forbidden','asset_runner_mismatch');
+  return asset;
+}
+
+async function executeMcpAssetJob(input:Record<string,unknown>,deps:McpBoundExecDeps):Promise<unknown>{
+  const actor=deps.assetExec;
+  if(!actor)fail('not_configured','asset_executor_not_configured');
+  let approved:{project:string;asset:string}|undefined;
+  const auditStage=async(outcome:'ok'|'denied'|'error',reason:string)=>{
+    const safeActor=/^mcp:[A-Za-z0-9:_-]{3,190}$/.test(actor.actor)?actor.actor:'mcp:invalid-subject';
+    const jobId=actor.jobId&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(actor.jobId)?actor.jobId:undefined;
+    const metadata={action:'exec',...(approved??{}),...(jobId?{jobId}:{})};
+    await audit(deps.db,{actorKind:'agent',actor:safeActor,command:'mcp.cloud_diagnose',args:metadata,outcome,
+      reason:'mcp:asset:runner:'+reason,summary:'asset exec runner '+reason+(approved?` ${approved.project} ${approved.asset}`:'')});
+  };
+  try{
+    const job=parseMcpCloudAssetJobInput(input);
+    const now=deps.now?.()??Date.now();
+    const expires=Date.parse(job.expiresAt);
+    if(expires>now+150_000||expires<=now+job.timeoutSec*1000)fail('forbidden','asset_job_deadline');
+    const asset=await assertMcpAssetAuthorized(deps,job,now);
+    // Verify canonical argv plan again under the current policy.
+    const plan=cloudAssetJobPlan(job.project,job.assetId,job.scope,job.plan);
+    approved={project:job.project,asset:job.assetId};
+    await auditStage('ok','authorized');
+    // Authority might change during a potentially slow database/audit write.
+    const liveAsset=await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
+    const livePlan=cloudAssetJobPlan(job.project,job.assetId,job.scope,plan);
+    const remaining=Math.floor((expires-(deps.now?.()??Date.now()))/1000);
+    if(remaining<job.timeoutSec)fail('forbidden','asset_job_deadline');
+    const result=await actor.execute(liveAsset,controlledPolicyOf(liveAsset),livePlan,job.timeoutSec);
+    await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
+    await auditStage('ok','completed');
+    return {asset:asset.assetId,...result};
+  }catch(error){
+    const code=error instanceof CompanyError&&['invalid','forbidden','not_configured','upstream_error'].includes(error.code)?error.code:'upstream_error';
+    await auditStage(code==='forbidden'||code==='invalid'?'denied':'error',code).catch(()=>undefined);
+    // Runtime error text or arbitrary command content must never become job/audit output.
+    throw new CompanyError(code as 'invalid'|'forbidden'|'not_configured'|'upstream_error','asset_execution_'+code,false,code==='not_configured'?{need:cloudAssetNeedOf(error)}:undefined);
+  }
+}
+
 /**
  * 执行一个 MCP 绑定作业。调用方（OpsJobRunner）负责写回；本函数不得把票据写入除返回值以外的持久层。
  */
@@ -98,6 +169,7 @@ export async function executeMcpBoundJob(
   deps: McpBoundExecDeps,
 ): Promise<unknown> {
   const now = deps.now?.() ?? Date.now();
+  if(command===MCP_CLOUD_ASSET_JOB)return executeMcpAssetJob(input,deps);
   if (command === MCP_VERIFY_AUTH_JOB) {
     const job = parseMcpVerifyAuthJobInput(input);
     const { role } = await assertMcpBoundStillAuthorized(deps.db, job, job.project, now);

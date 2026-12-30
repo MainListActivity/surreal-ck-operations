@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { RecordId } from 'surrealdb';
+import { CompanyDatabase } from '../src/database.ts';
+import { installNodeHost } from '../src/host-node.ts';
+import { computeAssetIdsForLandscapeHost, legacySshTarget, listComputeAssets, registeredComputeHealth, resolveComputeAsset } from '../src/cloud/compute-assets.ts';
+import { observationRecordId } from '../src/landscape-report.ts';
+import { ownerApi } from '../src/owner-api.ts';
 import { readPrivateLandscape } from '../src/landscape-private-node.ts';
 import { join } from 'node:path';
 import {
-  baselineMatch, compareObservation, declaredUnits, hostOfService, parseLandscape, servicesForProject,
+  baselineMatch, compareObservation, declaredUnits, hostOfService, parseLandscape, servicesForProject, installLandscapeSource, legacyLandscapeView,
   type HostObservation, type Landscape,
 } from '../src/landscape.ts';
 
@@ -132,3 +138,128 @@ describe('通配与查询辅助', () => {
     expect(hostOfService(FIXTURE, 'ghost')).toBeUndefined();
   });
 });
+
+// Synthetic deployment registration only; neither this fixture nor tests ever contact a real host.
+const computeFixture=():Landscape=>({
+  version:1,updatedAt:'2026-01-01',rules:[],
+  hosts:[
+    {id:'vps-data',kind:'vps',address:'129.146.179.37',baselineUnits:[]},
+    {id:'mac-node',kind:'mac',baselineUnits:[]},
+    {id:'build-fixture',kind:'vps',address:'private-build.fixture.invalid',notes:'synthetic secret note',baselineUnits:[],
+      compute:{assetId:'build-lab',label:'隔离构建机',kind:'ssh',nodeId:'fixture-runner',projects:['beta','gamma'],scopes:['product.ops']}},
+    {id:'extra-local',kind:'vps',baselineUnits:[],
+      compute:{assetId:'local-lab',label:'合成 Linux',kind:'local-runner',nodeId:'local-fixture-node',projects:['beta'],scopes:['product.iterate']}},
+    {id:'unregistered-vps',kind:'vps',address:'not-an-asset.fixture.invalid',baselineUnits:[]},
+  ],
+  repos:[
+    {id:'operations',github:'fixture/operations',project:'sck_company',purpose:'fixture',status:'active'},
+    {id:'beta',github:'fixture/beta',project:'beta',purpose:'fixture',status:'active'},
+    {id:'gamma',github:'fixture/gamma',project:'gamma',purpose:'fixture',status:'active'},
+  ],
+  services:[
+    {id:'sck-owner-backend',repo:'operations',host:'vps-data',kind:'systemd',unit:'sck-owner-backend.service',deploy:'synthetic deploy',rollback:'synthetic rollback',status:'active',verified:true},
+    {id:'sck-native',repo:'operations',host:'mac-node',kind:'launchd',unit:'org.surrealck.native.mac-native',deploy:'fixture',rollback:'fixture',status:'active',verified:true},
+    {id:'other-on-shared',repo:'beta',host:'vps-data',kind:'systemd',unit:'beta-private.service',health:'http://127.0.0.1:9999/healthz',deploy:'fixture',rollback:'fixture',status:'active',verified:true},
+    {id:'build-check',repo:'beta',host:'build-fixture',kind:'systemd',unit:'fixture-build.service',health:'http://127.0.0.1:8080/health',deploy:'fixture',rollback:'fixture',status:'review',verified:true},
+  ],
+});
+describe('统一私有计算资产登记',()=>{
+  test('首期资产与旧 landscape host ID 对齐；服务隔离、owner扩展、未知资产和非法项目场景严格拒绝',()=>{
+    installLandscapeSource(computeFixture);
+    try {
+      const a=resolveComputeAsset('sck_company','arm-free-1','company.self_upgrade');
+      expect(a).toMatchObject({assetId:'arm-free-1',hostId:'vps-data',projects:['sck_company'],target:{kind:'ssh',nodeId:'native:mac-native',user:'sck-agent',address:'129.146.179.37'},
+        policy:{platform:'linux',services:['sck-owner-backend.service'],healthUrls:['http://127.0.0.1:39125/healthz']}});
+      expect(a.policy.services).not.toContain('beta-private.service');
+      const mac=resolveComputeAsset('sck_company','mac-native','product.iterate');
+      expect(mac).toMatchObject({hostId:'mac-node',target:{kind:'local-runner',nodeId:'native:mac-native'},policy:{platform:'darwin'}});
+      expect(computeAssetIdsForLandscapeHost('vps-data')).toEqual(['arm-free-1']);
+      expect(computeAssetIdsForLandscapeHost('unregistered-vps')).toEqual([]);
+      const ext=resolveComputeAsset('beta','build-lab','product.ops');
+      expect(ext.policy).toEqual({platform:'linux',services:['fixture-build.service'],healthUrls:['http://127.0.0.1:8080/health']});
+      expect(legacySshTarget('build-lab')).toBeUndefined(); // new assets never gain a raw legacy command
+      expect(legacySshTarget('local-lab')).toBeUndefined();
+      expect(legacySshTarget('arm-free-1')).toEqual({user:'sck-agent',address:'129.146.179.37'});
+      for(const [project,id,scope] of [['beta','arm-free-1','product.iterate'],['sck_company','129.146.179.37','product.iterate'],
+        ['sck_company','vps-data','product.iterate'],['beta','build-lab','product.iterate'],['beta','unregistered-vps','product.ops'],
+        ['unknown','mac-native','product.ops']] as const){
+        expect(()=>resolveComputeAsset(project,id,scope)).toThrowError(expect.objectContaining({code:'forbidden'}));
+      }
+      const old=legacyLandscapeView(parseLandscape(computeFixture()));
+      expect(old.hosts.every(host=>!('compute' in host))).toBe(true);
+      expect(old.services).toEqual(computeFixture().services.map(service=>({...service,listen:undefined,route:undefined,notes:undefined})));
+    } finally{installLandscapeSource(undefined);}
+    expect(()=>resolveComputeAsset('sck_company','arm-free-1','product.iterate')).toThrowError(expect.objectContaining({code:'not_configured'}));
+    expect(legacySshTarget('arm-free-1')).toEqual({user:'sck-agent',address:'129.146.179.37'}); // legacy owner compatibility
+  });
+  test('扩展配置拒绝未知scope、重复ID、未登记项目、外部配置和SSH参数注入，默认不接受地址变更',()=>{
+    const bad=(mutate:(raw:any)=>void)=>{const raw=computeFixture();mutate(raw);expect(()=>parseLandscape(raw)).toThrow();};
+    bad(x=>x.hosts[2].compute.scopes=['company.work']);
+    bad(x=>x.hosts[2].compute.projects=['not_registered']);
+    bad(x=>x.hosts[3].compute.assetId='build-lab');
+    bad(x=>x.hosts[2].compute.keyPath='/synthetic/private');
+    bad(x=>x.hosts[2].address='-oProxyCommand=synthetic');
+    bad(x=>x.hosts[2].address='user@host');
+    bad(x=>x.hosts[2].compute.label='https://synthetic.example/');
+    bad(x=>x.hosts[2].kind='cloudflare');
+    installLandscapeSource(()=>{const fixture=computeFixture();fixture.hosts[0]!.address='other.fixture.invalid';return fixture;});
+    try{expect(()=>resolveComputeAsset('sck_company','arm-free-1','product.iterate')).toThrow();}finally{installLandscapeSource(undefined);}
+  });
+});
+const registryFork=test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1');
+registryFork('计算资产真实公司 fork：精确节点心跳/观测、项目scope隔离、未知与过期状态及最小无秘密投影',async()=>{
+  installNodeHost();installLandscapeSource(computeFixture);
+  const dir=mkdtempSync(join(tmpdir(),'compute-registry-fork-'));
+  const probe=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('fixture')});const port=probe.port!;probe.stop(true);
+  const password='registry-synthetic-fixture-only';
+  const child=Bun.spawn([process.env.SCK_TEST_SURREAL_BIN??join(homedir(),'.surrealdb/surreal'),'start','--bind','127.0.0.1:'+port,'--user','root','--pass',password,'--log','error','rocksdb:'+join(dir,'db')],{stdout:'ignore',stderr:'ignore'});
+  let db:CompanyDatabase|undefined;
+  try{
+    let ready=false;for(let i=0;i<250;i++){try{if((await fetch('http://127.0.0.1:'+port+'/health')).ok){ready=true;break;}}catch{}await Bun.sleep(40);}
+    expect(ready).toBe(true);
+    db=new CompanyDatabase({url:'ws://127.0.0.1:'+port+'/rpc',rootUser:'root',rootPassword:password,namespace:'registry_fixture',database:'main'});
+    await db.connect();await db.db.use({namespace:'registry_fixture',database:'main'});await db.bootstrap();
+    const now=Math.floor(Date.now()/1000),at=new Date(now*1000).toISOString();
+    const nodeId='a0f3bca2-5442-4dab-8528-8a7ce6a9c13f',node=new RecordId('node_release',nodeId),runner='native:mac-native',heartbeat=new RecordId('runner_heartbeat',runner),route=new RecordId('company_meta','telemetry:'+runner),observation=observationRecordId('vps-data');
+    const asset=(rows:Awaited<ReturnType<typeof listComputeAssets>>,id:string)=>rows.find(r=>r.assetId===id);
+    const before=await listComputeAssets(db.db,['sck_company'],'product.iterate');
+    expect(before.map(r=>[r.assetId,r.online,r.status])).toEqual([['arm-free-1',null,'unknown'],['mac-native',null,'unknown']]);
+    await db.db.query('UPSERT ONLY $r CONTENT $body;',{r:node,body:{host:'synthetic hostname',platform:'darwin',seen_at:now,updated_at:now,version:'fixture',sha:'fixture'}});
+    await db.db.query('UPSERT ONLY $r CONTENT $body; UPDATE ONLY $r SET at=<datetime>$at;',{r:heartbeat,at,body:{runner,host:'synthetic hostname',version:'fixture',at:new Date(at)}});
+    await db.db.query('UPSERT ONLY $r CONTENT $body; UPDATE ONLY $r SET at=<datetime>$at;',{r:route,at,body:{kind:'runner_telemetry',runner,node:nodeId,metrics:{synthetic:'private'}}});
+    await db.db.query('UPSERT ONLY $r CONTENT $body;',{r:observation,body:{host:'vps-data',at,source:'owner-cron',units:['private-service'],listen:['secret-config'],caddyRoutes:null,errors:['synthetic raw error']}});
+    await db.db.query('UPSERT ONLY $r CONTENT $body;',{r:new RecordId('node_release','unrelated-runner'),body:{host:'synthetic hostname',platform:'darwin',seen_at:now,updated_at:now}});
+    const online=await listComputeAssets(db.db,['sck_company','beta'],'product.iterate','sck_company');
+    expect(asset(online,'arm-free-1')).toMatchObject({online:true,status:'online',lastObservedAt:at,source:'landscape_observation'});
+    expect(asset(online,'mac-native')).toMatchObject({online:true,status:'online',lastHeartbeatAt:at,source:'runner_heartbeat+node_release'});
+    expect(online.every(r=>r.capabilities.controlledExec==='runtime-verification-required')).toBe(true);
+    const publicJson=JSON.stringify(online);
+    for(const sensitive of ['129.146.179.37','vps-data','mac-node','private-service','secret-config','synthetic raw error','fixture/operations','target','nodeId','synthetic hostname','beta']){
+      expect(publicJson).not.toContain(sensitive);
+    }
+    const legacy=await ownerApi({db,core:{},owner:{},workforce:{},messages:{},opsRepo:'/fixture'} as never,{command:'landscape.get'},'fixture-owner') as {landscape:Landscape};
+    expect(legacy.landscape.hosts.every(host=>!('compute' in host))).toBe(true);
+    expect(JSON.stringify(legacy.landscape)).not.toContain('fixture-runner');
+    const betaOps=await listComputeAssets(db.db,['beta'],'product.ops');
+    expect(betaOps).toHaveLength(1);expect(betaOps[0]).toMatchObject({assetId:'build-lab',projects:['beta'],online:null,status:'unknown'});
+    expect(JSON.stringify(betaOps)).not.toContain('gamma');expect(JSON.stringify(betaOps)).not.toContain('private-build.fixture.invalid');
+    expect((await listComputeAssets(db.db,['beta'],'product.iterate')).map(r=>r.assetId)).toEqual(['local-lab']);
+    installLandscapeSource(()=>{const fixture=computeFixture();fixture.hosts[2]!.compute!.label='ghs_syntheticSecretLikeMarker123';return fixture;});
+    expect((await listComputeAssets(db.db,['beta'],'product.ops'))[0]?.label).toBe('[redacted]');
+    installLandscapeSource(computeFixture);
+    await expect(listComputeAssets(db.db,['beta'],'product.iterate','sck_company')).rejects.toMatchObject({code:'forbidden'});
+    const health=await registeredComputeHealth(db.db,'sck_company','product.iterate');
+    expect(health.status).toBe('observed');expect(health.coverage).toContain('非应用探活');
+    await db.db.query('UPDATE ONLY $r SET at=<datetime>$old;',{r:heartbeat,old:new Date((now-500)*1000).toISOString()});
+    await db.db.query('UPDATE ONLY $r SET at=$old;',{r:observation,old:new Date((now-7200)*1000).toISOString()});
+    const stale=await listComputeAssets(db.db,['sck_company'],'product.iterate');expect(stale.map(r=>[r.online,r.status])).toEqual([[null,'stale'],[null,'stale']]);
+    await db.db.query('UPDATE ONLY $r SET at=<datetime>$future;',{r:heartbeat,future:new Date((now+3600)*1000).toISOString()});
+    await db.db.query('UPDATE ONLY $r SET at=$at,source="plugin";',{r:observation,at});
+    const forged=await listComputeAssets(db.db,['sck_company'],'product.iterate');expect(forged.map(r=>r.status)).toEqual(['unknown','unknown']);
+    await db.db.query('UPDATE ONLY $r SET platform="linux",seen_at=$now;',{r:node,now});
+    await db.db.query('UPDATE ONLY $r SET at=<datetime>$at;',{r:heartbeat,at});
+    await db.db.query('UPDATE ONLY $r SET units="wrong-shape",listen=NULL,caddyRoutes=NULL,source="owner-cron";',{r:observation});
+    const invalid=await listComputeAssets(db.db,['sck_company'],'product.iterate');expect(invalid.map(r=>r.status)).toEqual(['unknown','unknown']);
+    expect((await registeredComputeHealth(db.db,'sck_company','product.iterate')).status).toBe('unknown');
+  }finally{installLandscapeSource(undefined);await db?.close().catch(()=>undefined);child.kill();await child.exited;rmSync(dir,{recursive:true,force:true});}
+},30000);
