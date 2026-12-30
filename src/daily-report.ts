@@ -77,9 +77,21 @@ function windowOf(date:string,timezone:unknown){
   const next=new Date(Date.parse(date+'T00:00:00Z')+86400000).toISOString().slice(0,10), end=first(next);
   return {timezone:fmt.resolvedOptions().timeZone,start:new Date(start).toISOString(),end:new Date(end).toISOString()};
 }
+const DAY_MS=86400000, FUTURE_MS=300000;
+function isoTime(raw:unknown,field:string):string {
+  if(typeof raw!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(raw))return fail(field);
+  day(raw.slice(0,10));
+  const t=Date.parse(raw);if(!Number.isFinite(t)||Number(raw.slice(11,13))>23||Number(raw.slice(14,16))>59||Number(raw.slice(17,19))>59)return fail(field);
+  return new Date(t).toISOString();
+}
+function rollingWindow(end:string){
+  const start=new Date(Date.parse(end)-DAY_MS).toISOString();
+  return {windowStart:start,windowEnd:end,windowHours:24,generatedAt:end};
+}
 const statsShape=Object.fromEntries(keys.map(k=>[k,z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()])) as Record<FactKey,z.ZodOptional<z.ZodNumber>>;
 export const dailyReportInput = z.object({
   action:z.enum(['collect','publish','list','get']), date:z.string().optional(),timezone:z.string().max(100).optional(),
+  asOf:z.string().optional(),windowMode:z.enum(['rolling_24h','calendar_day']).optional(),windowStart:z.string().optional(),windowEnd:z.string().optional(),
   project:z.string().max(128).optional(),title:z.string().max(200).optional(),reportMarkdown:z.string().max(60000).optional(),
   taskIds:z.array(z.string().max(128)).max(100).optional(),stats:z.object(statsShape).strict().optional(),
   requestKey:z.string().max(128).optional(),expectedVersion:z.number().int().nonnegative().optional(),
@@ -110,65 +122,49 @@ const eventPredicate="kind='dual_event' AND "+authPredicate+" AND project IN $pr
 const ownedProjects=(a:Authority,wanted:string[])=>wanted.every(x=>a.projects.includes(x));
 const reminderPredicate="kind='dual_daily_request' AND "+authPredicate+" AND array::len(array::intersect(projects,$projects))=array::len(projects)";
 const BEIJING_ZONE='Asia/Shanghai' as const;
-const CUTOFF_HOUR=21 as const;
 function beijingDay(now:Date):string {
   if(!Number.isFinite(now.getTime()))return fail('clock');
   const p=new Intl.DateTimeFormat('en-CA',{timeZone:BEIJING_ZONE,year:'numeric',month:'2-digit',day:'2-digit',
     calendar:'gregory',numberingSystem:'latn'}).formatToParts(now);
   return ['year','month','day'].map(k=>p.find(x=>x.type===k)?.value).join('-');
 }
-type HintReason='owner_requested'|'yesterday_missed'|'cutoff_reached_unpublished'|'new_activity_since_last_publish'|'up_to_date';
+type HintReason='owner_requested'|'rolling_24h_unpublished'|'new_activity_since_last_publish'|'up_to_date';
 export interface DailyReportHint {
-  due:boolean;date:string;timezone:typeof BEIJING_ZONE;cutoffHour:typeof CUTOFF_HOUR;currentVersion:number;reason:HintReason;
+  due:boolean;date:string;timezone:typeof BEIJING_ZONE;currentVersion:number;reason:HintReason;windowStart:string;windowEnd:string;windowHours:24;
   requestedAt?:string;note?:string;
 }
 interface Reminder {kind:'dual_daily_request';markerId:string;requestId:string;date:string;coordinatorSub:string;tenantId:string;
   scope:McpScenarioScope;projects:string[];requestedAt:string;note?:string;state:'pending'|'fulfilled';
   reportId?:string;fulfilledVersion?:number;fulfilledAt?:string}
 type LatestReport={version:number;updatedAt:string;reportId:string};
-const latestDaily=(day:string)=>`(SELECT version,updatedAt,reportId,<datetime>updatedAt AS published FROM $reports
-    WHERE ${reportPredicate} AND date=${day} ORDER BY published DESC,reportId LIMIT 1)`;
-/** Read-only signal. No report creation or task state write; only facts visible to the
- * current authenticated coordinator. An injected clock is solely for deterministic tests. */
+/** Read-only rolling signal; owner requests always take precedence. */
 export async function dailyReportHint(db:Surreal,actor:DualActor,now=new Date()):Promise<DailyReportHint>{
-  // Existing coordinator queue reads can legitimately have zero granted projects;
-  // they have no visible facts, not an identity failure. Direct publish still denies.
   const a=await authority(db,actor,true);
-  const today=beijingDay(now),yesterday=new Date(Date.parse(today+'T00:00:00Z')-86400000).toISOString().slice(0,10);
-  const current=windowOf(today,BEIJING_ZONE),prior=windowOf(yesterday,BEIJING_ZONE),nowIso=now.toISOString();
-  const cutoff=now.getTime()>=Date.parse(current.start)+CUTOFF_HOUR*3600000;
+  const today=beijingDay(now),window=rollingWindow(now.toISOString());
   const results=await db.query<unknown[]>(`BEGIN;
     LET $requested=(SELECT markerId,requestId,date,requestedAt,note FROM $requests WHERE ${reminderPredicate}
       AND state='pending' ORDER BY date ASC,requestedAt ASC,markerId ASC LIMIT 1);
-    LET $today_report=${latestDaily('$today')};
-    LET $yesterday_report=${latestDaily('$yesterday')};
-    RETURN {request:$requested,
-      requested:${latestDaily('$requested[0].date')},today:$today_report,yesterday:$yesterday_report,
-      todayActivity:(SELECT VALUE taskId FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$start AND <datetime>at <= <datetime>$now LIMIT 1),
-      yesterdayActivity:(SELECT VALUE taskId FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$prior_start AND <datetime>at < <datetime>$start LIMIT 1),
-      newActivity:(SELECT VALUE taskId FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$start AND <datetime>at <= <datetime>$now
-        AND $today_report[0]!=NONE AND <datetime>at > <datetime>$today_report[0].updatedAt
-        AND (action='accept' OR ($cutoff AND action='block')) LIMIT 1)
+    LET $latest=(SELECT version,updatedAt,reportId,<datetime>updatedAt AS published FROM $reports
+      WHERE ${reportPredicate} AND <datetime>updatedAt <= <datetime>$now ORDER BY published DESC,reportId LIMIT 1);
+    LET $dated=(SELECT version,updatedAt,reportId,<datetime>updatedAt AS published FROM $reports
+      WHERE ${reportPredicate} AND date=($requested[0].date ?? $today) AND <datetime>updatedAt <= <datetime>$now ORDER BY published DESC,reportId LIMIT 1);
+    RETURN {request:$requested,latest:$latest,dated:$dated,
+      activity:(SELECT VALUE taskId FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$start AND <datetime>at <= <datetime>$now LIMIT 1),
+      newActivity:(SELECT VALUE taskId FROM $events WHERE ${eventPredicate} AND <datetime>at <= <datetime>$now
+        AND $latest[0]!=NONE AND <datetime>at > <datetime>$latest[0].updatedAt AND action IN ['accept','block'] LIMIT 1)
     };
-    COMMIT;`,{...authVars(a),reports:journalRange,requests:requestRange,events:eventRange,today,yesterday,
-      start:current.start,prior_start:prior.start,now:nowIso,cutoff});
-  const result=findResult<{
-    request:Reminder[];requested:LatestReport[];today:LatestReport[];yesterday:LatestReport[];
-    todayActivity:string[];yesterdayActivity:string[];newActivity:string[]
-  }>(results,'todayActivity');
-  if(!Array.isArray(result.today)||!Array.isArray(result.request))return unavailable();
+    COMMIT;`,{...authVars(a),reports:journalRange,requests:requestRange,events:eventRange,today,start:window.windowStart,now:window.windowEnd});
+  const result=findResult<{request:Reminder[];latest:LatestReport[];dated:LatestReport[];activity:string[];newActivity:string[]}>(results,'activity');
   const refreshed=await authority(db,actor,true);
   if(refreshed.tenantId!==a.tenantId||!ownedProjects(refreshed,a.projects))return denied();
-  const view=(date:string,latest:LatestReport|undefined,reason:HintReason):DailyReportHint=>({
-    due:reason!=='up_to_date',date,timezone:BEIJING_ZONE,cutoffHour:CUTOFF_HOUR,currentVersion:latest?.version??0,reason});
-  const mark=result.request[0],requested=result.requested[0];
-  // The marker is pending until a strictly later, scope-authorized publish transaction
-  // fulfils it. Do not approximate fulfilment from JS millisecond timestamp comparison.
-  if(mark)return {...view(mark.date,requested,'owner_requested'),requestedAt:mark.requestedAt,...(typeof mark.note==='string'?{note:dualDisplayText(mark.note)}:{})};
-  if(result.yesterdayActivity.length&&!result.yesterday.length)return view(yesterday,undefined,'yesterday_missed');
-  if(cutoff&&result.todayActivity.length&&!result.today.length)return view(today,undefined,'cutoff_reached_unpublished');
-  if(result.today.length&&result.newActivity.length)return view(today,result.today[0],'new_activity_since_last_publish');
-  return view(today,result.today[0],'up_to_date');
+  const view=(date:string,reason:HintReason):DailyReportHint=>({
+    due:reason!=='up_to_date',date,timezone:BEIJING_ZONE,currentVersion:result.dated[0]?.version??0,reason,
+    windowStart:window.windowStart,windowEnd:window.windowEnd,windowHours:24});
+  const mark=result.request[0],latest=result.latest[0];
+  if(mark)return {...view(mark.date,'owner_requested'),requestedAt:mark.requestedAt,...(typeof mark.note==='string'?{note:dualDisplayText(mark.note)}:{})};
+  if(result.activity.length&&(!latest||Date.parse(latest.updatedAt)<Date.parse(window.windowStart)))return view(today,'rolling_24h_unpublished');
+  if(result.newActivity.length)return view(today,'new_activity_since_last_publish');
+  return view(today,'up_to_date');
 }
 
 interface TaskSnapshot {taskId:string;title:string;state:string;version:number;project:string;scope:string;tenantId:string;coordinatorSub:string;
@@ -185,15 +181,24 @@ const taskProjection='taskId,title,state,version,project,scope,tenantId,coordina
 const safe=(s:unknown)=>typeof s==='string'?dualDisplayText(s):undefined;
 const shortSub=(s:string)=>s.length>12?s.slice(0,8)+'…'+s.slice(-4):s.slice(0,Math.max(1,Math.floor(s.length/2)))+'…';
 async function collect(db:Surreal,a:Authority,input:Input){
-  exact(input,['action','date','timezone','project']);
-  const date=day(input.date),window=windowOf(date,input.timezone),projects=taskProject(a,optKey(input.project,'project'));
+  exact(input,['action','date','timezone','project','asOf','windowMode']);
+  const now=new Date(),asOf=input.asOf===undefined?now.toISOString():isoTime(input.asOf,'asOf');
+  if(Date.parse(asOf)>now.getTime()+FUTURE_MS)return fail('asOf');
+  const date=input.date===undefined?beijingDay(new Date(asOf)):day(input.date),mode=input.windowMode??'rolling_24h',
+    projects=taskProject(a,optKey(input.project,'project'));
+  if(mode!=='rolling_24h'&&mode!=='calendar_day')return fail('windowMode');
+  const calendar=windowOf(date,input.timezone),rolling=rollingWindow(asOf);
+  const window=mode==='calendar_day'?{...calendar,windowStart:calendar.start,windowEnd:calendar.end,
+    windowHours:(Date.parse(calendar.end)-Date.parse(calendar.start))/3600000,generatedAt:asOf}:
+    {timezone:calendar.timezone,start:rolling.windowStart,end:rolling.windowEnd,...rolling};
+  const endPredicate=mode==='calendar_day'?' < ':' <= ';
   // DB group/count only. One bounded list of tasks with dated events plus a bounded
   // list of current unfinished carryovers; metadata states are CURRENT, not reconstructed.
   const queuedEntered="(stateEnteredAt ?? (SELECT VALUE <datetime>at FROM $events WHERE kind='dual_event' AND taskId=$parent.taskId AND action IN $queuedActions ORDER BY version DESC LIMIT 1)[0])";
   const sql=`BEGIN;
     RETURN {
-      actions:(SELECT action,count() AS n FROM $events WHERE ${eventPredicate} AND at >= $start AND at < $end AND action IN $actions GROUP BY action),
-      touched:(SELECT taskId,count() AS n FROM $events WHERE ${eventPredicate} AND at >= $start AND at < $end GROUP BY taskId ORDER BY taskId LIMIT 51),
+      actions:(SELECT action,count() AS n FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$start AND <datetime>at${endPredicate}<datetime>$end AND action IN $actions GROUP BY action),
+      touched:(SELECT taskId,count() AS n FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$start AND <datetime>at${endPredicate}<datetime>$end GROUP BY taskId ORDER BY taskId LIMIT 51),
       active:(SELECT ${taskProjection} FROM $tasks WHERE ${taskPredicate} AND state!='done' ORDER BY updatedAt DESC,taskId LIMIT 51),
       states:(SELECT state,count() AS n FROM $tasks WHERE ${taskPredicate} GROUP BY state),
       stale:(SELECT count() AS n FROM $tasks WHERE ${taskPredicate} AND state='queued' AND ${queuedEntered} != NONE AND ${queuedEntered} <= time::now()-2h GROUP ALL),
@@ -211,7 +216,7 @@ async function collect(db:Surreal,a:Authority,input:Input){
   const result=selected.length?await db.query<unknown[]>(`
     SELECT taskId,action,at FROM $latest WHERE ${eventPredicate};
     RETURN ((SELECT VALUE principals FROM ONLY $registration) ?? []).filter(|$p| $p.sub IN $subjects AND $p.cloudAgent.tenantId=$tenant).map(|$p| {sub:$p.sub,label:$p.label,identityKey:$p.cloudAgent.identityKey});
-    ${selected.map((_,i)=>`SELECT count() AS n FROM $history${i} WHERE ${eventPredicate} AND action='block' AND at >= $start AND at < $end GROUP ALL;`).join('\n')}
+    ${selected.map((_,i)=>`SELECT count() AS n FROM $history${i} WHERE ${eventPredicate} AND action='block' AND <datetime>at >= <datetime>$start AND <datetime>at${endPredicate}<datetime>$end GROUP ALL;`).join('\n')}
   `,
     {...args,latest,subjects:[...new Set(selected.flatMap(r=>r.executorSub?[r.executorSub]:[]))],
     ...Object.fromEntries(selected.map((r,i)=>['history'+i,range('audit','dual:'+r.taskId)]))}):[[],[]];
@@ -229,8 +234,8 @@ async function collect(db:Surreal,a:Authority,input:Input){
       latestAction:ev?.action,latestAt:ev?.at,blockCount:Number((result[i+2] as {n:number}[]|undefined)?.[0]?.n??0),
       reportId:row.reportId,queuedSeconds:heartbeat?.queuedSeconds,lastHeartbeatAt:heartbeat?.lastHeartbeatAt,progressNote:safe(heartbeat?.progressNote)};
   });
-  return {date,...window,asOf:new Date().toISOString(),stats,stateCounts,staleQueuedUnknown:Number(res.staleUnknown[0]?.n??0),tasks,truncated:res.touched.length>50||res.active.length>50||ordered.size>50,
-    semantics:{actionCounts:'本地日期时间窗内真实事件，按动作计数（report 对应 awaiting_reply、accept 对应 done）',
+  return {date,...window,windowMode:mode,asOf,stats,stateCounts,staleQueuedUnknown:Number(res.staleUnknown[0]?.n??0),tasks,truncated:res.touched.length>50||res.active.length>50||ordered.size>50,
+    semantics:{actionCounts:(mode==='rolling_24h'?'报告生成时间前 24 小时内真实事件统计':'显式本地自然日时间窗内真实事件')+'，按动作计数（report 对应 awaiting_reply、accept 对应 done）',
       currentStates:'任务摘要及状态为查询时真实快照（含当前未结案承接任务），不是历史日末快照',
       staleQueued:'当前 queued 且真实最近进入状态时间（旧任务回查进入队列事件）超过两小时；无法确定进入时间的单列 staleQueuedUnknown',blockCount:'该时间窗内阻塞事件数'}};
 }
@@ -238,7 +243,7 @@ async function collect(db:Surreal,a:Authority,input:Input){
 interface Daily {
   kind:'dual_daily_report';reportId:string;date:string;coordinatorSub:string;tenantId:string;scope:McpScenarioScope;
   project?:string;projects:string[];version:number;title:string;reportMarkdown:string;taskIds:string[];stats:Stats;
-  statsSource?:'coordinator';createdAt:string;updatedAt:string;
+  statsSource?:'coordinator';createdAt:string;updatedAt:string;generatedAt?:string;windowStart?:string;windowEnd?:string;windowHours?:number;
 }
 const headOwned=(a:Authority,row:Daily)=>row.coordinatorSub===a.sub&&row.tenantId===a.tenantId&&row.scope===a.scope&&
   Array.isArray(row.projects)&&ownedProjects(a,row.projects);
@@ -264,16 +269,26 @@ function inputStats(raw:unknown):Stats {
   return out;
 }
 async function publish(db:Surreal,a:Authority,input:Input){
-  exact(input,['action','date','title','reportMarkdown','project','taskIds','stats','requestKey','expectedVersion']);
-  const date=day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');
+  exact(input,['action','date','title','reportMarkdown','project','taskIds','stats','requestKey','expectedVersion','windowStart','windowEnd']);
+  const supplied=input.windowStart!==undefined||input.windowEnd!==undefined;
+  const end=supplied?isoTime(input.windowEnd,'windowEnd'):undefined;
+  const start=supplied?isoTime(input.windowStart,'windowStart'):undefined;
+  if(supplied&&(Date.parse(end!)-Date.parse(start!)!==DAY_MS||Date.parse(end!)>Date.now()+FUTURE_MS))return fail('window');
+  const [stamp]=await db.query<[string]>('RETURN <string>time::now();');
+  if(typeof stamp!=='string'||!Number.isFinite(Date.parse(stamp)))return unavailable();
+  const publicationWindow=rollingWindow(end??new Date(Date.parse(stamp)).toISOString());
+  const date=input.date===undefined?beijingDay(new Date(publicationWindow.windowEnd)):day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');
   const title=prose(input.title,'title',200),reportMarkdown=prose(input.reportMarkdown,'reportMarkdown',60000),stats=inputStats(input.stats);
   if(input.taskIds!==undefined&&(!Array.isArray(input.taskIds)||input.taskIds.length>100))return fail('taskIds');
   const taskIds=[...new Set((input.taskIds as unknown[]|undefined??[]).map(x=>requiredKey(x,'taskIds')))].sort();
   const expected=input.expectedVersion??0;if(typeof expected!=='number'||!Number.isSafeInteger(expected)||expected<0||expected>=9999999999)return fail('expectedVersion');
   const id=sha256Hex(JSON.stringify([date,a.sub,project??null]));
-  const signature=sha256Hex(JSON.stringify([id,expected,title,reportMarkdown,taskIds,stats,project??null]));
+  const signature=sha256Hex(JSON.stringify([input.date===undefined?null:id,expected,title,reportMarkdown,taskIds,stats,project??null,start??null,end??null]));
   const receipt=new RecordId('company_meta','dual:daily:req:'+sha256Hex(JSON.stringify([a.tenantId,a.sub,a.scope,rk])));
-  const current=headRef(id),version=expected+1;
+  const priorReceipt=await db.select<{digest:string;result:{reportId:string};projects:string[]}>(receipt);
+  const oldDigest=input.date!==undefined&&!supplied?sha256Hex(JSON.stringify([id,expected,title,reportMarkdown,taskIds,stats,project??null])):undefined;
+  if(priorReceipt&&priorReceipt.digest!==signature&&priorReceipt.digest!==oldDigest)return conflict();
+  const current=headRef(priorReceipt?.result.reportId??id),version=expected+1;
   const row={kind:'dual_daily_report',reportId:id,date,coordinatorSub:a.sub,tenantId:a.tenantId,scope:a.scope,project,projects:wanted,
     version,title,reportMarkdown,taskIds,stats,...(Object.keys(stats).length?{statsSource:'coordinator'}:{})};
   const ack={reportId:id,date,project,version};
@@ -287,33 +302,33 @@ async function publish(db:Surreal,a:Authority,input:Input){
     LET $prior=SELECT * FROM ONLY $receipt;
     LET $stamp=time::now();
     LET $at=<string>$stamp;
-    LET $result=object::extend($ack,{updatedAt:$at});
+    LET $window_end=$windowEnd;
+    LET $window_start=$windowStart;
+    LET $meta={generatedAt:$window_end,windowStart:$window_start,windowEnd:$window_end,windowHours:24};
+    LET $result=object::extend(object::extend($ack,{updatedAt:$at}),$meta);
     IF $prior!=NONE {
-      IF $prior.digest!=$signature OR $old=NONE {THROW 'daily conflict'};
+      IF ($prior.digest!=$signature AND ($oldDigest=NONE OR $prior.digest!=$oldDigest)) OR $old=NONE {THROW 'daily conflict'};
       IF array::len(array::intersect($prior.projects,$projects))!=array::len($prior.projects) {THROW 'daily forbidden'};
     } ELSE {
       IF ($old.version ?? 0)!=$expected {THROW 'daily conflict'};
-      LET $next=object::extend($row,{createdAt:$old.createdAt ?? $at,updatedAt:$at});
+      LET $next=object::extend(object::extend($row,{createdAt:$old.createdAt ?? $at,updatedAt:$at}),$meta);
       IF $old=NONE { CREATE ONLY $current CONTENT $next; } ELSE { UPDATE ONLY $current CONTENT $next; };
       CREATE ONLY $journal CONTENT object::extend($next,{kind:'dual_daily_revision'});
       CREATE ONLY $receipt CONTENT {kind:'dual_daily_receipt',digest:$signature,result:$result,projects:$wanted};
-      LET $pending=SELECT * FROM ONLY $marker;
-      IF $pending.kind='dual_daily_request' AND $pending.state='pending' AND $pending.coordinatorSub=$sub AND
-        $pending.tenantId=$tenant AND $pending.scope=$scope AND $pending.date=$date AND
-        array::len(array::intersect($pending.projects,$projects))=array::len($pending.projects) AND
-        array::len(array::intersect($pending.projects,$g.projects))=array::len($pending.projects) AND
-        <datetime>$pending.requestedAt < $stamp {
-        UPDATE ONLY $marker SET state='fulfilled', fulfilledAt=$at, reportId=$ack.reportId, fulfilledVersion=$ack.version;
-        LET $fulfilled=type::record('audit','dual-daily-fulfilled:'+$pending.markerId+':'+$pending.requestId);
-        CREATE ONLY $fulfilled CONTENT {kind:'dual_daily_request_event',action:'fulfilled',requestId:$pending.requestId,
-          markerId:$pending.markerId,date:$date,coordinatorSub:$sub,tenantId:$tenant,scope:$scope,
+      LET $pending=SELECT * FROM $requests WHERE ${reminderPredicate} AND state='pending'
+        AND array::len(array::intersect(projects,$g.projects))=array::len(projects) AND <datetime>requestedAt < $stamp;
+      FOR $pending_row IN $pending {
+        UPDATE ONLY $pending_row.id SET state='fulfilled', fulfilledAt=$at, reportId=$ack.reportId, fulfilledVersion=$ack.version;
+        LET $fulfilled=type::record('audit','dual-daily-fulfilled:'+$pending_row.markerId+':'+$pending_row.requestId);
+        CREATE ONLY $fulfilled CONTENT {kind:'dual_daily_request_event',action:'fulfilled',requestId:$pending_row.requestId,
+          markerId:$pending_row.markerId,date:$pending_row.date,coordinatorSub:$sub,tenantId:$tenant,scope:$scope,
           reportId:$ack.reportId,version:$ack.version,at:$at};
       };
     };
     RETURN {dailyReceipt:$prior.result ?? $result};
     COMMIT;`;
-  const vars={...authVars(a),wanted,current,receipt,journal:revRef(id,version),row,expected,signature,taskIds,taskRefs:taskIds.map(taskRef),ack,
-    date,marker:markerRef(date,a)};
+  const vars={...authVars(a),wanted,current,receipt,journal:revRef(id,version),row,expected,signature,oldDigest,taskIds,taskRefs:taskIds.map(taskRef),ack,
+    date,requests:requestRange,windowStart:publicationWindow.windowStart,windowEnd:publicationWindow.windowEnd};
   for(let attempt=0;attempt<2;attempt++){
     try{return findResult<{dailyReceipt:typeof ack & {updatedAt:string}}>(await db.query<unknown[]>(sql,vars),'dailyReceipt').dailyReceipt;}
     catch(e){
@@ -339,7 +354,7 @@ function decode(v:unknown):string[]{
   catch{return fail('after');}
 }
 type ListRow=Omit<Daily,'reportMarkdown'|'taskIds'>&{taskCount:number};
-const listProjection='reportId,date,coordinatorSub,tenantId,scope,project,projects,version,title,stats,statsSource,createdAt,updatedAt,array::len(taskIds) AS taskCount';
+const listProjection='reportId,date,coordinatorSub,tenantId,scope,project,projects,version,title,stats,statsSource,createdAt,updatedAt,generatedAt,windowStart,windowEnd,windowHours,array::len(taskIds) AS taskCount';
 type Name={sub:string;label?:string;identityKey?:string};
 async function namesOf(db:Surreal,rows:readonly {coordinatorSub:string}[]){
   const [p]=await db.query<[Name[]]>(`RETURN ((SELECT VALUE principals FROM ONLY $ref) ?? []).filter(|$p| $p.sub IN $subjects)
@@ -350,7 +365,7 @@ async function namesOf(db:Surreal,rows:readonly {coordinatorSub:string}[]){
 function rowView(row:ListRow,person?:Name){
   return {reportId:row.reportId,date:row.date,coordinatorSub:row.coordinatorSub,coordinatorLabel:safe(person?.label),coordinatorIdentityKey:safe(person?.identityKey),
     project:row.project,version:row.version,title:safe(row.title),stats:inputStats(row.stats),statsSource:row.statsSource,
-    updatedAt:row.updatedAt,taskCount:row.taskCount};
+    updatedAt:row.updatedAt,generatedAt:row.generatedAt,windowStart:row.windowStart,windowEnd:row.windowEnd,windowHours:row.windowHours,taskCount:row.taskCount};
 }
 async function list(db:Surreal,input:Input,a?:Authority){
   exact(input,['action','date','dateFrom','dateTo','project','coordinatorSub','keyword','after','limit']);
@@ -394,7 +409,7 @@ async function get(db:Surreal,input:Input,a?:Authority){
   const sig=sha256Hex(JSON.stringify([id,a?.sub??'',a?.scope??''])).slice(0,16);
   if(input.after!==undefined){const x=decode(input.after);last=Number(x[0]);if(x.length!==2||!Number.isSafeInteger(last)||last<1||x[1]!==sig)return fail('after');}
   const [revisions,tasks]=await db.query<[{version:number;title:string;updatedAt:string}[],{taskId:string;title:string;project:string;state:string;version:number}[]]>(`
-    SELECT version,title,updatedAt FROM $history WHERE kind='dual_daily_revision' AND reportId=$rid
+    SELECT version,title,updatedAt,generatedAt,windowStart,windowEnd,windowHours FROM $history WHERE kind='dual_daily_revision' AND reportId=$rid
       ${a?"AND "+authPredicate+" AND array::len(array::intersect(projects,$projects))=array::len(projects)":''}
       ${last?"AND version<$last":''} ORDER BY version DESC LIMIT $limit;
     SELECT taskId,title,project,state,version FROM $taskRefs WHERE kind='dual_task' AND coordinatorSub=$sub AND tenantId=$tenant AND scope=$scope
