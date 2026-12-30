@@ -44,8 +44,8 @@
 `coordination_progress` 可按 project、includeDone（默认 false）、states（open/queued/claimed/blocked/awaiting_reply/done）、since/until（ISO UTC 或带时区时间戳，匹配任务 updatedAt，含边界）、limit（1..50）、cursor 查询本人授权范围任务。下一页使用 nextCursor 和同一组筛选条件；无需为历史任务解除权限或改写状态。`coordination_task` 仍按 after/limit 分页读取不可变事件。两者补充 queuedSeconds/claimedSeconds、leaseExpiresAt（Unix 秒）、lastHeartbeatAt（ISO 时间）、progressNote、reportId；未知字段不编造。近期节点不含真实租约或会话标识。
 
 仅 coordinator 可调用 `daily_report`，执行者列表中无该工具且直调被拒。协调者自行根据真实事实包产生正文，系统定时器不代写：
-- collect：默认按 asOf（可选 ISO 时间戳，缺省服务器当前时间，最多未来 5 分钟）前 24 小时闭区间采集；date、project 可选。显式 windowMode=calendar_day 才按 date/timezone 统计自然日（兼容旧接口，夏令时可能为 23/25 小时）。默认 date 从窗口终点推导。动作统计与查询时当前状态分别呈现；缺失事实标为未知，不把自报进展当通过验收。stale_queued 指当前排队达到两小时的任务。
-- publish：title、reportMarkdown、requestKey 必填；date、project、taskIds、stats、expectedVersion 可选，windowStart/windowEnd 成对提供时必须是合法 ISO 时间戳、恰好 24 小时、终点最多未来 5 分钟；否则按发布生成时刻自动计算。date 缺省按窗口终点推导；头部及历史版本均保存 generatedAt/windowStart/windowEnd/windowHours。首次省略或用 0；修订必须传当前版本。每次有效修订保留历史。同一次重试使用同一 requestKey，不得在正文带任何登录链接、令牌或密钥。
+- collect：默认按 asOf（可选 ISO 时间戳，缺省服务器当前时间，最多未来 5 分钟）前 24 小时闭区间采集；date、project 可选。显式 windowMode=calendar_day 才按 date/timezone 统计自然日（兼容旧接口，夏令时可能为 23/25 小时）。默认滚动 date 是窗口终点所在的 UTC 日期索引，不影响浏览器显示。动作统计与查询时当前状态分别呈现；缺失事实标为未知，不把自报进展当通过验收。stale_queued 指当前排队达到两小时的任务。
+- publish：title、reportMarkdown、requestKey 必填；date、project、taskIds、stats、expectedVersion 可选，windowStart/windowEnd 成对提供时必须是合法 ISO 时间戳、恰好 24 小时、终点最多未来 5 分钟；否则按发布生成时刻自动计算。date 缺省按窗口终点所在的 UTC 日期推导；头部及历史版本均保存 generatedAt/windowStart/windowEnd/windowHours。首次省略或用 0；修订必须传当前版本。每次有效修订保留历史。同一次重试使用同一 requestKey，不得在正文带任何登录链接、令牌或密钥。
 - list/get：按授权范围回看归档正文与版本，列表按 limit/after 有界翻页。老板端独立日报页只读查询，不替协调者生成或发布日报。
 
 ## 可重复的验收

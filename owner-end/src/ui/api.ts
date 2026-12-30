@@ -167,7 +167,7 @@ export async function readMe(): Promise<{ me: Me } | undefined> {
   return undefined;
 }
 
-/** 退出：纯前端，清空内存与 sessionStorage，不调用服务端。 */
+/** 退出本浏览器的同源老板端会话：清除持久会话及旧标签缓存，不调用服务端。 */
 export async function logout(): Promise<void> {
   signOutLocal();
 }
