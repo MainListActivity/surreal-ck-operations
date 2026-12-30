@@ -60,11 +60,15 @@ const day=(s:unknown):string=>{
   const t=Date.parse(s+'T00:00:00Z');
   if(!Number.isFinite(t)||new Date(t).toISOString().slice(0,10)!==s)return fail('date');return s;
 };
-function windowOf(date:string,timezone:unknown){
+function timezoneFormatter(timezone:unknown){
   if(timezone!==undefined&&(typeof timezone!=='string'||timezone.length>100))return fail('timezone');
   const zone=timezone??'Asia/Shanghai';if(typeof zone!=='string'||!zone||/^[+-]/.test(zone))return fail('timezone');let fmt:Intl.DateTimeFormat;
   try {fmt=new Intl.DateTimeFormat('en-CA',{timeZone:zone as string,year:'numeric',month:'2-digit',day:'2-digit',calendar:'gregory',numberingSystem:'latn'});}
   catch{return fail('timezone');}
+  return fmt;
+}
+function windowOf(date:string,timezone:unknown){
+  const fmt=timezoneFormatter(timezone);
   const dateAt=(t:number)=>{const p=fmt.formatToParts(t);return ['year','month','day'].map(k=>p.find(x=>x.type===k)?.value).join('-');};
   // Locate the first instant of a local calendar date rather than assuming 24 h.
   // DST transitions and non-integral offsets are supported; nonexistent days fail closed.
@@ -187,12 +191,12 @@ async function collect(db:Surreal,a:Authority,input:Input){
   const mode=input.windowMode??'rolling_24h',
     projects=taskProject(a,optKey(input.project,'project'));
   if(mode!=='rolling_24h'&&mode!=='calendar_day')return fail('windowMode');
-  const anchor=dateKey(new Date(asOf));
-  const date=input.date===undefined?(mode==='calendar_day'?dateKey(new Date(asOf),windowOf(anchor,input.timezone).timezone):anchor):day(input.date);
-  const calendar=windowOf(date,input.timezone),rolling=rollingWindow(asOf);
-  const window=mode==='calendar_day'?{...calendar,windowStart:calendar.start,windowEnd:calendar.end,
-    windowHours:(Date.parse(calendar.end)-Date.parse(calendar.start))/3600000,generatedAt:asOf}:
-    {timezone:calendar.timezone,start:rolling.windowStart,end:rolling.windowEnd,...rolling};
+  const timezone=input.timezone===undefined&&mode==='rolling_24h'?'UTC':timezoneFormatter(input.timezone).resolvedOptions().timeZone;
+  const date=input.date===undefined?dateKey(new Date(asOf),mode==='calendar_day'?timezone:'UTC'):day(input.date);
+  const rolling=rollingWindow(asOf);
+  const window=mode==='calendar_day'?(()=>{const calendar=windowOf(date,timezone);return {...calendar,windowStart:calendar.start,windowEnd:calendar.end,
+    windowHours:(Date.parse(calendar.end)-Date.parse(calendar.start))/3600000,generatedAt:asOf};})():
+    {timezone,start:rolling.windowStart,end:rolling.windowEnd,...rolling};
   const endPredicate=mode==='calendar_day'?' < ':' <= ';
   // DB group/count only. One bounded list of tasks with dated events plus a bounded
   // list of current unfinished carryovers; metadata states are CURRENT, not reconstructed.
@@ -270,17 +274,15 @@ function inputStats(raw:unknown):Stats {
   if(Object.keys(raw).some(k=>!keys.includes(k as FactKey)))return fail('stats');
   return out;
 }
-async function publish(db:Surreal,a:Authority,input:Input){
+async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0){
   exact(input,['action','date','title','reportMarkdown','project','taskIds','stats','requestKey','expectedVersion','windowStart','windowEnd']);
   const supplied=input.windowStart!==undefined||input.windowEnd!==undefined;
   const end=supplied?isoTime(input.windowEnd,'windowEnd'):undefined;
   const start=supplied?isoTime(input.windowStart,'windowStart'):undefined;
   if(supplied&&Date.parse(end!)-Date.parse(start!)!==DAY_MS)return fail('window');
-  const [stamp]=await db.query<[string]>('RETURN <string>time::now();');
-  if(typeof stamp!=='string'||!Number.isFinite(Date.parse(stamp)))return unavailable();
-  if(supplied&&Date.parse(end!)>Date.parse(stamp)+FUTURE_MS)return fail('window');
-  const publicationWindow=rollingWindow(end??new Date(Date.parse(stamp)).toISOString());
-  const date=input.date===undefined?dateKey(new Date(publicationWindow.windowEnd)):day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');
+  // Estimate the UTC key locally; the atomic database transaction verifies it against
+  // its actual timestamp. A midnight rollover aborts before any persistent mutation.
+  const date=input.date===undefined?dateKey(new Date(end??Date.now())):day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');
   const title=prose(input.title,'title',200),reportMarkdown=prose(input.reportMarkdown,'reportMarkdown',60000),stats=inputStats(input.stats);
   if(input.taskIds!==undefined&&(!Array.isArray(input.taskIds)||input.taskIds.length>100))return fail('taskIds');
   const taskIds=[...new Set((input.taskIds as unknown[]|undefined??[]).map(x=>requiredKey(x,'taskIds')))].sort();
@@ -305,14 +307,16 @@ async function publish(db:Surreal,a:Authority,input:Input){
     LET $prior=SELECT * FROM ONLY $receipt;
     LET $stamp=time::now();
     LET $at=<string>$stamp;
-    LET $window_end=$windowEnd;
-    LET $window_start=$windowStart;
+    LET $window_end=$windowEnd ?? $at;
+    LET $window_start=$windowStart ?? <string>($stamp-24h);
     LET $meta={generatedAt:$window_end,windowStart:$window_start,windowEnd:$window_end,windowHours:24};
     LET $result=object::extend(object::extend($ack,{updatedAt:$at}),$meta);
     IF $prior!=NONE {
       IF ($prior.digest!=$signature AND ($oldDigest=NONE OR $prior.digest!=$oldDigest)) OR $old=NONE {THROW 'daily conflict'};
       IF array::len(array::intersect($prior.projects,$projects))!=array::len($prior.projects) {THROW 'daily forbidden'};
     } ELSE {
+      IF $windowEnd!=NONE AND <datetime>$windowEnd > $stamp+5m {THROW 'daily invalid window'};
+      IF $deriveDate AND $date!=string::slice($at,0,10) {THROW 'daily date rollover'};
       IF ($old.version ?? 0)!=$expected {THROW 'daily conflict'};
       LET $next=object::extend(object::extend($row,{createdAt:$old.createdAt ?? $at,updatedAt:$at}),$meta);
       IF $old=NONE { CREATE ONLY $current CONTENT $next; } ELSE { UPDATE ONLY $current CONTENT $next; };
@@ -331,12 +335,14 @@ async function publish(db:Surreal,a:Authority,input:Input){
     RETURN {dailyReceipt:$prior.result ?? $result};
     COMMIT;`;
   const vars={...authVars(a),wanted,current,receipt,journal:revRef(id,version),row,expected,signature,oldDigest,taskIds,taskRefs:taskIds.map(taskRef),ack,
-    date,requests:requestRange,windowStart:publicationWindow.windowStart,windowEnd:publicationWindow.windowEnd};
+    date,requests:requestRange,windowStart:start,windowEnd:end,deriveDate:input.date===undefined&&!supplied};
   for(let attempt=0;attempt<2;attempt++){
     try{return findResult<{dailyReceipt:typeof ack & {updatedAt:string}}>(await db.query<unknown[]>(sql,vars),'dailyReceipt').dailyReceipt;}
     catch(e){
       const m=e instanceof Error?e.message:'';
       if(m.includes('daily forbidden'))return denied();
+      if(m.includes('daily invalid window'))return fail('window');
+      if(m.includes('daily date rollover'))return rolloverAttempt<2?publish(db,a,input,rolloverAttempt+1):conflict();
       if(m.includes('daily conflict'))return conflict();
       if(/transaction.*(conflict|retry)|conflict.*transaction|read or write conflict|already exists/i.test(m)){
         if(!attempt)continue;return conflict();

@@ -120,7 +120,7 @@ run('真实公司 fork：当日报真实动作与当前状态、时区夏令时�
  expect(sh.timezone).toBe('Asia/Shanghai');expect(sh.start).toBe('2026-03-07T16:00:00.000Z');
  const rollReq=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{action:'collect',asOf:'2026-03-09T04:00:00.000Z'}});
  expect(rollReq.status).toBe(200);expect(rollReq.body.result.isError).not.toBe(true);const roll=rollReq.body.result.structuredContent;
- expect(roll).toMatchObject({windowStart:'2026-03-08T04:00:00.000Z',windowEnd:'2026-03-09T04:00:00.000Z',windowHours:24,generatedAt:'2026-03-09T04:00:00.000Z',asOf:'2026-03-09T04:00:00.000Z',windowMode:'rolling_24h'});
+ expect(roll).toMatchObject({windowStart:'2026-03-08T04:00:00.000Z',windowEnd:'2026-03-09T04:00:00.000Z',windowHours:24,generatedAt:'2026-03-09T04:00:00.000Z',asOf:'2026-03-09T04:00:00.000Z',windowMode:'rolling_24h',timezone:'UTC'});
  expect(roll.stats).toMatchObject({created:3,dispatched:1,claimed:1,blocked:1,done:1,lease_expired:1});
  expect(roll.semantics.actionCounts).toContain('报告生成时间前 24 小时');
  await expect(d(coordinator,{action:'collect',asOf:new Date(Date.now()+360000).toISOString()})).rejects.toMatchObject({code:'invalid'});
@@ -385,11 +385,39 @@ run('真库：可省略日期、精确窗口元数据、默认窗口日期一致
  expect(listed.reports[0]).toMatchObject({reportId:result.reportId,windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
  const late=new Date(Date.now()+360000);await expect(d(coordinator,{...args,requestKey:'future-window',windowStart:new Date(late.getTime()-86400000).toISOString(),windowEnd:late.toISOString()})).rejects.toMatchObject({code:'invalid'});
  const omitted={action:'publish',title:'默认窗口',reportMarkdown:'无日期无窗口合成报告',requestKey:'window-auto-clock',project:'alpha'};
- const auto=await d(coordinator,omitted);
+ const delayedWrites=new Proxy(company.db,{
+   get(target,prop,receiver){
+     if(prop==='query')return async(sql:string,vars?:Record<string,unknown>)=>{
+       if(sql.includes('LET $window_end='))await Bun.sleep(250);
+       return target.query(sql,vars);
+     };
+     const value=Reflect.get(target,prop,receiver);return typeof value==='function'?value.bind(target):value;
+   },
+ }) as Surreal;
+ const auto=await dailyReport(delayedWrites,coordinator,omitted) as any;
+ expect(auto.updatedAt).toBe(auto.windowEnd);expect(auto.generatedAt).toBe(auto.updatedAt);
  expect(Date.parse(auto.windowEnd)-Date.parse(auto.windowStart)).toBe(86400000);
  expect(auto.generatedAt).toBe(auto.windowEnd);expect(await d(coordinator,omitted)).toEqual(auto);
  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(auto.windowEnd));
  expect(auto.date).toBe(['year','month','day'].map(k=>parts.find(p=>p.type===k)?.value).join('-'));
+ // Simulate the client UTC date crossing midnight in flight without changing the
+ // real DB clock: only the first transaction's estimated date is one day stale.
+ let rolled=0,rolledBack=false;
+ const crossing=new Proxy(company.db,{
+   get(target,prop,receiver){
+     if(prop==='query')return async(sql:string,vars?:Record<string,unknown>)=>{
+       if(sql.includes('LET $window_end=')&&vars?.deriveDate&&rolled++===0){
+         try{return await target.query(sql,{...vars,date:'1900-01-01'});}
+         catch(e){rolledBack=String(e).includes('daily date rollover');throw e;}
+       }
+       return target.query(sql,vars);
+     };
+     const value=Reflect.get(target,prop,receiver);return typeof value==='function'?value.bind(target):value;
+   },
+ }) as Surreal;
+ const crossed=await dailyReport(crossing,coordinator,{action:'publish',title:'跨零点',reportMarkdown:'迟到事务重算',requestKey:'window-midnight'}) as any;
+ expect(rolledBack).toBe(true);expect(rolled).toBe(2);expect(crossed.windowEnd).toBe(crossed.updatedAt);
+ expect(crossed.date).toBe(crossed.windowEnd.slice(0,10));
  const legacy=sha256Hex(JSON.stringify(['2027-05-03',coordinator.sub,null]));
  const old=await d(coordinator,{action:'get',reportId:legacy});expect(old.report.windowStart).toBeUndefined();expect(old.report.windowEnd).toBeUndefined();
 },30000);
