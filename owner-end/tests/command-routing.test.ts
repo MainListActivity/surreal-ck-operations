@@ -10,7 +10,7 @@ import { fakeDb } from './_support.ts';
 
 test('服务端执行清单覆盖 dispatch 里所有读配置或调外部服务的命令组', () => {
   for (const command of [...IDENTITY_COMMANDS, 'guard.list', ...TRANSLATE_COMMANDS,
-    'cf.api', 'mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.session.list', 'mcp.session.revoke', 'message.edit', 'message.edit_rendered', 'message.release', 'message.send']) {
+    'cf.api', 'mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.session.list', 'mcp.session.revoke', 'message.edit', 'message.edit_rendered', 'message.release', 'message.send']) {
     expect(BACKEND_OWNER_COMMANDS.has(command)).toBe(true);
   }
 });

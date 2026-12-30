@@ -168,6 +168,15 @@ run('real fork owner API and local CLI open coordinator task, append owner dialo
  const continued=await cli('mcp.coordination.open',follow);
  expect(continued.code).toBe(0);expect(continued.body.taskId).toBe(taskId);
  const query={coordinatorSub:dualSub,project:'prod',taskId,limit:1};
+ const overview=await cloud('mcp.coordination.list',query);
+ expect(overview.status).toBe(200);expect(overview.body.result.counts).toMatchObject({all:1,open:1});
+ expect(overview.body.result.tasks[0]).toMatchObject({taskId,title:'dual fixture',state:'open',coordinatorSub:dualSub,latestAction:{action:'owner_message'}});
+ expect(JSON.stringify(overview.body)).not.toContain(link);expect(JSON.stringify(overview.body)).not.toContain(follow.message);
+ const localList=await cli('mcp.coordination.list',query);
+ expect(localList.code).toBe(0);expect(localList.body.tasks.map((r:any)=>r.taskId)).toEqual([taskId]);
+ expect((await cloud('mcp.coordination.list',query,'not-owner')).status).toBe(403);
+ const unauth=await fetch(origin+'/api/cmd',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({command:'mcp.coordination.list',input:query})});
+ expect(unauth.status).toBe(401);
  const list=await cloud('mcp.coordination.audit',query);
  expect(list.status).toBe(200);expect(list.body.result.events).toHaveLength(1);
  expect(list.body.result.events[0].message).toBe(one.message);

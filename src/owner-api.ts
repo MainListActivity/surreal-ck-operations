@@ -413,6 +413,7 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.principal.pending': return { pending: await mcpPendingPrincipals(db) };
     case 'mcp.coordination.open':
     case 'mcp.coordination.audit':
+    case 'mcp.coordination.list':
     case 'mcp.agent.onboard':
     case 'mcp.agent.update':
     case 'mcp.agent.audit':
