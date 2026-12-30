@@ -1483,6 +1483,15 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
           await auditExecutorManagementDenial(db,token.sub,dualActor?.identity??'unknown',args,executorManager?'invalid':'forbidden');
       }
     }
+    // This transport is request-scoped and closes after each HTTP request.
+    // Do not advertise a standalone SSE stream which would disconnect empty.
+    // A valid Streamable HTTP client can continue with POST after HTTP 405.
+    // Keep this after authentication, audience, grant and session checks.
+    if (request.method === 'GET') {
+      return new Response(null, {status:405,headers:{
+        'allow':'POST, OPTIONS','cache-control':'no-store',
+      }});
+    }
     const server = buildServer({ db, deps, token, nowSeconds, access, dualActor, executorManager }, access);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
