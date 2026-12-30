@@ -2,12 +2,10 @@
 import { spawn } from 'node:child_process';
 import { redactText } from '../ops/redact.ts';
 
-// 允许的执行主机白名单；不在其中的主机直接拒绝，不调用 ssh。
-export const RUNNER_HOSTS = {
-  'arm-free-1': { user: 'sck-agent', address: '129.146.179.37' },
-} as const;
-
-type RunnerHostName = keyof typeof RUNNER_HOSTS;
+// The old owner-only path retains its exact exported legacy fixture; target resolution
+// shares the private compute registry. It is never the MCP-controlled execution path.
+import { LEGACY_SSH_HOSTS, legacySshTarget } from './compute-assets.ts';
+export const RUNNER_HOSTS = LEGACY_SSH_HOSTS;
 
 const SSH_OPTIONS = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes'];
 const MAX_COMMAND_BYTES = 8192;
@@ -37,9 +35,10 @@ export interface HostExecOptions {
   redact?: (text: string) => string;
 }
 
-function runnerOf(host: string): (typeof RUNNER_HOSTS)[RunnerHostName] {
-  if (!Object.prototype.hasOwnProperty.call(RUNNER_HOSTS, host)) throw new Error('主机不在允许名单内');
-  return RUNNER_HOSTS[host as RunnerHostName];
+function runnerOf(host: string): {user:string;address:string} {
+  const target=legacySshTarget(host);
+  if (!target) throw new Error('主机不在允许名单内');
+  return target;
 }
 
 /** 组装 ssh 参数；远端命令位于 `--` 之后，不会被 ssh 当作选项解析。 */

@@ -31,7 +31,7 @@ import { hostIOOrUndefined } from './host-io.ts';
 import { planMessage, readMessageChains } from './message-chain.ts';
 import type { AgentAction, AgentActivity } from './agent-activity.ts';
 import { redactSecrets } from './ops/redact.ts';
-import { deploymentLandscape } from './landscape.ts';
+import { deploymentLandscape, legacyLandscapeView } from './landscape.ts';
 import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
 import { mcpAgentOwnerCommand, type McpAgentAdminConfig } from './mcp-agent-access.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
@@ -385,7 +385,7 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     // 登记表 + 最近一次实机核对（company_meta:⟨landscape_observed:<hostId>⟩）。host 过滤只看该主机的服务与观测。
     case 'landscape.get': {
       const host = optionalText(input.host);
-      const landscape = deploymentLandscape();
+      const landscape = legacyLandscapeView(deploymentLandscape());
       if (host && !landscape.hosts.some((item) => item.id === host)) {
         throw new CompanyError('invalid', `host invalid: ${host}`);
       }

@@ -86,7 +86,7 @@ function projectIdOf(value: unknown, field = 'project'): string {
 }
 
 function actionOf(value: unknown): CloudDiagnoseAction {
-  if (typeof value !== 'string' || !(value in CLOUD_DIAGNOSE_ACTIONS)) {
+  if (typeof value !== 'string' || !Object.hasOwn(CLOUD_DIAGNOSE_ACTIONS, value)) {
     fail('invalid', `action 必须是 ${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}`);
   }
   return value as CloudDiagnoseAction;
@@ -267,4 +267,99 @@ export function cloudDiagnoseAuditSafe(value: unknown): unknown {
   }
   if (row.summary !== undefined) row.summary = cloudDiagnoseSummaryOf(row.summary);
   return row;
+}
+
+/** Asset execution is separate from legacy diagnostics; only a verified two-seat
+ * OAuth session may enter it. No caller-provided command reaches persistence. */
+import type { Surreal } from 'surrealdb';
+import type { McpScenarioScope } from './mcp-scopes.ts';
+import { listComputeAssets,resolveComputeAsset } from './cloud/compute-assets.ts';
+import { compileControlledCommand,validateControlledPlan,type ControlledCommandPolicy,type ControlledPlan } from './cloud/controlled-command.ts';
+
+export const CLOUD_ASSET_ACTIONS=['assets','exec'] as const;
+export type CloudAssetAction=typeof CLOUD_ASSET_ACTIONS[number];
+export interface CloudAssetAuth extends CloudDiagnoseContext {
+  sessionId:string;
+  tenantId:string;
+  scope:McpScenarioScope;
+  tokenExpiresAt:number; // ms
+}
+export interface CloudAssetJobRequest {
+  subject:string;
+  projects:readonly string[];
+  roles:readonly string[];
+  expiresAt:string;
+  sessionId:string;
+  tenantId:string;
+  scope:McpScenarioScope;
+  project:string;
+  assetId:string;
+  plan:ControlledPlan;
+  timeoutSec:number;
+}
+export interface CloudAssetExecResult {
+  asset:string;exitCode:number|null;timedOut:boolean;stdout:string;stderr:string;truncated:boolean;jobId:string;
+}
+export interface CloudAssetExecRunner {
+  runAsset(input:CloudAssetJobRequest):Promise<CloudAssetExecResult>;
+}
+
+export function controlledPolicyOf(asset: ReturnType<typeof resolveComputeAsset>): ControlledCommandPolicy {
+  return asset.policy;
+}
+export function boundedCloudAssetTimeout(value:unknown):number {
+  if(value===undefined)return 30;
+  if(typeof value!=='number'||!Number.isInteger(value)||value<1||value>120)
+    throw new CompanyError('invalid','asset_timeout_invalid');
+  return value;
+}
+export function cloudAssetJobPlan(project:string,assetId:string,scope:McpScenarioScope,plan:unknown):ControlledPlan {
+  // Re-resolve trusted target and policy (no queued IP, paths or untrusted shell).
+  const asset=resolveComputeAsset(project,assetId,scope);
+  return validateControlledPlan(plan,controlledPolicyOf(asset));
+}
+export function cloudAssetAuditAction(args:unknown):'assets'|'exec'|'invalid' {
+  const action=args&&typeof args==='object'&&!Array.isArray(args)?(args as {action?:unknown}).action:undefined;
+  return action==='assets'||action==='exec'?action:'invalid';
+}
+export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAssetAuth,deps:{
+  db:Surreal;exec?:CloudAssetExecRunner;now?:number;
+  /** Durable allow audit must succeed before any job is created. */
+  beforeExec:(entry:{project:string;asset:string})=>Promise<void>;
+}):Promise<unknown>{
+  if(!ctx.enabled||!ctx.roles.length||!ctx.sessionId)throw new CompanyError('forbidden','asset_authorization_denied');
+  const action=raw.action;
+  if(action==='assets'){
+    if(Object.keys(raw).some(k=>!['project','action'].includes(k)))throw new CompanyError('invalid','asset_arguments_invalid');
+    const project=raw.project===undefined?undefined:projectIdOf(raw.project);
+    if(project&&!ctx.projects.includes(project))throw new CompanyError('forbidden','asset_project_denied');
+    return {assets:await listComputeAssets(deps.db,ctx.projects,ctx.scope,project)};
+  }
+  if(action!=='exec'||Object.keys(raw).some(k=>!['project','action','asset','command','timeoutSec'].includes(k)))
+    throw new CompanyError('invalid','asset_arguments_invalid');
+  const project=projectIdOf(raw.project);
+  if(!ctx.projects.includes(project))throw new CompanyError('forbidden','asset_project_denied');
+  if(typeof raw.asset!=='string'||! /^[a-z0-9][a-z0-9_-]{0,63}$/.test(raw.asset))throw new CompanyError('invalid','asset_id_invalid');
+  const asset=resolveComputeAsset(project,raw.asset,ctx.scope);
+  const timeoutSec=boundedCloudAssetTimeout(raw.timeoutSec);
+  // Length check is UTF-8, never character count. Compiler must produce a canonical plan, not shell text.
+  if(typeof raw.command!=='string'||!raw.command.trim()||new TextEncoder().encode(raw.command).length>4096||raw.command.includes('\0'))
+    throw new CompanyError('invalid','asset_command_invalid');
+  const plan=compileControlledCommand(raw.command,controlledPolicyOf(asset));
+  if(!deps.exec)throw new CompanyError('not_configured','asset_execution_not_configured');
+  const now=deps.now??Date.now(),expiresAt=Math.min(ctx.tokenExpiresAt,now+(timeoutSec+20)*1000);
+  if(expiresAt<=now+(timeoutSec+1)*1000)throw new CompanyError('forbidden','asset_authorization_expires');
+  await deps.beforeExec({project,asset:asset.assetId});
+  return deps.exec.runAsset({subject:ctx.subject,projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
+    tenantId:ctx.tenantId,scope:ctx.scope,expiresAt:new Date(expiresAt).toISOString(),project,assetId:asset.assetId,plan,timeoutSec});
+}
+
+/** Diagnostics can expose only enumerated capability prerequisites, never
+ * paths or upstream exception messages. */
+export function cloudAssetNeedOf(error:unknown):string[]|undefined {
+  const e=error as {details?:{need?:unknown}}|null|undefined;
+  if(!Array.isArray(e?.details?.need))return undefined;
+  const known=new Set(['ssh_trust','restricted_identity','release_metadata','health_url','os_platform','fixed_program']);
+  const needs=[...new Set(e.details.need.filter((v):v is string=>typeof v==='string'&&known.has(v)))];
+  return needs.length?needs:undefined;
 }

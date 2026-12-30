@@ -1,0 +1,183 @@
+/** Worker-safe compute view of the owner-deployed landscape. A host's workload/service
+ * inventory alone is NOT an authorization to execute on it; only explicit bindings or
+ * the two known sck_company migration bindings are eligible. Never accept target fields
+ * from an MCP caller. */
+import { RecordId, type Surreal } from 'surrealdb';
+import { CompanyError } from '../core-errors.ts';
+import { deploymentLandscape, validComputeAddress, type Landscape, type LandscapeHost, type LandscapeComputeBinding } from '../landscape.ts';
+import { observationRecordId } from '../landscape-report.ts';
+import { MCP_SCENARIO_SCOPES, isMcpScenarioScope, type McpScenarioScope } from '../mcp-scopes.ts';
+import { isoDateTimeOf } from '../iso-time.ts';
+import { dualDisplayText } from '../dual-display-text.ts';
+import { clip } from '../ops/redact.ts';
+import { controlledHealthUrl } from './controlled-command.ts';
+
+export type ComputeTarget = {kind:'ssh';nodeId:string;user:'sck-agent';address:string} | {kind:'local-runner';nodeId:string};
+export interface ComputePolicy {platform:'linux'|'darwin';services:string[];healthUrls:string[]}
+export interface ComputeAsset {
+  assetId:string; label:string; hostId:string; kind:'ssh'|'local-runner';
+  projects:string[]; scopes:McpScenarioScope[]; target:ComputeTarget;
+  policy:ComputePolicy;
+}
+type RegisteredAsset=Omit<ComputeAsset,'policy'>&{platform:ComputePolicy['platform']};
+export interface PublicComputeAsset {
+  assetId:string;label:string;kind:'ssh'|'local-runner';projects:string[];
+  /** True means a recent real heartbeat (runner) or successful observation (VPS).
+   * Stale/missing evidence is NOT proof that the system is powered off. */
+  online:boolean|null;
+  status:'online'|'stale'|'unknown';
+  lastHeartbeatAt?:string;lastObservedAt?:string;
+  source?:'runner_heartbeat+node_release'|'runner_heartbeat'|'landscape_observation';
+  capabilities:{controlledExec:'runtime-verification-required'};
+}
+
+/** Historical owner-only SSH compatibility is explicit and independent of MCP grants.
+ * The MCP registry NEVER falls back to these addresses absent an actual landscape bind. */
+export const LEGACY_SSH_HOSTS = Object.freeze({
+  'arm-free-1': Object.freeze({user:'sck-agent',address:'129.146.179.37'}),
+} as const);
+const legacyAddress=LEGACY_SSH_HOSTS['arm-free-1'].address;
+const migrationHosts={
+  'arm-free-1':new Set(['arm-free-1','vps-data']),
+  'mac-native':new Set(['mac-native','mac-node']),
+};
+const forbidden=():never=>{throw new CompanyError('forbidden','资产不在当前项目与场景授权内');};
+const missing=():never=>{throw new CompanyError('not_configured','计算资产登记不可用');};
+const scopeList=(scopes:readonly McpScenarioScope[])=>[...scopes];
+const boundServices=(landscape:Landscape,host:string,project:string)=>{
+  const ids=new Set(landscape.repos.flatMap(r=>r.project===project&&r.status==='active'?[r.id]:[]));
+  return landscape.services.filter(s=>s.host===host&&ids.has(s.repo)&&(s.status==='active'||s.status==='review'));
+};
+function migrateBinding(landscape:Landscape,host:LandscapeHost):LandscapeComputeBinding|undefined {
+  if(!boundServices(landscape,host.id,'sck_company').length)return undefined;
+  if(migrationHosts['arm-free-1'].has(host.id)&&host.kind==='vps'&&(host.address===undefined||host.address===legacyAddress))
+    return {assetId:'arm-free-1',label:'公司 VPS',kind:'ssh',nodeId:'mac-native',projects:['sck_company'],scopes:scopeList(MCP_SCENARIO_SCOPES)};
+  if(migrationHosts['mac-native'].has(host.id)&&host.kind==='mac')
+    return {assetId:'mac-native',label:'公司 Mac',kind:'local-runner',nodeId:'mac-native',projects:['sck_company'],scopes:scopeList(MCP_SCENARIO_SCOPES)};
+}
+/** Build solely from a parsed private landscape. IDs of the two old well-known assets
+ * cannot be repointed to another registered host accidentally. Duplicate aliases fail closed. */
+function registeredAssets(landscape:Landscape):RegisteredAsset[] {
+  const result:RegisteredAsset[]=[];
+  for(const host of landscape.hosts){
+    const binding=host.compute??migrateBinding(landscape,host);
+    if(!binding)continue;
+    if(binding.assetId==='arm-free-1'&&(!migrationHosts['arm-free-1'].has(host.id)||binding.kind!=='ssh'))return missing();
+    if(binding.assetId==='mac-native'&&(!migrationHosts['mac-native'].has(host.id)||binding.kind!=='local-runner'))return missing();
+    if(result.some(a=>a.assetId===binding.assetId))return missing();
+    const address=host.address??(!host.compute&&binding.assetId==='arm-free-1'?legacyAddress:undefined);
+    // ops_job routing uses the runner's canonical durable identity (native:<hostId>),
+    // NOT its unrelated installation UUID in node_release.
+    const nodeId=binding.nodeId.startsWith('native:')?binding.nodeId:'native:'+binding.nodeId;
+    const target:ComputeTarget=binding.kind==='ssh'
+      ? address&&validComputeAddress(address)?{kind:'ssh',nodeId,user:'sck-agent',address}:missing()
+      : {kind:'local-runner',nodeId};
+    result.push({assetId:binding.assetId,label:binding.label,hostId:host.id,kind:binding.kind,projects:[...binding.projects],
+      scopes:[...binding.scopes],target,platform:host.kind==='mac'?'darwin':'linux'});
+  }
+  return result.sort((a,b)=>a.assetId.localeCompare(b.assetId));
+}
+function policyFor(landscape:Landscape,asset:RegisteredAsset,project:string):ComputePolicy {
+  const rows=boundServices(landscape,asset.hostId,project).filter(s=>asset.platform==='linux'
+    ? s.kind==='systemd'||s.kind==='timer' : s.kind==='launchd'||s.kind==='paseo-plugin');
+  const services=rows.map(s=>s.unit).filter(unit=>/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/.test(unit));
+  const healthUrls=rows.flatMap(s=>{const url=controlledHealthUrl(s.health);return url?[url]:[];});
+  // The backend's /healthz and port are declared in owner-end/src/server.ts.
+  // Do not infer availability for arbitrary host listeners or other projects.
+  if(project==='sck_company'&&asset.assetId==='arm-free-1'&&rows.some(s=>s.id==='sck-owner-backend'))
+    healthUrls.push('http://127.0.0.1:39125/healthz');
+  return {platform:asset.platform,services:[...new Set(services)].sort(),healthUrls:[...new Set(healthUrls)].sort()};
+}
+export function resolveComputeAsset(project:string,assetId:string,scope:McpScenarioScope):ComputeAsset {
+  if(typeof project!=='string'||typeof assetId!=='string'||!isMcpScenarioScope(scope))return forbidden();
+  const landscape=deploymentLandscape(),asset=registeredAssets(landscape).find(a=>a.assetId===assetId);
+  if(!asset||!asset.projects.includes(project)||!asset.scopes.includes(scope))return forbidden();
+  const {platform:_,...value}=asset;
+  return {...value,policy:policyFor(landscape,asset,project)};
+}
+export function computeAssetIdsForLandscapeHost(hostId:string):string[] {
+  return registeredAssets(deploymentLandscape()).filter(a=>a.hostId===hostId||a.assetId===hostId).map(a=>a.assetId);
+}
+/** Compatibility path for the original raw host.exec. Preserve its historical exact
+ * target only; adding an owner-deployed compute asset never promotes it to the less
+ * restricted legacy command. Every new asset is reachable solely via scoped plans. */
+export function legacySshTarget(host:string):{user:string;address:string}|undefined {
+  if(Object.prototype.hasOwnProperty.call(LEGACY_SSH_HOSTS,host))return LEGACY_SSH_HOSTS[host as keyof typeof LEGACY_SSH_HOSTS];
+}
+const validSeen=(value:unknown,now:number):number|undefined=>{
+  const ms=typeof value==='number'&&Number.isFinite(value)&&Number.isSafeInteger(value)?value*1000:Date.parse(isoDateTimeOf(value));
+  if(!Number.isFinite(ms)||ms<0||ms>now+30000||ms>8640000000000000)return undefined;
+  return ms;
+};
+type NodeRow={id:RecordId;platform?:string;seen_at?:number};
+type BeatRow={id:RecordId;runner?:string;at?:unknown};
+type RouteTelemetry={id:RecordId;runner?:string;node?:string;at?:unknown};
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+type ObservationRow={id:RecordId;host?:string;at?:unknown;source?:string;units?:unknown;listen?:unknown;caddyRoutes?:unknown};
+/** No addresses, private paths, source documents, other-project names or even internal
+ * routing node ids are displayed. A sampled liveness signal is distinct from proof of
+ * OS execution isolation: that is checked just-in-time at the runner. */
+export async function listComputeAssets(db:Surreal,projects:readonly string[],scope:McpScenarioScope,filterProject?:string):Promise<PublicComputeAsset[]> {
+  if(!isMcpScenarioScope(scope)||!Array.isArray(projects)||projects.some(p=>typeof p!=='string')||
+    (filterProject!==undefined&&!projects.includes(filterProject)))return forbidden();
+  const allowed=new Set(filterProject?[filterProject]:projects);
+  if(!allowed.size)return [];
+  const assets=registeredAssets(deploymentLandscape()).filter(a=>a.scopes.includes(scope)&&a.projects.some(p=>allowed.has(p)));
+  if(!assets.length)return [];
+  const local=assets.filter(a=>a.target.kind==='local-runner');
+  const ssh=assets.filter(a=>a.target.kind==='ssh');
+  // Exact registry-derived records only; no full heartbeat/observations table query.
+  // Keep the observation payload out of memory except booleans proving successful sampling.
+  let beats:BeatRow[]=[],routes:RouteTelemetry[]=[],nodeRows:NodeRow[]=[],obsRows:ObservationRow[]=[];
+  try {
+    [beats,routes]=await db.query<[BeatRow[],RouteTelemetry[]]>(`
+      SELECT id,runner,at FROM $beats;
+      SELECT id,runner,node,at FROM $routes WHERE kind='runner_telemetry';
+    `,{beats:local.map(a=>new RecordId('runner_heartbeat',a.target.nodeId)),
+        routes:local.map(a=>new RecordId('company_meta','telemetry:'+a.target.nodeId))});
+    // A runner's beat publishes its stable route ID. Its independently persisted
+    // telemetry links to the installation UUID that actually stores the OS platform.
+    const approvedRoutes=routes.filter(r=>typeof r.runner==='string'&&typeof r.node==='string'&&UUID.test(r.node)&&
+      String(r.id.id)==='telemetry:'+r.runner&&local.some(a=>a.target.nodeId===r.runner));
+    const records=[...new Set(approvedRoutes.map(r=>r.node!))].map(node=>new RecordId('node_release',node));
+    if(records.length)[nodeRows]=await db.query<[NodeRow[]]>('SELECT id,platform,seen_at FROM $nodes;',{nodes:records});
+    routes=approvedRoutes;
+  }catch{/* unconfirmed runner platform is unknown; do not invent */}
+  try {
+    [obsRows]=await db.query<[ObservationRow[]]>(`
+      SELECT id,host,at,source,type::is_array(units) AS units,type::is_array(listen) AS listen,type::is_array(caddyRoutes) AS caddyRoutes FROM $observations;
+    `,{observations:ssh.map(a=>observationRecordId(a.hostId))});
+  }catch{/* unavailable sampling is unknown */}
+  const beatOf=new Map(beats.map(r=>[String(r.id.id),r])),routeOf=new Map(routes.map(r=>[String(r.id.id),r])),
+    nodeOf=new Map(nodeRows.map(r=>[String(r.id.id),r])),obs=new Map(obsRows.map(r=>[String(r.id.id),r]));
+  const now=Date.now();
+  return assets.map(a=>{
+    const base={assetId:a.assetId,label:clip(dualDisplayText(a.label),80),kind:a.kind,projects:a.projects.filter(p=>allowed.has(p)),
+      capabilities:{controlledExec:'runtime-verification-required' as const}};
+    if(a.kind==='local-runner'){
+      const row=beatOf.get(a.target.nodeId),route=routeOf.get('telemetry:'+a.target.nodeId);
+      const seen=row?.runner===a.target.nodeId?validSeen(row.at,now):undefined;
+      if(seen===undefined)return {...base,online:null,status:'unknown'};
+      const linked=route?.runner===a.target.nodeId&&route.node?nodeOf.get(route.node):undefined;
+      const routeSeen=validSeen(route?.at,now),nodeSeen=validSeen(linked?.seen_at,now);
+      const confirmed=linked?.platform===a.platform&&routeSeen!==undefined&&nodeSeen!==undefined&&
+        Math.abs(routeSeen-seen)<=180000&&Math.abs(nodeSeen-seen)<=180000;
+      return {...base,online:confirmed&&now-seen<=180000?true:null,
+        status:now-seen>180000?'stale':confirmed?'online':'unknown',
+        source:confirmed?'runner_heartbeat+node_release':'runner_heartbeat',lastHeartbeatAt:new Date(seen).toISOString()};
+    }
+    const row=obs.get(String(observationRecordId(a.hostId).id)),seen=row?.host===a.hostId&&row.source==='owner-cron'?validSeen(row.at,now):undefined;
+    if(seen===undefined)return {...base,online:null,status:'unknown'};
+    const sampled=row?.units===true||row?.listen===true||row?.caddyRoutes===true;
+    return {...base,online:sampled&&now-seen<=65*60000?true:null,status:sampled?(now-seen<=65*60000?'online':'stale'):'unknown',
+      source:'landscape_observation',lastObservedAt:new Date(seen).toISOString()};
+  });
+}
+/** Existing built-in project health fallback when no separate JSON health URL is registered:
+ * this reports observed computing liveness, explicitly NOT application-level service health. */
+export async function registeredComputeHealth(db:Surreal,project:string,scope:McpScenarioScope){
+  const assets=await listComputeAssets(db,[project],scope,project);
+  if(!assets.length)return missing();
+  return {status:assets.every(a=>a.online===true)?'observed':'unknown',project,source:'registered-compute-observation',
+    coverage:'计算资产最近真实采样/心跳；非应用探活，不证明SSH或执行隔离已就绪',assets};
+}

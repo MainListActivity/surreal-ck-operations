@@ -417,7 +417,20 @@ export function company(): Promise<Company> {
       // v0.13.153：MCP 绑定作业由 OpsBroker.mcpBoundCall 承接，不伪造员工租约。
       mcpBound: async job => {
         const { executeMcpBoundJob } = await import("../mcp-bound-exec.ts");
-        return executeMcpBoundJob(job.command, job.input, { db: db.db, ops });
+        const runtime=runtimeOptions?.release;
+        return executeMcpBoundJob(job.command, job.input, { db: db.db, ops,assetExec:{
+          runnerId:runtimeOptions?.runner?.id??`plugin:${process.pid}`,actor:job.actor,jobId:job.jobId,
+          execute:async(asset,policy,plan,timeoutSec)=>{
+            const {executeControlledCommand}=await import('../cloud/controlled-host-exec.ts');
+            const target=asset.target.kind==='ssh'?{
+              kind:'ssh' as const,platform:'linux' as const,address:asset.target.address,user:asset.target.user,
+              keyPath:join(serviceHome(),'private','cloud','sck-agent-ed25519'),
+              knownHostsPath:join(homedir(),'.ssh','known_hosts'),
+            }:{kind:'local-runner' as const,platform:policy.platform,
+              ...(runtime?{runtime:{version:runtime.version,sha:runtime.sha}}:{})};
+            return executeControlledCommand(plan,policy,target,timeoutSec);
+          }
+        }});
       },
       hostExec: input => hostExec(input, { keyPath: join(serviceHome(), "private", "cloud", "sck-agent-ed25519") }),
       log: message => console.log(message),
