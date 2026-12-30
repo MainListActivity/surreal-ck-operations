@@ -71,6 +71,7 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
   c('mcp.agent.update', '员工与权限', '老板调整已有云 Agent 身份与授权范围；不重新签发会话或登录地址', 'identityKey 或 sub, requestKey, expectedRevision?, identity?, scope?, defaultScope?, allowedScopes?, projects?, codeProjects?, roles?, coordinatorSub?, lanes?, executorDelegation?', { risk: 'high' }),
   c('mcp.agent.audit', '员工与权限', '查看指定云 Agent 的不可变权限变更审计', 'identityKey 或 sub, limit?, after?', { readOnly: true }),
   c('mcp.coordination.open', '员工与权限', '向协调者交付任务或新建协调者并交付任务', 'coordinatorSub 或 coordinator, project, title, message, requestKey, taskId?', { risk: 'high' }),
+  c('mcp.coordination.list', '看板与状态', '双身份协调任务（有界分页、状态计数与最后动作摘要）', 'project?, coordinatorSub?, executorSub?, keyword?, taskId?, state?, limit?, after?', { readOnly: true }),
   c('mcp.coordination.audit', '员工与权限', '回放双身份协同审计完整正文', 'coordinatorSub?, executorSub?, project?, taskId?, limit?, after?', { readOnly: true }),
   c('mcp.session.list', '员工与权限', '列出已入职云 Agent 的脱敏活跃 OAuth 会话', 'sub?', { readOnly: true }),
   c('mcp.session.revoke', '员工与权限', '按会话 ID 或主体立即吊销云 Agent OAuth 凭据', 'sessionId 或 sub', { risk: 'high' }),

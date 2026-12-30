@@ -1143,3 +1143,96 @@ button:focus-visible, a.button:focus-visible, .filter-tab:focus-visible, .search
 .req-card:focus-visible, .project-card:focus-visible, .line-row:focus-visible, .project-line:focus-visible, .palette-item:focus-visible {
   outline: none; box-shadow: var(--focus), var(--ring);
 }
+
+/* 双身份协调任务：仅使用现有老板端主题色/表面，不覆盖旧协调席或工单视图。 */
+.ct-page { max-width: 1280px; margin-inline: auto; }
+.ct-page .page-header { margin-bottom: 0; }
+.ct-page .ct-filters, .ct-page .ct-list, .ct-page .ct-summary, .ct-page .ct-timeline, .ct-page .ct-message { padding: clamp(14px, 2vw, 24px); }
+.ct-filter-tabs { display: flex; flex-wrap: wrap; gap: 7px; }
+.ct-pill { border-radius: 99px; background: var(--surface-2); box-shadow: none; min-height: 32px; }
+.ct-pill b { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; opacity: .78; }
+.ct-pill[aria-pressed=true] { background: var(--accent); color: var(--accent-text); }
+.ct-pill[aria-pressed=true]:hover { background: var(--accent-hover); }
+.ct-pill.ct-state-blocked { color: var(--blocked); box-shadow: inset 0 0 0 1px var(--blocked); }
+.ct-pill.ct-state-blocked[aria-pressed=true] { background: var(--blocked); color: var(--bg); }
+.ct-pill.ct-state-blocked i, .ct-badge i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+.ct-filter-form { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(3,minmax(105px,1fr)) minmax(130px,1.25fr) auto; align-items: end; gap: 12px; }
+.ct-filter-form .field, .ct-form .field { margin: 0; }
+.ct-filter-form .button-row { margin: 0; min-height: 34px; }
+.ct-list-head, .ct-card-head, .ct-card-foot, .ct-summary-top { display: flex; gap: 8px; align-items: center; }
+.ct-list-head { justify-content: space-between; margin-bottom: 15px; }
+.ct-task-list { list-style: none; display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,330px),1fr)); gap: 12px; padding: 0; margin: 0; }
+.ct-task-card { position: relative; display: flex; flex-direction: column; gap: 8px; padding: 16px; min-width: 0; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface); }
+.ct-task-card:focus-within, .ct-task-card:hover { border-color: var(--muted); }
+.ct-task-card h3 { font-size: 16px; margin: 1px 0; }
+.ct-card-head { justify-content: start; flex-wrap: wrap; }
+.ct-project-tag, .ct-version, .ct-report-flag, .ct-badge { font-size: 12px; }
+.ct-project-tag { font-weight: 600; color: var(--text-2); }
+.ct-version { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ct-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 20px; white-space: nowrap; background: var(--surface-2); color: var(--text-2); font-weight: 600; }
+.ct-card-head .ct-badge { margin-left: auto; }
+.ct-badge.ct-state-blocked { color: var(--blocked); }
+.ct-badge.ct-state-awaiting_reply { color: var(--decide); }
+.ct-badge.ct-state-claimed { color: var(--progress); }
+.ct-badge.ct-state-done { color: var(--done); }
+.ct-card-people { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 16px; color: var(--muted); font-size: 12px; }
+.ct-person { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 5px; color: var(--text-2); }
+.ct-person code { font-size: 11px; color: var(--muted); }
+.ct-latest { font-size: 13px; color: var(--muted); margin: 2px 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ct-latest > span { color: var(--text-2); }
+.ct-card-foot { border-top: 1px solid var(--border); margin-top: auto; padding-top: 9px; flex-wrap: wrap; }
+.ct-card-foot time, .ct-event time { font-size: 12px; color: var(--muted); }
+.ct-card-foot a { margin-left: auto; font-size: 12px; }
+.ct-report-flag { border: 1px solid var(--border); border-radius: 5px; padding: 0 5px; color: var(--text-2); }
+.ct-more { padding-top: 16px; text-align: center; }
+.ct-summary-top { flex-wrap: wrap; }
+.ct-summary dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 12px; margin: 16px 0; }
+.ct-summary dt, .ct-task-id > span { font-size: 12px; color: var(--muted); }
+.ct-summary dd { margin: 3px 0 0; }
+.ct-task-id { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 11px; border-top: 1px solid var(--border); }
+.ct-trail { list-style: none; margin: 0; padding: 0; }
+.ct-event { position: relative; display: grid; grid-template-columns: 16px minmax(0,1fr); gap: 11px; padding: 0 0 18px; }
+.ct-event:before { content: ''; position: absolute; top: 13px; bottom: -6px; left: 6px; width: 1px; background: var(--border-strong); }
+.ct-event:last-child:before { display: none; }
+.ct-node { z-index: 1; width: 13px; height: 13px; margin-top: 6px; border: 3px solid var(--surface); border-radius: 50%; background: var(--neutral); box-shadow: 0 0 0 1px var(--border-strong); }
+.ct-event-report .ct-node { background: var(--accent); }
+.ct-event article { min-width: 0; padding-bottom: 4px; }
+.ct-event header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; }
+.ct-event .ct-version { background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+.ct-event-actor { color: var(--muted); font-size: 12px; }
+.ct-event time { margin-left: auto; }
+.ct-event-title { margin: 6px 0 2px; font-weight: 600; }
+.ct-body, .ct-report p, .ct-report blockquote { white-space: pre-line; overflow-wrap: anywhere; }
+.ct-body { color: var(--text-2); margin-top: 5px; }
+.ct-report { margin-top: 10px; max-width: 100%; min-width: 0; padding: 15px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
+.ct-report :is(h3,h4,h5,h6) { margin: 12px 0 5px; color: var(--text); }
+.ct-report h3 { font-size: 17px; }
+.ct-report h4 { font-size: 15px; }
+.ct-report > :first-child { margin-top: 0; }
+.ct-report p, .ct-report ul, .ct-report ol { margin: 7px 0; }
+.ct-report blockquote { margin: 8px 0; padding: 3px 10px; border-left: 3px solid var(--border-strong); color: var(--text-2); }
+.ct-report pre { margin: 10px 0; overflow-x: auto; padding: 11px; background: var(--surface-2); border-radius: 6px; }
+.ct-report pre code { padding: 0; word-break: normal; white-space: pre; }
+.ct-table-scroll { overflow-x: auto; max-width: 100%; }
+.ct-report table { border-collapse: collapse; font-size: 13px; width: auto; margin: 8px 0; }
+.ct-report th, .ct-report td { padding: 5px 10px; border: 1px solid var(--border-strong); text-align: left; }
+.ct-report th { background: var(--surface-2); }
+.ct-image-button { max-width: 100%; height: auto; margin: 6px 4px 6px 0; padding: 0; border-radius: var(--radius-sm); overflow: hidden; vertical-align: middle; cursor: zoom-in; }
+.ct-image-button img { display: block; max-width: 100%; max-height: 280px; width: auto; object-fit: contain; }
+.ct-image-fallback { display: inline-block; margin: 4px 0; padding: 7px 10px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--muted); font-size: 13px; }
+.ct-preview-img { display:block; margin:auto; max-width:100%; max-height:75vh; object-fit:contain; }
+.ct-asset-details { margin-top:12px; border-top:1px solid var(--border); padding-top:8px; color:var(--text-2); font-size:12px; }
+.ct-asset-details summary { cursor:pointer; }
+.ct-asset-details li small { display: block; }
+.ct-form { display: grid; gap: 13px; }
+.ct-form-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.ct-form .button-row { justify-content:flex-end; margin:0; }
+@media (max-width:1150px) { .ct-filter-form { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width:600px) {
+  .ct-page .ct-filters, .ct-page .ct-list, .ct-page .ct-summary, .ct-page .ct-timeline, .ct-page .ct-message { padding:13px; }
+  .ct-filter-tabs {gap:5px;} .ct-pill {padding:5px 9px;}
+  .ct-filter-form {gap:8px;} .ct-form-pair {grid-template-columns:minmax(0,1fr);}
+  .ct-task-card {padding:12px;} .ct-task-list {grid-template-columns:minmax(0,1fr);}
+  .ct-event {gap:7px;grid-template-columns:13px minmax(0,1fr);}
+  .ct-event time {margin-left:0;} .ct-report {padding:10px;} .ct-task-id code {overflow-wrap:anywhere;}
+}

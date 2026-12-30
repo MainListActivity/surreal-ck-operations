@@ -2,12 +2,13 @@
  * Each mutation commits the version CAS, immutable event and idempotency receipt together.
  * The public MCP wrappers derive sub, sid and granted scope; no actor comes from the caller's body.
  */
-import { RecordId, type Surreal } from 'surrealdb';
+import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, mcpPrincipalsOf } from './mcp-principals.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 import { redactText } from './ops/redact.ts';
+import { dualDisplayText } from './dual-display-text.ts';
 import { sha256Hex } from './sha256.ts';
 import type { ReportStore } from './r2-report-store.ts';
 import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAssetInput, sweepReportAssets } from './dual-report-assets.ts';
@@ -292,17 +293,23 @@ export async function ownerAudit(db:Surreal,input:Input,store?:ReportStore) {
     project=opt(input.project,'project'),taskId=opt(input.taskId,'taskId'),after=opt(input.after,'after');
   const limit=input.limit??20;
   if(!Number.isInteger(limit)||Number(limit)<1||Number(limit)>100)return invalid('limit 范围 1..100');
+  // Seek inside this exact task's monotonic journal rather than walking unrelated audit keys.
+  const auditRange=new RecordIdRange('audit',new BoundIncluded(taskId?'dual:'+taskId+':':'dual:'),new BoundExcluded(taskId?'dual:'+taskId+';':'dual;'));
+  const taskRecords=taskId?taskRef(taskId):new RecordIdRange('company_meta',new BoundIncluded('dual:task:'),new BoundExcluded('dual:task;'));
   type AuditRow=Entry & {eventKey:string;taskId:string;version:number;at:string};
   const result=await db.query<[unknown,AuditRow[]]>(`
-    LET $allowed_tasks = IF $executor != NONE { SELECT VALUE taskId FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND $executor IN participants
+    LET $allowed_tasks = IF $executor != NONE { SELECT VALUE taskId FROM $taskRecords WHERE kind='dual_task' AND $executor IN participants
       AND ($task_id=NONE OR taskId=$task_id) AND ($project_id=NONE OR project=$project_id) AND ($coordinator=NONE OR coordinatorSub=$coordinator) };
-    SELECT eventKey,taskId,version,project,coordinatorSub,executorSub,recipientSub,action,actor,message,title,reportId,assetIds,at,state,lane FROM audit:⟨dual:⟩..⟨dual;⟩
+    SELECT eventKey,taskId,version,project,coordinatorSub,executorSub,recipientSub,action,actor,message,title,reportId,assetIds,at,state,lane FROM $auditRange
     WHERE kind='dual_event' AND ($task_id=NONE OR taskId=$task_id) AND ($project_id=NONE OR project=$project_id)
       AND ($coordinator=NONE OR coordinatorSub=$coordinator) AND ($executor=NONE OR taskId IN ($allowed_tasks ?? []) OR executorSub=$executor OR recipientSub=$executor)
       AND ($cursor=NONE OR eventKey>$cursor) ORDER BY eventKey LIMIT $count;
-  `,{coordinator,executor,project_id:project,task_id:taskId,cursor:after,count:Number(limit)+1});
+  `,{coordinator,executor,project_id:project,task_id:taskId,cursor:after,count:Number(limit)+1,auditRange,taskRecords});
   const rows=result[1]??[];
-  const events=rows.slice(0,Number(limit));
+  // Scrub historical free text before (never after) the trusted report store renders its ephemeral GET links.
+  const events=rows.slice(0,Number(limit)).map(row=>({...row,
+    ...(typeof row.title==='string'?{title:dualDisplayText(row.title)}:{}),
+    ...(typeof row.message==='string'?{message:dualDisplayText(row.message)}:{})}));
   return {events:await renderReportAssets(db,events,store),...(rows.length>Number(limit)?{nextCursor:events[events.length-1]!.eventKey}:{})};
 }
 async function desk(db:Surreal,a:Who,tool:string,args:Input,store?:ReportStore):Promise<Output>{

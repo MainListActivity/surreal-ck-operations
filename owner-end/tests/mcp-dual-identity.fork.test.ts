@@ -148,3 +148,65 @@ run('HTTP MCP report upload metadata, HEAD, signed report lookup and owner plain
  denied(await call(executor,'coordination_task',{taskId:task.taskId}));denied(await call(outsider,'coordination_task',{taskId:task.taskId}));
  }finally{reportStore=undefined;installMcpRunners({});}
 },90000);
+
+run('老板协调任务列表：真库六态统计、按身份与关键词过滤、复合游标、历史交卷且不泄露租约或秘密', async()=>{
+ const fixtures=['open','queued','claimed','blocked','awaiting_reply','done'] as const;
+ const group='board-fixture', cid='board-coord', eid='board-exec';
+ await company.db.query('UPDATE ONLY $dir SET principals += $people;',{
+  dir:MCP_PRINCIPALS_RECORD,people:[{sub:cid,label:'合成协调者甲',providers:['company-coordinator'],enabled:true,cloudAgent:{identity:'coordinator',identityKey:'board-coord-id',tenantId:tenant,scope}},
+    {sub:eid,label:'合成执行者乙',providers:['cloud-agent'],enabled:true,cloudAgent:{identity:'executor',identityKey:'board-exec-id',tenantId:tenant,scope}}]});
+ await company.db.query("UPSERT ONLY $p CONTENT {name:'合成项目',repo_path:'fixture/repo',default_branch:'main',release:'fixture',rollback:'fixture',red_lines:[],runbooks:[]};",{p:new RecordId('project',group)});
+ for(const [i,state] of fixtures.entries()){
+  const tid='board-'+i;
+  const event=(v:number)=>new RecordId('audit','dual:'+tid+':'+String(v).padStart(10,'0'));
+  const latest=['owner_open','dispatch','claim','block','report','accept'][i];
+  await company.db.query(`
+    CREATE ONLY $row CONTENT $body;
+    UPDATE ONLY $row SET updatedAt=d'2026-01-01T00:00:00.123456789Z';
+    CREATE ONLY $event CONTENT $entry;
+    IF $has_old {CREATE ONLY $older CONTENT $past;};
+  `,{row:new RecordId('company_meta','dual:task:'+tid),body:{kind:'dual_task',taskId:tid,version:3,state,title:'Board fixture '+i,project:group,scope,
+    tenantId:tenant,coordinatorSub:cid,...(i>0?{target:eid}:{}),participants:i>1?[eid]:[],lastExecutor:i>2?eid:undefined,
+    ...(state==='claimed'?{lease:{id:'lease-private-fixture-should-never-escape',sid:'sid-private-fixture',sub:eid,expiresAt:9999999999}}:{}),
+    ...(state==='awaiting_reply'||state==='done'?{reportId:'report-'+i}:{})},
+    event:event(3),entry:{kind:'dual_event',eventKey:tid+':0000000003',taskId:tid,state,version:3,project:group,coordinatorSub:cid,action:latest,actor:i>1?eid:cid,
+      at:'2026-01-01T00:00:00.000Z',message:'受限历史文字 https://auth.maplayer.top/api/agent-login?code=synthetic-private-123；随后继续。'},
+    has_old:state==='queued',older:event(1),past:{kind:'dual_event',eventKey:tid+':0000000001',taskId:tid,version:1,project:group,action:'report',actor:eid,message:'只在详情展示的合成测试报告。'}});
+ }
+ // A similarly named legacy record, and a non-task in the prefix, must never appear.
+ await company.db.query("CREATE ONLY company_meta:⟨dual:task:other⟩ CONTENT {kind:'not_a_dual_task',project:$g,state:'claimed',title:'wrong'};",{g:group});
+ const list=async(input:Record<string,unknown>={})=>await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.list',input) as any;
+ const filter={project:group,coordinatorSub:'合成协调者甲',keyword:'BoArD'};
+ const p1=await list({...filter,limit:2});
+ expect(p1.counts).toEqual({all:6,open:1,queued:1,claimed:1,blocked:1,awaiting_reply:1,done:1});
+ expect(p1.tasks.map((r:any)=>r.taskId)).toEqual(['board-0','board-1']);
+ expect(typeof p1.nextCursor).toBe('string');expect(p1.nextCursor).not.toContain('board-1');
+ const p2=await list({...filter,after:p1.nextCursor,limit:2}),p3=await list({...filter,after:p2.nextCursor,limit:2});
+ expect([...p1.tasks,...p2.tasks,...p3.tasks].map(r=>r.taskId)).toEqual(fixtures.map((_,i)=>'board-'+i));
+ expect(p3.nextCursor).toBeUndefined();
+ expect(p1.tasks[1]).toMatchObject({hasReport:true,coordinatorIdentityKey:'board-coord-id',coordinatorLabel:'合成协调者甲',executorLabel:'合成执行者乙',projectLabel:'合成项目',latestAction:{action:'dispatch'}});
+ expect(p1.tasks[0].hasReport).toBe(false);
+ expect(p2.tasks[0].updatedAt).toBe('2026-01-01T00:00:00.123456789Z');
+ expect(JSON.stringify(p2)).not.toContain('private-fixture');
+ expect(JSON.stringify(p2)).not.toContain('synthetic-private');
+ expect(JSON.stringify(p1)).not.toContain('只在详情展示');
+ expect(JSON.stringify(p1)).not.toContain('受限历史文字');expect(JSON.stringify(p2)).not.toContain('api/agent-login');
+ const byExec=await list({project:group,executorSub:'board-exec-id',state:'blocked'});
+ expect(byExec.tasks.map((r:any)=>r.taskId)).toEqual(['board-3']);expect(byExec.counts.all).toBe(5);expect(byExec.counts.open).toBe(0);
+ expect((await list({project:group,keyword:'board-2'})).counts.all).toBe(1);
+ expect((await list({taskId:'board-5'})).tasks[0].hasReport).toBe(true);
+ expect((await list({project:'outside-fixture',keyword:'board'})).counts.all).toBe(0);
+ // Count a bounded six-key projection even with more than the maximum page size.
+ const bulk=Array.from({length:53},(_,i)=>'bulk-'+String(i).padStart(2,'0'));
+ await company.db.query(`FOR $tid IN $tids {CREATE ONLY type::record('company_meta', 'dual:task:'+$tid)
+   SET kind='dual_task',taskId=$tid,title='boundary',state='done',version=3,project='bulk',scope=$sc,coordinatorSub=$coord,reportId='past',updatedAt=time::now();};`,{tids:bulk,sc:scope,coord:cid});
+ const wide=await list({project:'bulk',limit:50}),tail=await list({project:'bulk',limit:50,after:wide.nextCursor});
+ expect(wide.tasks).toHaveLength(50);expect(wide.counts.done).toBe(53);expect(tail.tasks).toHaveLength(3);expect(tail.nextCursor).toBeUndefined();
+ expect(new Set([...wide.tasks,...tail.tasks].map(r=>r.taskId)).size).toBe(53);
+ const detail=await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.audit',{taskId:'board-1',limit:10}) as any;
+ expect(detail.events.map((e:any)=>e.version)).toEqual([1,3]);
+ expect(JSON.stringify(detail)).toContain('只在详情展示');expect(JSON.stringify(detail)).not.toContain('synthetic-private');
+ for(const bad of [{limit:0},{limit:51},{state:'doing'},{after:'invalid'},{...filter,state:'done',after:p1.nextCursor}]){
+   await expect(list(bad)).rejects.toMatchObject({code:'invalid'});
+ }
+},30000);
