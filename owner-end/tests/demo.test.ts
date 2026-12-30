@@ -208,7 +208,14 @@ test('4/8 人切换与消息编辑经 HTTP 主动推送，人物图片只开放�
  const paths=[...new Set([...css.matchAll(/url\('(\/people\/[^']+\.webp)'\)/g)].map(match=>match[1]!))];
  expect(paths).toHaveLength(3);
  const headers=await Bun.file(resolve(import.meta.dir,'../public/_headers')).text();
- expect(headers.split('\n').filter(line=>line.startsWith('/')).sort()).toEqual([...paths].sort());
+ // Shared security headers apply to static responses. Only the three content-addressed
+ // images may carry an immutable cache rule, never the owner shell or all paths.
+ const headerRules = [...headers.matchAll(/^(\/\S*)\n((?:[ \t]+[^\n]+(?:\n|$))*)/gm)];
+ expect(headerRules.map(m=>m[1]!).sort()).toEqual(['/*',...paths].sort());
+ const shared = headerRules.find(m=>m[1]==='/*')![2]!;
+ expect(shared).toMatch(/^ +Content-Security-Policy: .*script-src 'self'/m);
+ expect(shared).not.toMatch(/^ +Cache-Control:/im);
+ expect(headerRules.filter(m=>/^ +Cache-Control:/im.test(m[2]!)).map(m=>m[1]!).sort()).toEqual([...paths].sort());
  let bytes=0;
  for(const path of paths){
    const image=await serve(request(path));
