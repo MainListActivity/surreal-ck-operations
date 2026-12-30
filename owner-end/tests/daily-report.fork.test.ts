@@ -339,7 +339,7 @@ run('真HTTP：全体催报按主体独立满足，三处MCP回执只读提示�
  expect(JSON.stringify([rows,auditRows])).not.toContain('synthetic-private-reminder');
 },30000);
 
-run('真库并发：未发过日报的协调者可定向催报，默认北京今日，写与发布按实际时序满足',async()=>{
+run('真库并发：未发过日报的协调者可定向催报，默认UTC日期键，写与发布按实际时序满足',async()=>{
  const fresh:DualActor={identity:'coordinator',sub:'daily-fresh-coord-sub',sessionId:'daily-fresh-coord-sid',scope,projects:['alpha']};
  await company.db.query('UPDATE ONLY $r SET principals += [$p]; CREATE ONLY $g CONTENT $grant;',{
    r:MCP_PRINCIPALS_RECORD,p:{sub:fresh.sub,label:'尚未发布的协调者',providers:['company-coordinator'],enabled:true,cloudAgent:{identityKey:'fresh-fixture',tenantId:tenant,scope,identity:'coordinator'}},
@@ -350,7 +350,7 @@ run('真库并发：未发过日报的协调者可定向催报，默认北京今
  const initial=await request({coordinatorSub:fresh.sub,requestKey:'owner-default-today'});
  expect(initial.status).toBe(200);
  const date=initial.body.result.date;
- const localParts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(initial.body.result.requestedAt));
+ const localParts=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(initial.body.result.requestedAt));
  expect(date).toBe(['year','month','day'].map(k=>localParts.find(p=>p.type===k)?.value).join('-'));
  const nextBody={date,coordinatorSub:fresh.sub,requestKey:'owner-concurrent-next'};
  const publish={action:'publish',date,title:'并发催报合成日报',reportMarkdown:'真实隔离并发验证',requestKey:'fresh-concurrent-publish'};
@@ -376,7 +376,7 @@ run('真库：可省略日期、精确窗口元数据、默认窗口日期一致
  const args={action:'publish',project:'alpha',title:'滚动窗口',reportMarkdown:'真实滚动窗口合成文本',requestKey:'window-optional-date',windowStart:start,windowEnd:end};
  const resultCall=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:args});
  expect(resultCall.status).toBe(200);expect(resultCall.body.result.isError).not.toBe(true);const result=resultCall.body.result.structuredContent;
- expect(result).toMatchObject({date:'2026-03-10',version:1,windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
+ expect(result).toMatchObject({date:'2026-03-09',version:1,windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
  expect(await d(coordinator,args)).toEqual(result);
  const detail=await d(coordinator,{action:'get',reportId:result.reportId});
  expect(detail.report).toMatchObject({windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
@@ -388,7 +388,7 @@ run('真库：可省略日期、精确窗口元数据、默认窗口日期一致
  const auto=await d(coordinator,omitted);
  expect(Date.parse(auto.windowEnd)-Date.parse(auto.windowStart)).toBe(86400000);
  expect(auto.generatedAt).toBe(auto.windowEnd);expect(await d(coordinator,omitted)).toEqual(auto);
- const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(auto.windowEnd));
+ const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(auto.windowEnd));
  expect(auto.date).toBe(['year','month','day'].map(k=>parts.find(p=>p.type===k)?.value).join('-'));
  const legacy=sha256Hex(JSON.stringify(['2027-05-03',coordinator.sub,null]));
  const old=await d(coordinator,{action:'get',reportId:legacy});expect(old.report.windowStart).toBeUndefined();expect(old.report.windowEnd).toBeUndefined();

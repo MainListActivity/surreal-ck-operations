@@ -121,16 +121,16 @@ const taskPredicate="kind='dual_task' AND "+authPredicate+" AND project IN $proj
 const eventPredicate="kind='dual_event' AND "+authPredicate+" AND project IN $projects";
 const ownedProjects=(a:Authority,wanted:string[])=>wanted.every(x=>a.projects.includes(x));
 const reminderPredicate="kind='dual_daily_request' AND "+authPredicate+" AND array::len(array::intersect(projects,$projects))=array::len(projects)";
-const BEIJING_ZONE='Asia/Shanghai' as const;
-function beijingDay(now:Date):string {
+const REPORT_KEY_ZONE='UTC' as const;
+function dateKey(now:Date,zone:string=REPORT_KEY_ZONE):string {
   if(!Number.isFinite(now.getTime()))return fail('clock');
-  const p=new Intl.DateTimeFormat('en-CA',{timeZone:BEIJING_ZONE,year:'numeric',month:'2-digit',day:'2-digit',
+  const p=new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',
     calendar:'gregory',numberingSystem:'latn'}).formatToParts(now);
   return ['year','month','day'].map(k=>p.find(x=>x.type===k)?.value).join('-');
 }
 type HintReason='owner_requested'|'rolling_24h_unpublished'|'new_activity_since_last_publish'|'up_to_date';
 export interface DailyReportHint {
-  due:boolean;date:string;timezone:typeof BEIJING_ZONE;currentVersion:number;reason:HintReason;windowStart:string;windowEnd:string;windowHours:24;
+  due:boolean;date:string;timezone:typeof REPORT_KEY_ZONE;currentVersion:number;reason:HintReason;windowStart:string;windowEnd:string;windowHours:24;
   requestedAt?:string;note?:string;
 }
 interface Reminder {kind:'dual_daily_request';markerId:string;requestId:string;date:string;coordinatorSub:string;tenantId:string;
@@ -140,7 +140,7 @@ type LatestReport={version:number;updatedAt:string;reportId:string};
 /** Read-only rolling signal; owner requests always take precedence. */
 export async function dailyReportHint(db:Surreal,actor:DualActor,now=new Date()):Promise<DailyReportHint>{
   const a=await authority(db,actor,true);
-  const today=beijingDay(now),window=rollingWindow(now.toISOString());
+  const today=dateKey(now),window=rollingWindow(now.toISOString());
   const results=await db.query<unknown[]>(`BEGIN;
     LET $requested=(SELECT markerId,requestId,date,requestedAt,note FROM $requests WHERE ${reminderPredicate}
       AND state='pending' ORDER BY date ASC,requestedAt ASC,markerId ASC LIMIT 1);
@@ -158,7 +158,7 @@ export async function dailyReportHint(db:Surreal,actor:DualActor,now=new Date())
   const refreshed=await authority(db,actor,true);
   if(refreshed.tenantId!==a.tenantId||!ownedProjects(refreshed,a.projects))return denied();
   const view=(date:string,reason:HintReason):DailyReportHint=>({
-    due:reason!=='up_to_date',date,timezone:BEIJING_ZONE,currentVersion:result.dated[0]?.version??0,reason,
+    due:reason!=='up_to_date',date,timezone:REPORT_KEY_ZONE,currentVersion:result.dated[0]?.version??0,reason,
     windowStart:window.windowStart,windowEnd:window.windowEnd,windowHours:24});
   const mark=result.request[0],latest=result.latest[0];
   if(mark)return {...view(mark.date,'owner_requested'),requestedAt:mark.requestedAt,...(typeof mark.note==='string'?{note:dualDisplayText(mark.note)}:{})};
@@ -184,9 +184,11 @@ async function collect(db:Surreal,a:Authority,input:Input){
   exact(input,['action','date','timezone','project','asOf','windowMode']);
   const now=new Date(),asOf=input.asOf===undefined?now.toISOString():isoTime(input.asOf,'asOf');
   if(Date.parse(asOf)>now.getTime()+FUTURE_MS)return fail('asOf');
-  const date=input.date===undefined?beijingDay(new Date(asOf)):day(input.date),mode=input.windowMode??'rolling_24h',
+  const mode=input.windowMode??'rolling_24h',
     projects=taskProject(a,optKey(input.project,'project'));
   if(mode!=='rolling_24h'&&mode!=='calendar_day')return fail('windowMode');
+  const anchor=dateKey(new Date(asOf));
+  const date=input.date===undefined?(mode==='calendar_day'?dateKey(new Date(asOf),windowOf(anchor,input.timezone).timezone):anchor):day(input.date);
   const calendar=windowOf(date,input.timezone),rolling=rollingWindow(asOf);
   const window=mode==='calendar_day'?{...calendar,windowStart:calendar.start,windowEnd:calendar.end,
     windowHours:(Date.parse(calendar.end)-Date.parse(calendar.start))/3600000,generatedAt:asOf}:
@@ -273,11 +275,12 @@ async function publish(db:Surreal,a:Authority,input:Input){
   const supplied=input.windowStart!==undefined||input.windowEnd!==undefined;
   const end=supplied?isoTime(input.windowEnd,'windowEnd'):undefined;
   const start=supplied?isoTime(input.windowStart,'windowStart'):undefined;
-  if(supplied&&(Date.parse(end!)-Date.parse(start!)!==DAY_MS||Date.parse(end!)>Date.now()+FUTURE_MS))return fail('window');
+  if(supplied&&Date.parse(end!)-Date.parse(start!)!==DAY_MS)return fail('window');
   const [stamp]=await db.query<[string]>('RETURN <string>time::now();');
   if(typeof stamp!=='string'||!Number.isFinite(Date.parse(stamp)))return unavailable();
+  if(supplied&&Date.parse(end!)>Date.parse(stamp)+FUTURE_MS)return fail('window');
   const publicationWindow=rollingWindow(end??new Date(Date.parse(stamp)).toISOString());
-  const date=input.date===undefined?beijingDay(new Date(publicationWindow.windowEnd)):day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');
+  const date=input.date===undefined?dateKey(new Date(publicationWindow.windowEnd)):day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');
   const title=prose(input.title,'title',200),reportMarkdown=prose(input.reportMarkdown,'reportMarkdown',60000),stats=inputStats(input.stats);
   if(input.taskIds!==undefined&&(!Array.isArray(input.taskIds)||input.taskIds.length>100))return fail('taskIds');
   const taskIds=[...new Set((input.taskIds as unknown[]|undefined??[]).map(x=>requiredKey(x,'taskIds')))].sort();
@@ -469,7 +472,7 @@ async function coordinatorTargets(db:Surreal,sub?:string,strict=false){
  * immutable request events and the receipt; no machine-generated report exists here. */
 export async function requestDailyReport(db:Surreal,input:Input,actor:string,now=new Date()){
   exact(input,['date','coordinatorSub','note','requestKey']);
-  const date=input.date===undefined?beijingDay(now):day(input.date),sub=optKey(input.coordinatorSub,'coordinatorSub'),
+  const date=input.date===undefined?dateKey(now):day(input.date),sub=optKey(input.coordinatorSub,'coordinatorSub'),
     note=input.note===undefined?undefined:prose(input.note,'note',500),key=requiredKey(input.requestKey,'requestKey');
   const requestId=sha256Hex(JSON.stringify([actor,key]));
   const signature=sha256Hex(JSON.stringify([input.date===undefined?null:date,sub??null,note??null]));
