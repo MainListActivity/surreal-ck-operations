@@ -83,6 +83,16 @@ function commandOf(plan:ControlledPlan,policy:ControlledCommandPolicy,timeout:nu
     case 'health':return healthCommand(plan.url,timeout);
   }
 }
+/** Deployment paths, never MCP input. Only ordinary absolute POSIX path
+ * components, including internal ASCII spaces (e.g. macOS Application Support).
+ * OpenSSH expands %/~ and parses -o config syntax; reject any expansion,
+ * quoting, escape, separators, glob or noncanonical path before argv assembly. */
+function trustedSshPath(value:unknown):value is string{
+  return typeof value==='string'&&value.length<=4096&&/^\/[A-Za-z0-9_.\/ -]+$/.test(value)&&
+    isAbsolute(value)&&resolve(value)===value&&value!=='/'&&
+    value.slice(1).split('/').every(component=>component.length>0&&component.length<=255&&
+      component.trim()===component&&component!=='.'&&component!=='..');
+}
 function checkTarget(target:ControlledTarget,policy:ControlledCommandPolicy){
   if(!target||target.platform!==policy.platform)return fail('目标平台与资产登记不一致','os_platform');
   if(target.kind==='local-runner'){
@@ -93,7 +103,7 @@ function checkTarget(target:ControlledTarget,policy:ControlledCommandPolicy){
     // endpoint. No caller-provided host/user/path can enter this object.
     if(target.kind!=='ssh'||target.platform!=='linux'||target.user!=='sck-agent'||
       typeof target.address!=='string'||!/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/.test(target.address))return fail('未验证受限 SSH 目标','restricted_identity');
-    if(!target.knownHostsPath||!isAbsolute(target.knownHostsPath)||!isAbsolute(target.keyPath)||/[\s%\x00-\x1f\x7f]/.test(target.knownHostsPath)||/[\s%\x00-\x1f\x7f]/.test(target.keyPath))return fail('缺少受信的 SSH 主机密钥配置','ssh_trust');
+    if(!trustedSshPath(target.knownHostsPath)||!trustedSshPath(target.keyPath))return fail('缺少受信的 SSH 主机密钥配置','ssh_trust');
   }
 }
 async function checkFile(path:string,privateKey:boolean){
@@ -102,10 +112,19 @@ async function checkFile(path:string,privateKey:boolean){
     const info=await lstat(path);
     // Never follow a mutable or unapproved link into credential data. Only
     // check metadata; the SSH client alone reads the deployed key material.
-    if(!info.isFile()||info.isSymbolicLink()||await realpath(path)!==resolve(path)||
+    if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1||await realpath(path)!==resolve(path)||
       (info.uid!==uid&&info.uid!==0)||(info.mode&(privateKey?0o077:0o022))!==0)return false;
     return true;
   }catch{return false;}
+}
+/** Safe metadata-only verification, including all ancestor symlinks.
+ * The production runner uses this same check immediately before SSH; no file
+ * contents or untrusted path are ever returned. */
+export async function verifyControlledSshTrustFiles(target:SshTarget):Promise<void>{
+  checkTarget(target,{platform:'linux'});
+  if(!trustedSshPath(target?.knownHostsPath)||!trustedSshPath(target?.keyPath)||
+    !await checkFile(target.knownHostsPath,false)||!await checkFile(target.keyPath,true))
+      return fail('缺少安全的 SSH 私钥路径或主机密钥确认','ssh_trust');
 }
 const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
 /** Build SSH argv only from the recompiled typed plan. SSH itself requires a
@@ -120,7 +139,11 @@ function sshArgv(target:SshTarget,timeout:number,cmd:Command):string[]{
   const remote=['/usr/bin/env','-i',...Object.entries(env).map(([k,v])=>k+'='+v),
     '/usr/bin/timeout','--signal=KILL',String(timeout)+'s',cmd.bin,...cmd.args].map(quote).join(' ');
   return ['-F','/dev/null','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
-    '-o','GlobalKnownHostsFile=/dev/null','-o','UserKnownHostsFile='+target.knownHostsPath!,
+    '-o','GlobalKnownHostsFile=/dev/null',
+    // -o is parsed by OpenSSH's own config tokenizer (not by a shell).
+    // Double-quote the validated literal to preserve exactly one path with
+    // spaces. -i is a regular argv option and receives the bare path instead.
+    '-o','UserKnownHostsFile="'+target.knownHostsPath!+'"',
     '-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','ControlMaster=no','-o','ControlPath=none',
     '-o','ProxyCommand=none','-o','ProxyJump=none','-o','PermitLocalCommand=no','-o','ClearAllForwardings=yes',
     '-o','ForwardAgent=no','-o','ForwardX11=no','-o','RequestTTY=no','-o','EscapeChar=none','-o','NumberOfPasswordPrompts=0',
@@ -338,8 +361,7 @@ export async function executeControlledCommand(raw:unknown,policy:ControlledComm
   }else{
     let cmd:Command;
     if(target.kind==='ssh'){
-      if(!target.knownHostsPath||!await checkFile(target.knownHostsPath,false)||!await checkFile(target.keyPath,true))
-        return fail('缺少安全的 SSH 私钥路径或主机密钥确认','ssh_trust');
+      await verifyControlledSshTrustFiles(target);
       const started=performance.now();
       // Verify the actual registered SSH account is non-root instead of
       // merely trusting its name. This first fixed, metadata-only call
