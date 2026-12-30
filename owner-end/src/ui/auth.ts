@@ -227,7 +227,15 @@ export function currentSession(): Session | undefined {
     if (tabStorage !== storage && epoch() === null) {
       const legacy = tabStorage?.getItem(SESSION_KEY);
       const candidate = legacy ? readStored(legacy) : undefined;
-      if (candidate && parseMeFromToken(candidate.accessToken).ok && candidate.expiresAt > Date.now()) {
+      // Decode only the old owner claim shape (never use an expired token
+      // as authority). Expired owner access with a nonempty refresh grant
+      // must survive migration so the configured IdP can renew it.
+      const now = Date.now();
+      const owner = candidate && parseMeFromToken(candidate.accessToken, 0);
+      if (candidate && owner?.ok && (
+        (candidate.expiresAt > now && owner.me.exp * 1000 > now) ||
+        Boolean(candidate.refreshToken?.trim())
+      )) {
         storeSession(candidate);
         removeLegacy();
         return memory;

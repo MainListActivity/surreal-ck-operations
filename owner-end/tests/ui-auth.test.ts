@@ -458,3 +458,44 @@ test('正式静态 CSP header/meta 同一策略：同源 JS，合法公司身份
   expect(directives.get('object-src')).toEqual(["'none'"]);
   expect(directives.get('base-uri')).toEqual(["'none'"]);
 });
+
+describe('旧版本已过期会话迁移', () => {
+  function expiredOwner(refreshToken?:string) {
+    const exp = Math.floor(Date.now()/1000)-120;
+    return {accessToken:jwtWith({sub:'boss',ac:'owner',rl:['Owner'],exp}),refreshToken,expiresAt:exp*1000};
+  }
+  test('过期 owner access + refresh 迁移后只能经 IdP 续期，不返回过期 access', async () => {
+    const shared = new MemoryStorage(), tab = new MemoryStorage();
+    const old = expiredOwner('old-grant');
+    tab.setItem(SESSION_KEY,JSON.stringify(old));setAuthStorage(shared, tab);
+    expect(currentSession()).toEqual(old);
+    expect(tab.has(SESSION_KEY)).toBe(false);
+    expect(parseMeFromToken(old.accessToken).ok).toBe(false);
+    const {fetcher,calls}=fakeFetch(form=>{
+      expect(form.get('refresh_token')).toBe('old-grant');
+      return Response.json({access_token:'fresh',refresh_token:'new-grant',expires_in:600});
+    });
+    expect(await accessToken(fetcher)).toBe('fresh');
+    expect(calls.filter(c=>c.url===CONFIG.tokenUrl)).toHaveLength(1);
+    expect(JSON.parse(shared.getItem(SESSION_KEY)!)).toMatchObject({accessToken:'fresh',refreshToken:'new-grant'});
+  });
+  test('过期无 refresh 或非 owner 记录不迁移并删除旧值', () => {
+    for (const old of [expiredOwner(),expiredOwner(' '),{
+      ...expiredOwner('grant'),accessToken:jwtWith({sub:'worker',ac:'agent',rl:[],exp:100})
+    }]){
+      const shared = new MemoryStorage(), tab = new MemoryStorage();
+      tab.setItem(SESSION_KEY,JSON.stringify(old));setAuthStorage(shared,tab);
+      expect(currentSession()).toBeUndefined();
+      expect(tab.has(SESSION_KEY)).toBe(false);
+      expect(shared.has(SESSION_KEY)).toBe(false);
+    }
+  });
+  test('logout epoch 禁止过期带 refresh 的遗留会话复活', () => {
+    const shared=new MemoryStorage(), tab=new MemoryStorage();setAuthStorage(shared,tab);
+    signOutLocal();
+    tab.setItem(SESSION_KEY,JSON.stringify(expiredOwner('old-grant')));
+    expect(currentSession()).toBeUndefined();
+    expect(tab.has(SESSION_KEY)).toBe(false);
+    expect(shared.has(SESSION_KEY)).toBe(false);
+  });
+});
