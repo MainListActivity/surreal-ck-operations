@@ -1,11 +1,11 @@
 /**
  * 老板端登录：ma_hono OIDC PKCE（company-console 公开 client）。
  *
- * 令牌只放模块内存，并同步到 sessionStorage 键 `sck.owner.session`；PKCE 临时项放在 `sck.owner.pkce`。
- * 不使用 localStorage，不使用 cookie。过期前 60 秒用 refresh_token 续期；续期失败或接口返回 401 则清空并回到登录页。
+ * 老板显式授权：会话放同源 localStorage；PKCE 临时项与配置保留在 sessionStorage。
+ * 不用认证 Cookie。刷新旋转在跨标签锁内完成，临时网络失败保留会话。
  */
 
-import { makeOwnerRelay, noOwnerRelay, OWNER_AUTH_CHANNEL, type OwnerTabRelay } from './owner-tab-relay.ts';
+import { noOwnerRelay, OWNER_AUTH_CHANNEL, type OwnerTabRelay } from './owner-tab-relay.ts';
 import { safeReturnHash } from './safe-return-hash.ts';
 export { safeReturnHash };
 
@@ -157,79 +157,114 @@ export function parseTokenResponse(json: unknown, now: number): Session | undefi
 
 /** 是否需要续期：没有 refresh_token 时不触发续期（由调用方决定是否已过期）。 */
 export function needsRefresh(session: Session, now: number): boolean {
-  return session.expiresAt - now < REFRESH_AHEAD_MS;
+  const parsed = parseMeFromToken(session.accessToken, 0);
+  const expiresAt = parsed.ok ? Math.min(session.expiresAt, parsed.me.exp * 1000) : session.expiresAt;
+  return expiresAt - now < REFRESH_AHEAD_MS;
 }
 
 // ---- 存储 ----
 
-let storage: StorageLike | undefined = defaultStorage();
+const EPOCH_KEY = 'sck.owner.session.epoch';
+const PKCE_TTL_MS = 10 * 60_000;
+let storage: StorageLike | undefined = defaultStorage('localStorage');
+let tabStorage: StorageLike | undefined = defaultStorage('sessionStorage');
 let memory: Session | undefined;
-/** Never let a delayed exchange/refresh complete after logout, including a remote-tab logout. */
+let memoryRaw: string | null = null;
+let memoryOnly = false;
 let sessionGeneration = 0;
 
-function defaultStorage(): StorageLike | undefined {
+function defaultStorage(kind: 'localStorage' | 'sessionStorage'): StorageLike | undefined {
   try {
-    return typeof sessionStorage !== 'undefined' ? sessionStorage : undefined;
-  } catch {
-    return undefined;
-  }
+    if (typeof window === 'undefined' || window.top !== window || !window.isSecureContext ||
+        !['/', CALLBACK_PATH].includes(window.location.pathname)) return undefined;
+    return window[kind];
+  } catch { return undefined; }
 }
 
-/** 测试或特殊环境可替换存储；传 undefined 表示无存储（只用内存）。 */
-export function setAuthStorage(next: StorageLike | undefined): void {
+export function setAuthStorage(next: StorageLike | undefined, tab = next): void {
   sessionGeneration++;
   storage = next;
+  tabStorage = tab;
   memory = undefined;
+  memoryRaw = null;
+  memoryOnly = false;
   configCache = undefined;
 }
 
 function isSession(value: unknown): value is Session {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
-  return typeof v.accessToken === 'string' && typeof v.expiresAt === 'number'
-    && (v.refreshToken === undefined || typeof v.refreshToken === 'string');
+  return typeof v.accessToken === 'string' && v.accessToken.length > 0 &&
+    typeof v.expiresAt === 'number' && Number.isFinite(v.expiresAt) &&
+    (v.refreshToken === undefined || typeof v.refreshToken === 'string');
+}
+
+function epoch(): string | null {
+  try { return storage?.getItem(EPOCH_KEY) ?? null; } catch { return null; }
+}
+function removeLegacy(): void {
+  if (tabStorage !== storage) try { tabStorage?.removeItem(SESSION_KEY); } catch {}
+}
+function readStored(raw: string): Session | undefined {
+  try { const v: unknown = JSON.parse(raw); return isSession(v) ? v : undefined; } catch { return undefined; }
 }
 
 export function currentSession(): Session | undefined {
-  if (memory) return memory;
+  if (!storage || memoryOnly) return memory;
   try {
-    const raw = storage?.getItem(SESSION_KEY);
-    if (!raw) return undefined;
-    const value: unknown = JSON.parse(raw);
-    if (isSession(value)) {
-      memory = value;
+    const raw = storage.getItem(SESSION_KEY);
+    if (raw) {
+      if (raw === memoryRaw && memory) return memory;
+      memory = readStored(raw);
+      memoryRaw = raw;
+      removeLegacy();
+      if (!memory) clearSession();
       return memory;
     }
-  } catch {
-    // 存储内容损坏，下面统一清掉
-  }
-  clearSession();
-  return undefined;
+    memory = undefined;
+    memoryRaw = null;
+    // Never migrate a stale legacy tab after any explicit logout.
+    if (tabStorage !== storage && epoch() === null) {
+      const legacy = tabStorage?.getItem(SESSION_KEY);
+      const candidate = legacy ? readStored(legacy) : undefined;
+      if (candidate && parseMeFromToken(candidate.accessToken).ok && candidate.expiresAt > Date.now()) {
+        storeSession(candidate);
+        removeLegacy();
+        return memory;
+      }
+    }
+    removeLegacy();
+    return undefined;
+  } catch { return memory; }
 }
 
 export function storeSession(session: Session): void {
   memory = session;
+  memoryRaw = JSON.stringify(session);
   try {
-    storage?.setItem(SESSION_KEY, JSON.stringify(session));
-  } catch {
-    // 存储写入失败（配额或隐私模式）：只保留内存中的令牌
-  }
+    if (storage) storage.setItem(SESSION_KEY, memoryRaw);
+    memoryOnly = false;
+    removeLegacy();
+  } catch { memoryOnly = true; }
 }
 
 export function clearSession(): void {
   sessionGeneration++;
   memory = undefined;
+  memoryRaw = null;
+  memoryOnly = false;
   try {
+    // Invalidate in-flight exchanges and rotations before removing the shared value.
+    storage?.setItem(EPOCH_KEY, newState());
     storage?.removeItem(SESSION_KEY);
-  } catch {
-    // 忽略
-  }
+  } catch {}
+  removeLegacy();
 }
 
 export function savePkce(pending: PkcePending): void {
   try {
     const returnHash = safeReturnHash(pending.returnHash);
-    storage?.setItem(PKCE_KEY, JSON.stringify({ state: pending.state, verifier: pending.verifier, ...(returnHash && { returnHash }) }));
+    tabStorage?.setItem(PKCE_KEY, JSON.stringify({ state: pending.state, verifier: pending.verifier, createdAt: Date.now(), epoch: epoch(), ...(returnHash && { returnHash }) }));
   } catch {
     // 忽略：回调时会因为缺少 PKCE 项而提示重新登录
   }
@@ -238,13 +273,14 @@ export function savePkce(pending: PkcePending): void {
 /** 读出并删除 PKCE 临时项。 */
 export function takePkce(): PkcePending | undefined {
   try {
-    const raw = storage?.getItem(PKCE_KEY);
-    storage?.removeItem(PKCE_KEY);
+    const raw = tabStorage?.getItem(PKCE_KEY);
+    tabStorage?.removeItem(PKCE_KEY);
     if (!raw) return undefined;
     const value: unknown = JSON.parse(raw);
     if (value && typeof value === 'object') {
       const v = value as Record<string, unknown>;
-      if (typeof v.state === 'string' && typeof v.verifier === 'string') {
+      if (typeof v.state === 'string' && typeof v.verifier === 'string' && typeof v.createdAt === 'number' &&
+          v.createdAt <= Date.now() && Date.now() - v.createdAt <= PKCE_TTL_MS && v.epoch === epoch()) {
         const returnHash = safeReturnHash(v.returnHash);
         return { state: v.state, verifier: v.verifier, ...(returnHash && { returnHash }) };
       }
@@ -270,7 +306,7 @@ function isConfig(value: unknown): value is AuthConfig {
 export function clearConfigCache(): void {
   configCache = undefined;
   try {
-    storage?.removeItem(CONFIG_KEY);
+    tabStorage?.removeItem(CONFIG_KEY);
   } catch {
     // 忽略
   }
@@ -281,7 +317,7 @@ export async function loadConfig(fetcher: Fetcher = fetch): Promise<AuthConfig> 
   if (configCache) return configCache;
   if (fetcher === fetch) {
     try {
-      const raw = storage?.getItem(CONFIG_KEY);
+      const raw = tabStorage?.getItem(CONFIG_KEY);
       if (raw) {
         const cached: unknown = JSON.parse(raw);
         if (isConfig(cached)) {
@@ -299,7 +335,7 @@ export async function loadConfig(fetcher: Fetcher = fetch): Promise<AuthConfig> 
   configCache = json;
   if (fetcher === fetch) {
     try {
-      storage?.setItem(CONFIG_KEY, JSON.stringify(json));
+      tabStorage?.setItem(CONFIG_KEY, JSON.stringify(json));
     } catch {
       // 忽略存储写入失败
     }
@@ -346,11 +382,12 @@ export function parseMeFromToken(token: string, now: number = Date.now()): Parse
 /** 生成 PKCE 临时项并返回授权地址；调用方负责跳转。 */
 export async function beginLogin(origin: string, fetcher: Fetcher = fetch, returnHash?: string): Promise<string> {
   const generation = sessionGeneration;
+  const before = epoch();
   const cfg = await loadConfig(fetcher);
   const verifier = newVerifier();
   const state = newState();
   const challenge = await challengeOf(verifier);
-  if (generation !== sessionGeneration) throw new Error('登录操作已取消，请重新登录');
+  if (generation !== sessionGeneration || epoch() !== before) throw new Error('登录操作已取消，请重新登录');
   savePkce({ state, verifier, returnHash });
   return buildAuthorizeUrl(cfg, { redirectUri: `${origin}${CALLBACK_PATH}`, state, challenge });
 }
@@ -362,6 +399,7 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
   const params = parseCallback(search);
   const pending = takePkce();
   const generation = sessionGeneration;
+  const before = epoch();
   const target = pending?.returnHash ? { returnHash: pending.returnHash } : {};
   const failure = (message: string): CallbackResult => ({ ...target, ok: false, message });
   if (params.error) return failure(`登录被拒绝：${params.errorDescription ?? params.error}`);
@@ -378,7 +416,7 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
   let res: Response;
   try {
     res = await fetcher(cfg.tokenUrl, {
-      method: 'POST',
+      method: 'POST', redirect: 'error', credentials: 'omit',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: codeExchangeBody({ code: params.code, redirectUri, clientId: cfg.clientId, verifier: pending.verifier }),
     });
@@ -388,103 +426,127 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
   const json: unknown = await res.json().catch(() => undefined);
   const session = res.ok ? parseTokenResponse(json, now) : undefined;
   if (!session) return failure('令牌换取失败，请重新登录');
-  if (generation !== sessionGeneration) return failure('登录操作已取消，请重新登录');
+  if (generation !== sessionGeneration || epoch() !== before) return failure('登录操作已取消，请重新登录');
   storeSession(session);
   return { ok: true, ...target };
 }
 
 let refreshing: Promise<Session | undefined> | undefined;
 
-/**
- * 续期：有 refresh_token 时 POST tokenUrl。成功则替换会话；失败则清空并返回 undefined。
- * 同一时间只发一次续期请求。
- */
+/** One refresh per tab, and one rotating grant per origin where Web Locks is available.
+ * Without Web Locks, reread/compare the shared session before committing or clearing. */
 export async function refreshSession(fetcher: Fetcher = fetch, now: number = Date.now()): Promise<Session | undefined> {
   if (refreshing) return refreshing;
-  refreshing = (async () => {
+  const generation = sessionGeneration;
+  const before = epoch();
+  const original = currentSession();
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  const alive = () => generation === sessionGeneration && before === epoch();
+  const run = async () => {
+    if (!alive()) return undefined;
     const current = currentSession();
     if (!current) return undefined;
-    const generation = sessionGeneration;
-    const stillCurrent = () => generation === sessionGeneration && currentSession() === current;
+    if (current !== original && !needsRefresh(current, now)) return current;
     if (!current.refreshToken) {
       if (now >= current.expiresAt) clearSession();
       return now >= current.expiresAt ? undefined : current;
     }
+    const stillCurrent = () => alive() && currentSession() === current;
+    const replacement = () => alive() ? currentSession() : undefined;
+    const cfg = await loadConfig(fetcher);
+    if (!stillCurrent()) return replacement();
+    let res: Response;
     try {
-      const cfg = await loadConfig(fetcher);
-      const res = await fetcher(cfg.tokenUrl, {
-        method: 'POST',
+      res = await fetcher(cfg.tokenUrl, {
+        method: 'POST', redirect: 'error', credentials: 'omit',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
         body: refreshBody({ refreshToken: current.refreshToken, clientId: cfg.clientId }),
       });
-      const json: unknown = await res.json().catch(() => undefined);
-      const parsed = res.ok ? parseTokenResponse(json, now) : undefined;
-      if (!stillCurrent()) return undefined;
-      if (!parsed) {
+    } catch {
+      if (!stillCurrent()) return replacement();
+      if (current.expiresAt > now) return current;
+      throw new Error('网络错误，暂时无法续期，请重试');
+    }
+    const json: unknown = await res.json().catch(() => undefined);
+    if (!stillCurrent()) return replacement();
+    const parsed = res.ok ? parseTokenResponse(json, now) : undefined;
+    if (!parsed) {
+      const code = json && typeof json === 'object' ? (json as Record<string, unknown>).error : undefined;
+      if (code === 'invalid_grant' || code === 'invalid_token' || res.status === 401) {
+        // On non-Web-Locks browsers a different tab may just have rotated.
+        // Wait briefly for its successful response before invalidating.
+        if (!locks) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          if (!stillCurrent()) return replacement();
+        }
         clearSession();
         return undefined;
       }
-      const next: Session = { ...parsed, refreshToken: parsed.refreshToken ?? current.refreshToken };
-      storeSession(next);
-      return next;
-    } catch {
-      if (stillCurrent()) clearSession();
-      return undefined;
+      if (current.expiresAt > now) return current;
+      throw new Error('暂时无法续期，请重试');
     }
+    const next: Session = { ...parsed, refreshToken: parsed.refreshToken ?? current.refreshToken };
+    storeSession(next);
+    return next;
+  };
+  refreshing = (async () => {
+    return locks ? locks.request('sck.owner.refresh', run) : run();
   })();
-  try {
-    return await refreshing;
-  } finally {
-    refreshing = undefined;
-  }
+  try { return await refreshing; } finally { refreshing = undefined; }
 }
 
-/**
- * 请求前取可用令牌：未过期且不需续期直接返回；需要续期则续期；续期失败或已过期返回 undefined。
- */
 export async function accessToken(fetcher: Fetcher = fetch, now: number = Date.now()): Promise<string | undefined> {
   const session = currentSession();
   if (!session) return undefined;
   if (!needsRefresh(session, now)) return session.accessToken;
   const next = await refreshSession(fetcher, now);
-  return next?.accessToken;
+  return next && next.expiresAt > now ? next.accessToken : undefined;
 }
 
-/** 退出：纯前端，清空内存与 sessionStorage。 */
 export function signOutLocal(): void {
   clearSession();
   clearConfigCache();
-  try {
-    storage?.removeItem(PKCE_KEY);
-  } catch {
-    // 忽略
-  }
+  try { tabStorage?.removeItem(PKCE_KEY); } catch {}
 }
 
-/**
- * No channel for embedded contexts, unrelated paths or non-secure pages. The browser
- * restricts participants by origin and storage partition. The requesting tab never
- * shares the sender's refresh credential or treats a local JWT decode as authorization.
- */
+/** Shared storage is read synchronously; the channel carries only signout hints,
+ * never access/refresh credentials. Storage events also cover suspended tabs. */
 export function openOwnerTabRelay(loggedOut: () => void): OwnerTabRelay {
   try {
     if (typeof window === 'undefined' || window.top !== window || !window.isSecureContext ||
-        !['/', CALLBACK_PATH].includes(window.location.pathname) ||
-        typeof BroadcastChannel !== 'function' || !crypto.subtle || typeof crypto.randomUUID !== 'function') return noOwnerRelay;
-    const origin = window.location.origin;
-    return makeOwnerRelay(new BroadcastChannel(OWNER_AUTH_CHANNEL), {
-      origin, read: currentSession, store: storeSession, parse: parseMeFromToken, loggedOut,
-      async verify(session, me, signal) {
-        try {
-          const response = await fetch('/api/me', { headers: { Accept: 'application/json', Authorization: 'Bearer ' + session.accessToken },
-            credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal });
-          if (!response.ok) return false;
-          const body = await response.json();
-          return body?.ok === true && body.result?.sub === me.sub && body.result.exp === me.exp &&
-            Array.isArray(body.result.roles) && body.result.roles.includes('Owner');
-        } catch { return false; }
-      },
-    });
+        !['/', CALLBACK_PATH].includes(window.location.pathname)) return noOwnerRelay;
+    const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(OWNER_AUTH_CHANNEL) : undefined;
+    const notice = () => {
+      sessionGeneration++;
+      memory = undefined;
+      memoryRaw = null;
+      memoryOnly = false;
+      removeLegacy();
+      try { tabStorage?.removeItem(PKCE_KEY); } catch {}
+      loggedOut();
+    };
+    let seenEpoch = epoch();
+    const sync = () => {
+      const changed = seenEpoch !== epoch();
+      seenEpoch = epoch();
+      if (changed || !currentSession()) notice();
+      else currentSession(); // caches always reread shared storage
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === SESSION_KEY || event.key === EPOCH_KEY || event.key === null) sync();
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'signout' && (!storage || memoryOnly)) notice();
+      else if (event.data?.type === 'signout' && (seenEpoch !== epoch() || !currentSession())) sync();
+    };
+    window.addEventListener('storage', onStorage);
+    channel?.addEventListener('message', onMessage);
+    return {
+      recover: async () => Boolean(currentSession()),
+      signout: () => { signOutLocal(); seenEpoch = epoch(); channel?.postMessage({ type: 'signout' }); },
+      cancel: () => {},
+      close: () => { window.removeEventListener('storage', onStorage); channel?.removeEventListener('message', onMessage); channel?.close(); },
+    };
   } catch { return noOwnerRelay; }
 }
 

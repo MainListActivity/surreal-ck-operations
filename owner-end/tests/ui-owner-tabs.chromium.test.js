@@ -15,10 +15,10 @@ const root = resolve(import.meta.dir, '..');
   const build = Bun.spawn([process.execPath, '--no-env-file', 'scripts/build-ui.ts'], { cwd:root, stdout:'ignore', stderr:'inherit' });
   expect(await build.exited).toBe(0);
   const reportId='report-e2e-2026', taskId='task-e2e-2026', secret=randomBytes(32);
-  let origin, authorizations=0, exchanges=0, meChecks=0;
+  let origin, authorizations=0, exchanges=0, meChecks=0, refreshes=0;
   const challenges=new Map(), projected=[];
   const ok=result=>Response.json({ok:true,result});
-  const granted=new Map();
+  const granted=new Map(), refreshGrants=new Set();
   const srv=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
     const {pathname:p,searchParams:q}=new URL(req.url);
     if(p==='/api/config')return Response.json({issuer:origin,clientId:'e2e-owner',authorizeUrl:origin+'/fixture/authorize',tokenUrl:origin+'/fixture/token',audience:'fixture-owner'});
@@ -30,12 +30,20 @@ const root = resolve(import.meta.dir, '..');
     }
     if(p==='/fixture/token'){
       const form=new URLSearchParams(await req.text()), code=form.get('code'),c=challenges.get(code);challenges.delete(code);
-      if(!c||form.get('grant_type')!=='authorization_code'||form.get('redirect_uri')!==origin+'/auth/callback'||
-        createHash('sha256').update(form.get('code_verifier')??'').digest('base64url')!==c)return new Response('invalid fixture grant',{status:400});
+      if(form.get('grant_type')==='refresh_token'){
+        const r=form.get('refresh_token');
+        if(!refreshGrants.delete(r))return Response.json({error:'invalid_grant'},{status:400});
+        refreshes++;await Bun.sleep(200);
+      }else{
+        if(!c||form.get('grant_type')!=='authorization_code'||form.get('redirect_uri')!==origin+'/auth/callback'||
+          createHash('sha256').update(form.get('code_verifier')??'').digest('base64url')!==c)return new Response('invalid fixture grant',{status:400});
+        exchanges++;
+      }
       const exp=Math.floor(Date.now()/1000)+600,sub='synthetic-local-owner';
       const access=await new SignJWT({sub,ac:'owner',rl:['Owner']}).setProtectedHeader({alg:'HS256'}).setIssuer(origin).setAudience('fixture-owner').setExpirationTime(exp).sign(secret);
-      granted.set(access,{sub,exp,roles:['Owner']}); exchanges++;
-      return Response.json({access_token:access,token_type:'Bearer',expires_in:600,refresh_token:crypto.randomUUID()});
+      granted.set(access,{sub,exp,roles:['Owner']});
+      const refresh_token=crypto.randomUUID();refreshGrants.add(refresh_token);
+      return Response.json({access_token:access,token_type:'Bearer',expires_in:600,refresh_token});
     }
     if(p==='/api/me'||p==='/api/cmd'){
       const access=(req.headers.get('authorization')??'').replace(/^Bearer /,'');
@@ -88,18 +96,29 @@ const root = resolve(import.meta.dir, '..');
       await wd('POST',sid+'/window',{handle}); await nav(origin+'/'+target);
       return handle;
     };
-    const dailyTab=await newTab(daily); await untilText('合成正文独有标记');
+    // Close the only authenticated tab. A truly independent about:blank tab
+    // remains so WebDriver's browser session itself survives.
+    const {handle:blank}=await wd('POST',sid+'/window/new',{type:'tab'});
+    await wd('POST',sid+'/window',{handle:first});
+    await wd('DELETE',sid+'/window');
+    await wd('POST',sid+'/window',{handle:blank});
+    await nav(origin+'/'+daily); const dailyTab=blank; await untilText('合成正文独有标记');
     expect(await script('return location.hash')).toBe(daily);
-    expect(await script('return Boolean(JSON.parse(sessionStorage.getItem("sck.owner.session")).refreshToken)')).toBe(false);
+    expect(await script('return Boolean(JSON.parse(localStorage.getItem("sck.owner.session")).refreshToken)')).toBe(true);
     const task='#coordination-tasks/'+taskId, taskTab=await newTab(task);await untilText(taskId);
     expect(await script('return document.querySelector(".ct-task-id code")?.textContent')).toBe(taskId);
     expect(await script('return location.hash')).toBe(task);
-    expect([authorizations,exchanges,meChecks]).toEqual([1,1,2]);
+    expect([authorizations,exchanges,meChecks]).toEqual([1,1,0]);
+    // Expired local access metadata must renew silently, without the login card.
+    await script('const s=JSON.parse(localStorage.getItem("sck.owner.session"));s.expiresAt=Date.now()-1;localStorage.setItem("sck.owner.session",JSON.stringify(s));');
+    const expiredTab=await newTab(daily);await untilText('合成正文独有标记');
+    expect([authorizations,exchanges,meChecks,refreshes]).toEqual([1,1,0,1]);
+    expect(await script('return location.hash')).toBe(daily);
     expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
     await script('document.querySelector("button.signout").click()');
-    for(const handle of [taskTab,dailyTab,first]){
+    for(const handle of [taskTab,dailyTab,expiredTab]){
       await wd('POST',sid+'/window',{handle});await untilText('用 ma_hono 账号登录');
-      expect(await script('return sessionStorage.getItem("sck.owner.session")===null')).toBe(true);
+      expect(await script('return localStorage.getItem("sck.owner.session")===null && sessionStorage.getItem("sck.owner.session")===null')).toBe(true);
     }
     expect(challenges.size).toBe(0);
   }finally{

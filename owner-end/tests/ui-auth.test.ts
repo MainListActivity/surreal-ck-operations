@@ -130,7 +130,7 @@ describe('令牌与续期', () => {
     expect(needsRefresh({ accessToken: 'a', expiresAt: now + 59_000 }, now)).toBe(true);
   });
 
-  test('会话同步到 sessionStorage 键 sck.owner.session，清空时移除', () => {
+  test('会话同步到 localStorage 键 sck.owner.session，清空时移除', () => {
     storeSession({ accessToken: 'a', refreshToken: 'r', expiresAt: 5 });
     expect(JSON.parse(storage.getItem(SESSION_KEY) ?? 'null')).toEqual({ accessToken: 'a', refreshToken: 'r', expiresAt: 5 });
     clearSession();
@@ -332,7 +332,8 @@ describe('登录后仅回到本标签的白名单深链', () => {
     const {fetcher}=fakeFetch(()=>Response.json({access_token:'fixture',expires_in:300}));
     await beginLogin('https://owner.example.test',fetcher,'#//outside');
     expect(JSON.parse(storage.getItem(PKCE_KEY)!)).not.toHaveProperty('returnHash');
-    storage.setItem(PKCE_KEY, JSON.stringify({state:'s',verifier:'v',returnHash:'//outside.example'}));
+    savePkce({state:'s',verifier:'v'});
+    storage.setItem(PKCE_KEY, JSON.stringify({...JSON.parse(storage.getItem(PKCE_KEY)!),returnHash:'//outside.example'}));
     expect(await completeLogin('?code=c&state=s&returnHash=%23staff','https://owner.example.test',fetcher)).toEqual({ok:true});
   });
   test('401 重新登录后准确回到此前协调任务',async()=>{
@@ -364,4 +365,71 @@ describe('登录后仅回到本标签的白名单深链', () => {
     const relay=openOwnerTabRelay(()=>{throw Error('must not fire');});
     expect(await relay.recover()).toBe(false);relay.signout();relay.close();
   });
+});
+
+describe('共享持久会话', () => {
+  test('旧版合法会话只迁移一次，PKCE 仍为本标签独有；全局登出不能复活旧会话', () => {
+    const shared = new MemoryStorage(), tab = new MemoryStorage();
+    const exp = Math.floor(Date.now()/1000) + 3600;
+    const old = { accessToken: jwtWith({sub:'boss', ac:'owner', rl:['Owner'], exp}), refreshToken:'fixture', expiresAt:exp*1000 };
+    tab.setItem(SESSION_KEY, JSON.stringify(old));
+    setAuthStorage(shared, tab);
+    expect(currentSession()).toEqual(old);
+    expect(tab.getItem(SESSION_KEY)).toBeNull();
+    expect(JSON.parse(shared.getItem(SESSION_KEY)!)).toEqual(old);
+    savePkce({state:'s',verifier:'v'});
+    expect(shared.getItem(PKCE_KEY)).toBeNull();
+    expect(tab.getItem(PKCE_KEY)).not.toBeNull();
+    signOutLocal();
+    tab.setItem(SESSION_KEY, JSON.stringify(old));
+    expect(currentSession()).toBeUndefined();
+    expect(tab.getItem(SESSION_KEY)).toBeNull();
+  });
+  test('过期但刷新暂时失败不清掉共享会话，随后成功可恢复', async () => {
+    const stale = {accessToken:'old', refreshToken:'rotate', expiresAt:1000};
+    storeSession(stale);
+    const {fetcher} = fakeFetch(() => Response.json({error:'temporarily_unavailable'}, {status:503}));
+    await expect(refreshSession(fetcher,2000)).rejects.toThrow('暂时无法续期');
+    expect(currentSession()).toEqual(stale);
+    const ready = fakeFetch(() => Response.json({access_token:'new',refresh_token:'rotated',expires_in:3600}));
+    expect(await refreshSession(ready.fetcher,2000)).toMatchObject({accessToken:'new',refreshToken:'rotated'});
+  });
+  test('远端持久化刷新与登出立即可见；迟到 401 不删除新会话', async () => {
+    storeSession({accessToken:'old',refreshToken:'r',expiresAt:100});
+    storage.setItem(SESSION_KEY,JSON.stringify({accessToken:'new',refreshToken:'r2',expiresAt:10000}));
+    expect(currentSession()?.accessToken).toBe('new');
+    await outcomeOf(Response.json({error:{code:'unauthorized'}},{status:401}), 'old');
+    expect(currentSession()?.accessToken).toBe('new');
+    storage.removeItem(SESSION_KEY);
+    expect(currentSession()).toBeUndefined();
+  });
+  test('过期 PKCE 只消费一次，不发换票请求', async () => {
+    savePkce({state:'s',verifier:'v'});
+    storage.setItem(PKCE_KEY, JSON.stringify({...JSON.parse(storage.getItem(PKCE_KEY)!),createdAt:Date.now()-600001}));
+    const {fetcher,calls}=fakeFetch(()=>Response.json({access_token:'fixture',expires_in:300}));
+    expect((await completeLogin('?code=c&state=s','https://owner.example.test',fetcher)).ok).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+test('Web Locks 获取后重读共享旋转结果；锁前过期 token 不重复兑换', async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  let received = '';
+  Object.defineProperty(navigator, 'locks', { configurable:true, value:{
+    request:async(name:string, run:()=>Promise<unknown>) => {
+      received=name;
+      storage.setItem(SESSION_KEY, JSON.stringify({accessToken:'fresh-other-tab',refreshToken:'r2',expiresAt:10_000_000}));
+      return run();
+    }
+  }});
+  try {
+    storeSession({accessToken:'expired',refreshToken:'r1',expiresAt:1});
+    const {fetcher,calls}=fakeFetch(()=>Response.json({error:'invalid_grant'},{status:400}));
+    expect((await refreshSession(fetcher,1000))?.accessToken).toBe('fresh-other-tab');
+    expect(received).toBe('sck.owner.refresh');
+    expect(calls).toHaveLength(0);
+  } finally {
+    if(previous) Object.defineProperty(navigator,'locks',previous);
+    else Reflect.deleteProperty(navigator,'locks');
+  }
 });
