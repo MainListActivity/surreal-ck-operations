@@ -308,6 +308,10 @@ export interface CloudAssetExecRunner {
 export function controlledPolicyOf(asset: ReturnType<typeof resolveComputeAsset>): ControlledCommandPolicy {
   return asset.policy;
 }
+export const CLOUD_ASSET_QUEUE_BUFFER_SEC=60;
+export const CLOUD_ASSET_MAX_WINDOW_MS=190_000;
+export const CLOUD_ASSET_MIN_REMAINING_MS=1000;
+
 export function boundedCloudAssetTimeout(value:unknown):number {
   if(value===undefined)return 30;
   if(typeof value!=='number'||!Number.isInteger(value)||value<1||value>120)
@@ -331,7 +335,9 @@ export function cloudAssetAuditAction(args:unknown):'assets'|'exec'|'invalid' {
   return action==='assets'||action==='exec'?action:'invalid';
 }
 export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAssetAuth,deps:{
-  db:Surreal;exec?:CloudAssetExecRunner;now?:number;
+  db:Surreal;exec?:CloudAssetExecRunner;now?:()=>number;
+  /** Internal-only deadline for the MCP handler's final live grant check. */
+  onDeadline?:(expiresAt:number)=>void;
   /** Durable allow audit must succeed before any job is created. */
   beforeExec:(entry:{project:string;asset:string;unit?:string})=>Promise<void>;
 }):Promise<unknown>{
@@ -358,13 +364,19 @@ export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAs
   // raw path, literal, command or fields from an unvalidated request.
   await deps.beforeExec({project,asset:asset.assetId,...(plan.kind==='service-restart'?{unit:plan.unit}:{})});
   if(!deps.exec)throw new CompanyError('not_configured','asset_execution_not_configured');
-  const now=deps.now??Date.now(),expiresAt=Math.min(ctx.tokenExpiresAt,now+(timeoutSec+20)*1000);
-  if(expiresAt<=now+(timeoutSec+1)*1000)throw new CompanyError('forbidden','asset_authorization_expires');
+  const clock=deps.now??Date.now;
+  const now=clock(),expiresAt=Math.min(ctx.tokenExpiresAt,now+(timeoutSec+CLOUD_ASSET_QUEUE_BUFFER_SEC)*1000);
+  // The requested execution time is a ceiling, not a minimum. A short-lived
+  // credential may still authorize a shorter command, never a longer job.
+  if(!Number.isFinite(expiresAt)||expiresAt<=now+CLOUD_ASSET_MIN_REMAINING_MS)
+    throw new CompanyError('forbidden','asset_authorization_expires');
+  deps.onDeadline?.(expiresAt);
   // The queue never sees a private search literal, raw path or pipeline. Only
   // apply the original filters to the already-safe bounded returned projection.
   const result=await deps.exec.runAsset({subject:ctx.subject,projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
     tenantId:ctx.tenantId,scope:ctx.scope,expiresAt:new Date(expiresAt).toISOString(),project,assetId:asset.assetId,
     plan:cloudAssetJobPlan(project,asset.assetId,ctx.scope,{...plan,pipeline:[]}),timeoutSec});
+  if(expiresAt<=clock())throw new CompanyError('forbidden','asset_authorization_expires');
   // Defence in depth against old/malformed runner output: filter only the
   // fully redacted text, never use or expose raw log lines or search literals.
   const isLog=plan.kind==='log-tail'||plan.kind==='journal-log';

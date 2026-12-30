@@ -14,7 +14,7 @@ import {MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput} from '../../src/mcp-boun
 import {compileControlledCommand} from '../../src/cloud/controlled-command.ts';
 import {CompanyError} from '../../src/core-errors.ts';
 import {LEGACY_SSH_HOSTS,resolveComputeAsset,resolveLocalComputePolicy} from '../../src/cloud/compute-assets.ts';
-import {executeMcpBoundJob} from '../../src/mcp-bound-exec.ts';
+import {executeMcpBoundJob,type McpBoundExecDeps} from '../../src/mcp-bound-exec.ts';
 import {OpsJobRunner} from '../../src/cloud/ops-jobs.ts';
 import {createMcpJobRunners} from '../src/mcp-job-runners.ts';
 import {enqueueJob,readJob} from '../src/jobs.ts';
@@ -49,13 +49,14 @@ async function connect(){
 async function grant(projects=['sck_company'],roles=['engineering']){
   await company.db.query('UPSERT ONLY $r CONTENT $g;',{r:coordinationRecord('grant',sub),g:{subject:sub,enabled:true,projects,roles,tasks:[],codeProjects:projects}});
 }
-function queueRunner(runnerId:string){
+type FixtureAssetExecute=NonNullable<McpBoundExecDeps['assetExec']>['execute'];
+function queueRunner(runnerId:string,execute?:FixtureAssetExecute){
  return new OpsJobRunner({db:company.db,runner:runnerId,runnerOnlyCommands:new Set(),
    opsCall:async()=>{throw Error('legacy path should not run')},runnerOnly:async()=>{throw Error('unexpected owner route')},
    hostExec:async()=>{throw Error('unrestricted host.exec should not run')},mcpBound:async job=>executeMcpBoundJob(job.command,job.input,{
      db:company.db,ops:{mcpBoundCall:async()=>{throw Error('legacy broker should not run')}},assetExec:{
        runnerId,actor:job.actor,jobId:job.jobId,
-       execute:async(asset,policy,plan)=>{calls.push(asset.kind+':'+asset.assetId+':'+plan.kind);
+       execute:execute??(async(asset,policy,plan)=>{calls.push(asset.kind+':'+asset.assetId+':'+plan.kind);
          expect(asset.assetId).toBe(selected);
          expect(policy.platform).toBe(asset.kind==='ssh'?'linux':'darwin');
          // Synthetic executor is an injected transport, never a real restart or
@@ -75,7 +76,7 @@ function queueRunner(runnerId:string){
          }
          if(changeGrantAfterExec)await grant(['other']);
          return {exitCode:0,timedOut:false,truncated:false,stdout:plan.kind==='health'?'health=ok\nfixture=synthetic':asset.kind+' fixture output',stderr:''};
-       }
+       })
      }
    })});
 }
@@ -94,14 +95,15 @@ beforeAll(async()=>{
   await grant();key=await keyFixture();
 },90000);
 afterAll(async()=>{if(!on)return;installLandscapeSource(undefined);await company?.close().catch(()=>{});proc?.kill();await proc?.exited;if(dir)rmSync(dir,{recursive:true,force:true});});
-async function rpc(args:Record<string,unknown>,withRunner=true,waitMs=5000,requestedScope:'product.iterate'|'product.ops'=scope){
- const token=await signToken(key,{sub,ac:'agent',scope:requestedScope},{audience:origin+'/api/mcp'});
+async function rpc(args:Record<string,unknown>,withRunner=true,waitMs=5000,requestedScope:'product.iterate'|'product.ops'=scope,
+ options:{expiresIn?:string;defaultWait?:boolean}={}){
+ const token=await signToken(key,{sub,ac:'agent',scope:requestedScope},{audience:origin+'/api/mcp',expiresIn:options.expiresIn});
  tokenSids.set(token,sid);
  const introspect=async(input:RequestInfo|URL,init?:RequestInit)=>{
    const form=await new Request(input,init).formData();
    const found=tokenSids.get(String(form.get('token')));return Response.json(found?{active:true,session_id:found}:{active:false});
  };
- const deps=createMcpJobRunners({db:connect,waitMs});
+ const deps=createMcpJobRunners({db:connect,...(options.defaultWait?{}:{waitMs})});
  const response=await handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json',accept:'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'cloud_diagnose',arguments:args}})}),
   {cfg,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch,
     ...(withRunner?{cloudAssetExec:deps.cloudAssetExec}:{}),cloudDiagnose:{run:async input=>({env:input.env??'production',summary:{fixtureLegacy:input.opsTool}})}});
@@ -249,6 +251,164 @@ run('阶段D default asset IDs flow through actual HTTP, canonical durable jobs 
    expect((await rpc({action:'exec',project:'sck_company',asset:'arm-free-1',command:'systemctl restart sck-owner-backend.service'})).isError).toBe(true);
  }finally{usingDefaults=false;installLandscapeSource(()=>landscape);}
 },60000);
+run('six concurrent authorized HTTP jobs survive actual serial queue >20s; remaining signed budget is enforced',async()=>{
+ const defaults=structuredClone(landscape) as any;
+ delete defaults.hosts[0].compute.diagnostics;delete defaults.hosts[1].compute.diagnostics;
+ defaults.hosts[0].address=LEGACY_SSH_HOSTS['arm-free-1'].address;
+ installLandscapeSource(()=>defaults);
+ try{
+   const requested=[
+     {asset:'arm-free-1',command:'journalctl -u sck-owner-backend.service -n 20 | grep -F 0.13.177'},
+     {asset:'mac-native',command:'readlink current'},
+     {asset:'mac-native',command:'ls -la logs'},
+     {asset:'mac-native',command:'version'},
+     {asset:'mac-native',command:'tail -n 5 native-runner'},
+     {asset:'mac-native',command:'ls -la releases'},
+   ];
+   const keyOf=(asset:string,plan:{kind:string;sourceId?:string})=>asset+':'+plan.kind+':'+(plan.sourceId??'');
+   type QueueRow={id:RecordId;input:string;created_at:unknown};
+   type Observation={key:string;expires:number;queuedMs:number;effectiveSec:number;remainingMs:number};
+   const rowsByPlan=new Map<string,{jobId:string;expires:number;created:number}>();
+   const observations:Observation[]=[];
+   const start=Date.now();
+   // Five shortened, signed synthetic tokens bound the job to <49s; one
+   // normal token measures the gateway's independent 30+60s queue window.
+   // No test-clock replacement: this is a real wall-clock queued interval.
+   const pending=requested.map((args,i)=>rpc({project:'sck_company',action:'exec',timeoutSec:30,...args},true,0,scope,
+     {defaultWait:true,expiresIn:i===5?'15m':'49s'}));
+   let rows:QueueRow[]=[];
+   for(let i=0;i<125;i++){
+     [rows]=await company.db.query<[QueueRow[]]>("SELECT id,input,created_at FROM ops_job WHERE state='queued' AND command=$command;",{command:MCP_CLOUD_ASSET_JOB});
+     if(rows.length===6)break;await Bun.sleep(40);
+   }
+   expect(rows).toHaveLength(6);
+   for(const r of rows){
+     const job=parseMcpCloudAssetJobInput(JSON.parse(r.input));
+     const created=Date.parse(String(r.created_at)),expires=Date.parse(job.expiresAt);
+     expect(Number.isFinite(created)).toBe(true);
+     expect(job.timeoutSec).toBe(30);
+     expect(job.plan.pipeline).toEqual([]);
+     expect(r.input).not.toContain('grep -F');
+     expect(expires-created).toBeGreaterThan(30_000);
+     const planKey=keyOf(job.assetId,job.plan as {kind:string;sourceId?:string});
+     if(planKey==='mac-native:dir-list:releases'){
+       expect(expires-created).toBeGreaterThan(88_000);
+       expect(expires-created).toBeLessThanOrEqual(90_100);
+     }else{
+       expect(expires-created).toBeGreaterThan(40_000);
+       expect(expires-created).toBeLessThanOrEqual(49_000);
+     }
+     rowsByPlan.set(planKey,{jobId:String(r.id.id),created,expires});
+   }
+   expect(rowsByPlan.size).toBe(6);
+   // All six are durably queued before draining. A different runner cannot
+   // claim even a single one; the registered worker processes them serially.
+   const wrong=queueRunner('other-runner');
+   expect(await wrong.drain()).toBe(0);
+   let active=0,maxActive=0;
+   const runner=queueRunner('native:mac-native',async(asset,policy,plan,effectiveSec)=>{
+     const planKey=keyOf(asset.assetId,plan as {kind:string;sourceId?:string}),row=rowsByPlan.get(planKey);
+     expect(row).toBeDefined();expect(policy.platform).toBe(asset.assetId==='arm-free-1'?'linux':'darwin');
+     const at=Date.now(),remainingMs=row!.expires-at;
+     const next={key:planKey,expires:row!.expires,queuedMs:at-row!.created,effectiveSec,remainingMs};
+     expect(effectiveSec).toBeGreaterThanOrEqual(1);expect(effectiveSec).toBeLessThanOrEqual(30);
+     expect(effectiveSec*1000).toBeLessThanOrEqual(remainingMs+100);
+     expect(Date.now()+effectiveSec*1000).toBeLessThanOrEqual(row!.expires+100);
+     observations.push(next);active++;maxActive=Math.max(maxActive,active);
+     try{
+       // Fixed artificial transport delay, NOT production SSH. No real
+       // commands or service restarts are invoked. It must fit the genuine
+       // timeout granted to this first serial operation.
+       if(observations.length===1){expect(effectiveSec).toBeGreaterThanOrEqual(23);await Bun.sleep(22_000);}
+       const stdout=plan.kind==='journal-log'?'2026-12-30T12:00:00Z INFO fixture 0.13.177 ready':plan.kind==='dir-link'?'target=plugin-releases/'+'a'.repeat(40)+'/runtime':plan.kind==='runtime-version'?'version=0.13.177\nsha='+'a'.repeat(40):'synthetic diagnostic result';
+       return {exitCode:0,timedOut:false,truncated:false,stdout,stderr:''};
+     }finally{active--;}
+   });
+   const count=await runner.drain(),responses=await Promise.all(pending);
+   expect(count).toBe(6);expect(maxActive).toBe(1);
+   expect(Date.now()-start).toBeGreaterThanOrEqual(22_000);
+   const delayed=observations.filter(o=>o.queuedMs>20_000&&o.effectiveSec<30);
+   expect(delayed.length).toBeGreaterThanOrEqual(4);
+   expect(delayed.every(o=>o.remainingMs<30_000&&o.effectiveSec*1000<=o.remainingMs+100)).toBe(true);
+   for(let i=0;i<responses.length;i++){
+     const result=responses[i]!;
+     expect(result.isError).not.toBe(true);
+     expect(result.structuredContent).toMatchObject({asset:requested[i]!.asset,exitCode:0,timedOut:false});
+     const stored=await readJob(company.db,result.structuredContent.jobId);
+     expect(stored?.state).toBe('done');expect(stored?.runner).toBe('native:mac-native');
+     expect(rows.some(row=>String(row.id.id)===result.structuredContent.jobId)).toBe(true);
+   }
+   expect(new Set(responses.map(r=>r.structuredContent.jobId)).size).toBe(6);
+   expect(responses[0]!.structuredContent.stdout).toContain('0.13.177 ready');
+   // Actual elapsed queue/timeout numbers only, no synthetic token or URL.
+   console.log('asset serial fixture evidence',JSON.stringify(observations.map(({key,queuedMs,effectiveSec,remainingMs})=>({key,queuedMs,effectiveSec,remainingMs}))));
+ }finally{installLandscapeSource(()=>landscape);}
+},90000);
+
+run('real serial runner rejects a truly expired late result without returning its synthetic output',async()=>{
+ const asset=resolveComputeAsset('sck_company','mac-native',scope),lateMarker='synthetic late result must not be delivered';
+ const expires=Date.now()+3500;
+ const job=parseMcpCloudAssetJobInput({subject:sub,projects:['sck_company'],roles:['engineering'],expiresAt:new Date(expires).toISOString(),
+   sessionId:sid,tenantId:tenant,scope,project:'sck_company',assetId:asset.assetId,timeoutSec:30,plan:compileControlledCommand('uname',asset.policy)});
+ let executions=0;
+ const id=await enqueueJob(company.db,{command:MCP_CLOUD_ASSET_JOB,input:job as unknown as Record<string,unknown>,actor:'mcp:'+sub,actorKind:'agent'});
+ const runner=queueRunner('native:mac-native',async(_,__,___,effectiveSec)=>{
+   executions++;expect(effectiveSec).toBeGreaterThanOrEqual(1);expect(effectiveSec).toBeLessThan(30);
+   expect(Date.now()+effectiveSec*1000).toBeLessThanOrEqual(expires+100);
+   // Intentionally misbehaving synthetic transport: waits past the job
+   // deadline even after being given the smaller legitimate execution cap.
+   // No real task/process is started; authorization must still fence result.
+   await Bun.sleep(Math.max(0,expires-Date.now())+100);
+   return {exitCode:0,timedOut:false,truncated:false,stdout:lateMarker,stderr:''};
+ });
+ expect(await runner.drain()).toBe(1);expect(executions).toBe(1);
+ const stored=await readJob(company.db,id);
+ expect(stored?.state).toBe('error');expect(String(stored?.error)).toContain('forbidden');
+ expect(JSON.stringify(stored)).not.toContain(lateMarker);
+},20000);
+
+run('release SHA remains exact through real MCP HTTP, fork job storage and gateway literal projection',async()=>{
+  const defaults=structuredClone(landscape) as any;
+  delete defaults.hosts[0].compute.diagnostics;delete defaults.hosts[1].compute.diagnostics;
+  defaults.hosts[0].address=LEGACY_SSH_HOSTS['arm-free-1'].address;
+  installLandscapeSource(()=>defaults);
+  const sha='1234567890abcdef1234567890abcdef12345678';
+  const secret='9876543210fedcba9876543210fedcba98765432';
+  const target='target=plugin-releases/'+sha+'/runtime';
+  const runner=queueRunner('native:mac-native',async(_asset,_policy,plan)=>{
+    const stdout=plan.kind==='dir-link'?'targetWithinRegisteredRoot=true\n'+target
+      :plan.kind==='dir-stat'?'targetWithinRegisteredRoot=true\n'+target+'\nkind=symlink\ntargetKind=directory'
+      :plan.kind==='runtime-version'?'version=0.13.177\nsha='+sha
+      :plan.kind==='journal-log'?JSON.stringify({version:'0.13.177',sha,token:secret,headers:{Authorization:secret}})+'\nAuthorization: Bearer '+secret+'\nsha='+secret
+      :'unexpected fixture plan';
+    return {exitCode:0,timedOut:false,truncated:false,stdout,stderr:''};
+  });
+  try{
+    const request=async(asset:string,command:string)=>{
+      const pending=rpc({action:'exec',project:'sck_company',asset,command,timeoutSec:5});
+      for(let i=0;i<100;i++){
+        const [rows]=await company.db.query<[unknown[]]>("SELECT id FROM ops_job WHERE state='queued' AND command=$command;",{command:MCP_CLOUD_ASSET_JOB});
+        if(rows.length)break;await Bun.sleep(40);
+      }
+      expect(await runner.drain()).toBe(1);
+      const result=await pending;expect(result.isError).not.toBe(true);
+      const job=await readJob(company.db,result.structuredContent.jobId);
+      expect(job?.state).toBe('done');
+      // True queued result is serialized by storeCloudAssetResult, read and
+      // returned through the actual authenticated HTTP MCP path.
+      expect(JSON.stringify(job)).not.toContain(secret);
+      expect(JSON.stringify(result)).not.toContain(secret);
+      expect(JSON.stringify(job)).toContain(sha);
+      return result.structuredContent.stdout;
+    };
+    expect(await request('mac-native','readlink current | grep -F '+sha)).toBe(target+'\n');
+    const stat=await request('mac-native','stat current');expect(stat).toContain(target);expect(stat).toContain('targetKind=directory');
+    expect(await request('mac-native','version')).toBe('version=0.13.177\nsha='+sha);
+    const logged=await request('arm-free-1','journalctl -u sck-owner-backend.service -n 5 | grep -F 0.13.177');
+    expect(JSON.parse(logged)).toEqual({version:'0.13.177',sha,token:'[redacted]',headers:'[redacted]'});
+  }finally{installLandscapeSource(()=>landscape);}
+},60000);
+
 run('queued job loses current grant/session: target runner rejects before real execution',async()=>{
  const asset=resolveComputeAsset('sck_company','mac-native',scope);
  const make=()=>parseMcpCloudAssetJobInput({subject:sub,projects:['sck_company'],roles:['engineering'],expiresAt:new Date(Date.now()+30000).toISOString(),

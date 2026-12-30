@@ -38,7 +38,7 @@ import { audit } from './command-guard.ts';
 import { mcpAgentSessionAllowed } from './mcp-agent-access.ts';
 import { cloudAgentScopes } from './mcp-scopes.ts';
 import { resolveComputeAsset } from './cloud/compute-assets.ts';
-import { controlledPolicyOf, cloudAssetJobPlan, cloudAssetNeedOf, type CloudAssetJobRequest } from './mcp-cloud-diagnose.ts';
+import { controlledPolicyOf, cloudAssetJobPlan, cloudAssetNeedOf, CLOUD_ASSET_MAX_WINDOW_MS, CLOUD_ASSET_MIN_REMAINING_MS, type CloudAssetJobRequest } from './mcp-cloud-diagnose.ts';
 import type { ControlledCommandPolicy,ControlledPlan } from './cloud/controlled-command.ts';
 
 
@@ -144,7 +144,7 @@ async function executeMcpAssetJob(input:Record<string,unknown>,deps:McpBoundExec
     const job=parseMcpCloudAssetJobInput(input);
     const now=deps.now?.()??Date.now();
     const expires=Date.parse(job.expiresAt);
-    if(expires>now+150_000||expires<=now+job.timeoutSec*1000)fail('forbidden','asset_job_deadline');
+    if(expires>now+CLOUD_ASSET_MAX_WINDOW_MS||expires<=now+CLOUD_ASSET_MIN_REMAINING_MS)fail('forbidden','asset_job_deadline');
     const asset=await assertMcpAssetAuthorized(deps,job,now);
     // Verify canonical argv plan again under the current policy.
     const plan=cloudAssetJobPlan(job.project,job.assetId,job.scope,job.plan);
@@ -153,17 +153,22 @@ async function executeMcpAssetJob(input:Record<string,unknown>,deps:McpBoundExec
     // Authority might change during a potentially slow database/audit write.
     const liveAsset=await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
     const livePlan=cloudAssetJobPlan(job.project,job.assetId,job.scope,plan);
-    const remaining=Math.floor((expires-(deps.now?.()??Date.now()))/1000);
-    if(remaining<job.timeoutSec)fail('forbidden','asset_job_deadline');
     // A changed binding cannot redirect an already-authorized command
     // between audit and actual execution.
     if(JSON.stringify(liveAsset)!==JSON.stringify(asset))fail('forbidden','asset_policy_changed');
-    const result=await actor.execute(liveAsset,controlledPolicyOf(liveAsset),livePlan,job.timeoutSec);
+    // Compute the final ceiling after re-authorization and policy validation,
+    // immediately before execution. Floor so queue delay never expands it.
+    const remainingMs=expires-(deps.now?.()??Date.now());
+    if(remainingMs<=CLOUD_ASSET_MIN_REMAINING_MS)fail('forbidden','asset_job_deadline');
+    const effectiveTimeoutSec=Math.min(job.timeoutSec,Math.floor(remainingMs/1000));
+    const result=await actor.execute(liveAsset,controlledPolicyOf(liveAsset),livePlan,effectiveTimeoutSec);
     if(typeof result.exitCode==='number'&&Number.isSafeInteger(result.exitCode))exitCode=result.exitCode;
     const after=await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
     cloudAssetJobPlan(job.project,job.assetId,job.scope,livePlan);
     if(JSON.stringify(after)!==JSON.stringify(liveAsset))fail('forbidden','asset_policy_changed');
+    if(expires<=(deps.now?.()??Date.now()))fail('forbidden','asset_job_deadline');
     await auditStage(result.exitCode===0&&!result.timedOut?'ok':'error',result.exitCode===0&&!result.timedOut?'completed':'failed');
+    if(expires<=(deps.now?.()??Date.now()))fail('forbidden','asset_job_deadline');
     return {asset:asset.assetId,...result};
   }catch(error){
     const code=error instanceof CompanyError&&['invalid','forbidden','not_configured','upstream_error'].includes(error.code)?error.code:'upstream_error';

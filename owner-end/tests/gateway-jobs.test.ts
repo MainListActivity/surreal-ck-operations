@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { RecordId } from 'surrealdb';
+import { RecordId, type Surreal } from 'surrealdb';
 
 import { CompanyError } from '../../src/core-errors.ts';
 import { failureOf, STATUS_OF } from '../src/errors.ts';
@@ -155,6 +155,14 @@ describe('等待结果（waitForJob）', () => {
     const outcome = await waitForJob(db, 'j3', 0);
     expect(outcome).toEqual({ state: 'pending' });
     expect(Date.now() - started).toBeLessThan(400);
+  });
+
+  test('asset strict deadline refuses a done read that returns after budget; legacy still reads at zero', async()=>{
+    const row={state:'done',result:JSON.stringify({ok:true})};
+    const slowDb={query:async()=>{await Bun.sleep(35);return [[row]];}} as unknown as Surreal;
+    expect(await waitForJob(slowDb,'asset-fixture',10,true)).toEqual({state:'pending'});
+    const {db}=fakeDb(()=>[row]);
+    expect(await waitForJob(db,'legacy-fixture',0)).toEqual({state:'done',result:{ok:true}});
   });
 
   test('任务不存在且等待 0 毫秒：返回 pending', async () => {

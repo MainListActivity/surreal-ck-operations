@@ -90,8 +90,9 @@ export function createOwnerServer(options: OwnerServerOptions) {
         body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
       });
       if (incoming.pathname === '/api/events') server.timeout(request, 0);
-      // Controlled jobs are bounded to 120s + queue margin; avoid closing an otherwise valid MCP POST at the default idle threshold.
-      if(request.method==='POST'&&['/api/mcp','/api/mcp/self-upgrade','/api/mcp/product-dev','/api/mcp/product-ops'].includes(incoming.pathname))server.timeout(request,155);
+      // Asset jobs have at most 120s execution + 60s queue budget; leave
+      // bounded time for authentication/response without extending the grant.
+      if(request.method==='POST'&&['/api/mcp','/api/mcp/self-upgrade','/api/mcp/product-dev','/api/mcp/product-ops'].includes(incoming.pathname))server.timeout(request,200);
       // 原样交还 Response：Bun 负责背压和断开 cancel，不读取或复制响应正文。
       return handle(forwarded, options.env);
     },

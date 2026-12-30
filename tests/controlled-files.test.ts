@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { compileControlledCommand,type ControlledCommandPolicy } from '../src/cloud/controlled-command.ts';
 import { executeControlledFileProjection } from '../src/cloud/controlled-files.ts';
+import { storeCloudAssetResult } from '../src/cloud/ops-jobs.ts';
 import { holdRegisteredPath } from '../src/cloud/controlled-dirfd.ts';
 
 const os=platform()==='darwin'?'darwin':'linux';
@@ -32,8 +33,14 @@ test('actual same uid dirfd log, release listing, current symlink and stat; exte
     const listing=await run('ls -la releases',p);
     expect(listing.stdout).toContain('directory '+version);expect(listing.stdout).toContain('directories=1');expect(listing.truncated).toBe(false);
     expect((await run('stat releases',p)).stdout).toContain('kind=directory');
-    expect((await run('readlink current',p)).stdout).toContain('target=plugin-releases/'+version+'/runtime');
-    expect((await run('stat current',p)).stdout).toContain('targetKind=directory');
+    const linkResult=await run('readlink current',p),statResult=await run('stat current',p);
+    expect(linkResult.stdout).toContain('target=plugin-releases/'+version+'/runtime');
+    expect(statResult.stdout).toContain('targetKind=directory');
+    for(const projected of [linkResult,statResult]){
+      const saved=JSON.parse(storeCloudAssetResult({asset:'mac-native',exitCode:0,timedOut:false,stderr:'',...projected}));
+      expect(saved.stdout).toContain('target=plugin-releases/'+version+'/runtime');
+      expect(saved.stdout).toBe(projected.stdout);
+    }
     chmodSync(log,0o620);await expect(run('tail -n 2 runner',p)).rejects.toMatchObject(noConfig);chmodSync(log,0o600);
     chmodSync(logs,0o720);await expect(run('tail -n 2 runner',p)).rejects.toMatchObject(noConfig);chmodSync(logs,0o700);
     const hard=join(logs,'copy.log');linkSync(log,hard);await expect(run('tail -n 2 runner',p)).rejects.toMatchObject(noConfig);rmSync(hard);
