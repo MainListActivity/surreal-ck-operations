@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { compileControlledCommand, type ControlledCommandPolicy } from '../src/cloud/controlled-command.ts';
 import { controlledSshArgv, executeControlledCommand, redactControlledOutput, verifyControlledSshTrustFiles, type ControlledTarget } from '../src/cloud/controlled-host-exec.ts';
 
-const linux:ControlledCommandPolicy={platform:'linux',services:['sck-owner-backend.service'],healthUrls:['http://127.0.0.1:39125/healthz','https://l.maplayer.top/health']};
+const linux:ControlledCommandPolicy={platform:'linux',services:['sck-owner-backend.service'],healthUrls:['http://127.0.0.1:39125/healthz','https://l.maplayer.top/health'],healthPins:{'https://l.maplayer.top/health':'93.184.216.34'}};
 const target:ControlledTarget={kind:'ssh',platform:'linux',address:'fixture.example.invalid',user:'sck-agent',
   keyPath:'/tmp/synthetic-key-only',knownHostsPath:'/tmp/synthetic-known-hosts-only'};
 
@@ -27,7 +27,7 @@ test('fixed SSH transport and remote env+timeout, never forward raw commands or 
   expect(()=>controlledSshArgv(plan,linux,{...target,knownHostsPath:undefined})).toThrow();
   const https=controlledSshArgv(compileControlledCommand('curl https://l.maplayer.top/health',linux),linux,target).at(-1)!;
   expect(https).toContain("'/usr/bin/curl' '--disable' '--noproxy' '*' '--proto' '=https' '--proto-redir' '=https'");
-  expect(https).toContain("'--no-location' '--max-redirs' '0'");expect(https).not.toContain("'--insecure'");expect(https).not.toContain("'--data'");
+  expect(https).toContain("'--no-location' '--max-redirs' '0'");expect(https).toContain("'--resolve' 'l.maplayer.top:443:93.184.216.34'");expect(https).not.toContain("'--insecure'");expect(https).not.toContain("'--data'");
   expect(controlledSshArgv(compileControlledCommand('version',linux),linux,target).at(-1)).toContain("'http://127.0.0.1:39125/healthz'");
   expect(controlledSshArgv(compileControlledCommand('df -h',linux),linux,target).at(-1)).toContain("'--output=size,used,avail,pcent'");
 

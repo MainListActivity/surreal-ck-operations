@@ -12,6 +12,7 @@ import {coordinationRecord} from '../../src/coordination.ts';
 import {MCP_PRINCIPALS_RECORD} from '../../src/mcp-principals.ts';
 import {MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput} from '../../src/mcp-bound-jobs.ts';
 import {compileControlledCommand} from '../../src/cloud/controlled-command.ts';
+import {CompanyError} from '../../src/core-errors.ts';
 import {resolveComputeAsset} from '../../src/cloud/compute-assets.ts';
 import {executeMcpBoundJob} from '../../src/mcp-bound-exec.ts';
 import {OpsJobRunner} from '../../src/cloud/ops-jobs.ts';
@@ -23,18 +24,24 @@ const on=process.env.RUN_COORDINATION_FORK_TESTS==='1';
 const run=test.skipIf(!on);
 const ns='asset_fixture',tenant='asset-tenant',sub='asset-executor',sid='asset-session',origin='https://asset.fixture.invalid',scope='product.iterate' as const;
 let proc:ReturnType<typeof Bun.spawn>,dir:string,url:string,company:CompanyDatabase,key:KeyFixture;
-let selected='mac-native',calls:string[]=[];
+let selected='mac-native',calls:string[]=[],restartPrivilegeDenied=false,changeGrantAfterExec=false;
 const tokenSids=new Map<string,string>();
 const cfg=testConfig({IDP_TENANT_ID:tenant,GATEWAY_CLIENT_ID:'fixture-gateway',GATEWAY_CLIENT_SECRET:'fixture-gateway-only'});
-const compute=(assetId:string,kind:'ssh'|'local-runner',projects:string[],nodeId:string)=>({assetId,label:'合成 '+assetId,kind,projects,scopes:[scope],nodeId});
+const compute=(assetId:string,kind:'ssh'|'local-runner',projects:string[],nodeId:string)=>({assetId,label:'合成 '+assetId,kind,projects,scopes:[scope,'product.ops'],nodeId});
 const landscape={version:1,updatedAt:'2026-01-01',rules:[],
-  hosts:[{id:'arm-free-1',kind:'vps',address:'192.0.2.50',baselineUnits:[],compute:compute('arm-free-1','ssh',['sck_company'],'native:mac-native')},
-    {id:'mac-native',kind:'mac',baselineUnits:[],compute:compute('mac-native','local-runner',['sck_company'],'native:mac-native')},
+  hosts:[{id:'arm-free-1',kind:'vps',address:'192.0.2.50',baselineUnits:[],compute:{...compute('arm-free-1','ssh',['sck_company'],'native:mac-native'),diagnostics:{
+      sck_company:{logServices:['fixture-business.service'],restartableServices:['fixture-business.service','sshd.service']}}}},
+    {id:'mac-native',kind:'mac',baselineUnits:[],compute:{...compute('mac-native','local-runner',['sck_company'],'native:mac-native'),diagnostics:{
+      sck_company:{logFiles:{'fixture-log':{root:'/srv/fixture home/logs',path:'/srv/fixture home/logs/sample.log'}},
+        restartableServices:['org.surrealck.native.mac-native']}}}},
     {id:'outside',kind:'mac',baselineUnits:[],compute:compute('outside','local-runner',['other'],'native:different-runner')}],
   repos:[{id:'company',github:'fixture/repo',project:'sck_company',purpose:'synthetic',status:'active'},
     {id:'other',github:'fixture/other',project:'other',purpose:'synthetic',status:'active'}],
   services:[{id:'sck-owner-backend',repo:'company',host:'arm-free-1',kind:'systemd',unit:'sck-owner-backend.service',
-    deploy:'fixture',rollback:'fixture',status:'active',verified:true}]};
+    deploy:'fixture',rollback:'fixture',status:'active',verified:true},
+    {id:'fixture-business',repo:'company',host:'arm-free-1',kind:'systemd',unit:'fixture-business.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true},
+    {id:'fixture-ssh',repo:'company',host:'arm-free-1',kind:'systemd',unit:'sshd.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true},
+    {id:'fixture-native',repo:'company',host:'mac-native',kind:'launchd',unit:'org.surrealck.native.mac-native',deploy:'fixture',rollback:'fixture',status:'active',verified:true}]};
 async function connect(){
   const db=new Surreal();await db.connect(url);await db.signin({username:'root',password:'asset-fork-fixture-only'});
   await db.use({namespace:ns,database:'main'});return db;
@@ -51,6 +58,15 @@ function queueRunner(runnerId:string){
        execute:async(asset,policy,plan)=>{calls.push(asset.kind+':'+asset.assetId+':'+plan.kind);
          expect(asset.assetId).toBe(selected);
          expect(policy.platform).toBe(asset.kind==='ssh'?'linux':'darwin');
+         // Synthetic executor is an injected transport, never a real restart or
+         // production file read. Verify it receives only the registered plan.
+         if(plan.kind==='service-restart'){
+           expect(policy.scope).toBe('product.ops');
+           expect(plan.unit).toBe('fixture-business.service');
+           if(restartPrivilegeDenied)throw new CompanyError('not_configured','synthetic OS refusal',false,{need:['service_restart_privilege'],exitCode:1});
+         }
+         if(plan.kind==='log-tail')expect(plan.sourceId).toBe('fixture-log');
+         if(changeGrantAfterExec)await grant(['other']);
          return {exitCode:0,timedOut:false,truncated:false,stdout:plan.kind==='health'?'health=ok\nfixture=synthetic':asset.kind+' fixture output',stderr:''};
        }
      }
@@ -67,12 +83,12 @@ beforeAll(async()=>{
   company=new CompanyDatabase({url,rootUser:'root',rootPassword:'asset-fork-fixture-only',namespace:ns,database:'main'});
   await company.connect();await company.db.use({namespace:ns,database:'main'});await company.bootstrap();
   await company.db.query('UPSERT ONLY $r SET principals=$items;',{r:MCP_PRINCIPALS_RECORD,items:[{sub,label:'synthetic',providers:['cloud-agent'],enabled:true,
-    cloudAgent:{identityKey:sub,tenantId:tenant,scope,identity:'executor'}}]});
+    cloudAgent:{identityKey:sub,tenantId:tenant,scope,defaultScope:scope,allowedScopes:[scope,'product.ops'],identity:'executor'}}]});
   await grant();key=await keyFixture();
 },90000);
 afterAll(async()=>{if(!on)return;installLandscapeSource(undefined);await company?.close().catch(()=>{});proc?.kill();await proc?.exited;if(dir)rmSync(dir,{recursive:true,force:true});});
-async function rpc(args:Record<string,unknown>,withRunner=true,waitMs=5000){
- const token=await signToken(key,{sub,ac:'agent',scope},{audience:origin+'/api/mcp'});
+async function rpc(args:Record<string,unknown>,withRunner=true,waitMs=5000,requestedScope:'product.iterate'|'product.ops'=scope){
+ const token=await signToken(key,{sub,ac:'agent',scope:requestedScope},{audience:origin+'/api/mcp'});
  tokenSids.set(token,sid);
  const introspect=async(input:RequestInfo|URL,init?:RequestInit)=>{
    const form=await new Request(input,init).formData();
@@ -139,6 +155,55 @@ run('fixed health uses registered probes; legacy diagnostics unchanged; timed-ou
  expect(await runner.drain()).toBe(0);
  expect(calls.length).toBe(prior+1);
 },30000);
+run('registered source IDs and literal filters stay private; restart gate and OS refusal are audited in real DB',async()=>{
+ const runner=queueRunner('native:mac-native');
+ const runJob=async(args:Record<string,unknown>,requestedScope:'product.iterate'|'product.ops'=scope)=>{
+   selected=String(args.asset);
+   const pending=rpc(args,true,5000,requestedScope);
+   for(let i=0;i<100;i++){const [rows]=await company.db.query<[unknown[]]>("SELECT id FROM ops_job WHERE state='queued' AND command=$command;",{command:MCP_CLOUD_ASSET_JOB});if(rows.length)break;await Bun.sleep(40);}
+   const drained=await runner.drain();
+   if(drained!==1)throw new Error('synthetic expected a queued job: '+JSON.stringify(await pending));
+   return await pending;
+ };
+ const assetArgs={action:'exec',project:'sck_company',asset:'arm-free-1',timeoutSec:5};
+ const list=await rpc({action:'assets',project:'sck_company'},true,5000,'product.ops');
+ expect(list.structuredContent.assets.find((a:any)=>a.assetId==='arm-free-1').capabilities.registeredDiagnostics.sck_company.restartableServices).toEqual(['fixture-business.service']);
+ expect(JSON.stringify(list)).not.toContain('/srv/fixture home/logs');
+ const literal='private opaque literal fixture';
+ const search=await runJob({...assetArgs,asset:'mac-native',command:'tail -n 2 "/srv/fixture home/logs/sample.log" | grep -F "'+literal+'"'});
+ expect(search.isError).not.toBe(true);expect(search.structuredContent.stdout).toBe('');
+ const [filtered]=await company.db.query<[Array<{input:string}>]>('SELECT input FROM $r;',{r:new RecordId('ops_job',search.structuredContent.jobId)});
+ const persisted=JSON.parse(filtered[0]!.input);
+ expect(persisted?.plan).toEqual({kind:'log-tail',sourceId:'fixture-log',lines:2,pipeline:[]});
+ const restart='systemctl restart fixture-business.service';
+ expect((await rpc({...assetArgs,command:restart})).isError).toBe(true);
+ expect((await rpc({...assetArgs,command:'systemctl restart sshd.service'},true,5000,'product.ops')).isError).toBe(true);
+ expect((await rpc({...assetArgs,command:'systemctl restart unregistered.service'},true,5000,'product.ops')).isError).toBe(true);
+ expect((await rpc({...assetArgs,asset:'mac-native',command:'launchctl kickstart org.surrealck.native.mac-native'},true,5000,'product.ops')).isError).toBe(true);
+ const accepted=await runJob({...assetArgs,command:restart},'product.ops');
+ expect(accepted.isError).not.toBe(true);expect(accepted.structuredContent.exitCode).toBe(0);
+ restartPrivilegeDenied=true;
+ try{
+   const denied=await runJob({...assetArgs,command:restart},'product.ops');
+   expect(denied.isError).toBe(true);
+   expect(denied.structuredContent.error.code).toBe('not_configured');
+   expect(denied.structuredContent.error.need).toContain('service_restart_privilege');
+ }finally{restartPrivilegeDenied=false;}
+ // A synthetic side effect followed by grant loss cannot be returned as an
+ // authorized result. It still must retain the observed exit code in audit.
+ changeGrantAfterExec=true;
+ try{
+   const changed=await runJob({...assetArgs,command:restart},'product.ops');
+   expect(changed.isError).toBe(true);expect(changed.structuredContent.error.code).toBe('forbidden');
+ }finally{changeGrantAfterExec=false;await grant();}
+ const [audits,jobs]=await company.db.query<[any[],any[]]>("SELECT * FROM ops_audit WHERE command='mcp.cloud_diagnose'; SELECT * FROM ops_job WHERE command=$command;",{command:MCP_CLOUD_ASSET_JOB});
+ const persistedText=JSON.stringify([audits,jobs]);
+ expect(persistedText).not.toContain(literal);expect(persistedText).not.toContain('/srv/fixture home/logs/sample.log');
+ expect(audits.some(a=>a.reason==='mcp:asset:runner:completed'&&String(a.summary).includes('unit=fixture-business.service')&&String(a.summary).includes('exitCode=0 durationMs='))).toBe(true);
+ expect(audits.some(a=>a.reason==='mcp:asset:runner:not_configured'&&String(a.summary).includes('unit=fixture-business.service')&&String(a.summary).includes('exitCode=1 durationMs='))).toBe(true);
+ expect(audits.some(a=>a.reason==='mcp:asset:runner:forbidden'&&String(a.summary).includes('unit=fixture-business.service')&&String(a.summary).includes('exitCode=0 durationMs='))).toBe(true);
+ expect(audits.filter(a=>a.outcome==='denied'&&String(a.reason).startsWith('mcp:asset:')).length).toBeGreaterThanOrEqual(4);
+},60000);
 run('queued job loses current grant/session: target runner rejects before real execution',async()=>{
  const asset=resolveComputeAsset('sck_company','mac-native',scope);
  const make=()=>parseMcpCloudAssetJobInput({subject:sub,projects:['sck_company'],roles:['engineering'],expiresAt:new Date(Date.now()+30000).toISOString(),
@@ -146,6 +211,13 @@ run('queued job loses current grant/session: target runner rejects before real e
  const runner=queueRunner('native:mac-native');const prior=calls.length;
  const malformed=await enqueueJob(company.db,{command:MCP_CLOUD_ASSET_JOB,input:{...make(),plan:{kind:'os-version',pipeline:[],shell:'fixture-forged-never-execute'}},actor:'mcp:'+sub,actorKind:'agent'});
  expect(await runner.drain()).toBe(1);expect((await readJob(company.db,malformed))?.state).toBe('error');
+ // Only synthetic adversarial queue rows: the runner may audit a denial, but
+ // must never execute a forged source or formerly ephemeral search term.
+ for(const plan of [{kind:'log-tail',sourceId:'other-project-file',lines:2,pipeline:[]},
+   {kind:'os-version',pipeline:[{kind:'grep',term:'arbitrary-synthetic-word'}]}]){
+   const forged=await enqueueJob(company.db,{command:MCP_CLOUD_ASSET_JOB,input:{...make(),plan},actor:'mcp:'+sub,actorKind:'agent'});
+   expect(await runner.drain()).toBe(1);expect((await readJob(company.db,forged))?.state).toBe('error');expect(calls.length).toBe(prior);
+ }
  const expired=await enqueueJob(company.db,{command:MCP_CLOUD_ASSET_JOB,input:{...make(),expiresAt:new Date(Date.now()-1000).toISOString()},actor:'mcp:'+sub,actorKind:'agent'});
  expect(await runner.drain()).toBe(1);expect((await readJob(company.db,expired))?.state).toBe('error');expect(calls.length).toBe(prior);
  const first=await enqueueJob(company.db,{command:MCP_CLOUD_ASSET_JOB,input:make(),actor:'mcp:'+sub,actorKind:'agent'});

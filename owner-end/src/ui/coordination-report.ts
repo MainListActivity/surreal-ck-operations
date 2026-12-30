@@ -43,11 +43,12 @@ export function reportSource(markdown: string, assets: readonly ReportAsset[]): 
   return presentText(display);
 }
 
-type Inline =
-  | { kind: 'text' | 'strong' | 'em' | 'code'; text: string }
+export type InlineReportPart =
+  | { kind: 'text' | 'code'; text: string }
+  | { kind: 'strong' | 'em'; text: string; children: InlineReportPart[] }
   | { kind: 'link'; text: string; href: string }
   | { kind: 'image'; text: string; id?: string };
-const literal = (text: string): Inline => ({ kind: 'text', text });
+const literal = (text: string): InlineReportPart => ({ kind: 'text', text });
 function safeLink(address: string): string | undefined {
   if (presentText(address) !== address) return undefined;
   try {
@@ -57,9 +58,13 @@ function safeLink(address: string): string | undefined {
 }
 
 /** Images never fall through to external Markdown URLs, data:, relative files or localHint. */
-export function inlineReport(text: string): Inline[] {
-  const parts: Inline[] = [];
-  const pattern = /(`[^`\n]+`|!\[[^\[\]\n]{0,300}\]\([^\s)\n]+\)|\[[^\[\]\n]{1,300}\]\([^\s)\n]+\)|asset:\/\/[\w.:-]+|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*)/g;
+export function inlineReport(text: string): InlineReportPart[] {return parseInline(text,0);}
+function parseInline(text:string,depth:number):InlineReportPart[]{
+  // Deliberately bounded recursion. Code remains literal, and emphasis
+  // children pass through the same protocol/asset rules as outer text.
+  if(depth>=8)return [literal(text)];
+  const parts:InlineReportPart[]=[];
+  const pattern = /(`[^`\n]+`|!\[[^\[\]\n]{0,300}\]\([^\s)\n]+\)|\[[^\[\]\n]{1,300}\]\([^\s)\n]+\)|asset:\/\/[\w.:-]+|\*\*(?:`[^`\n]+`|[^*`\n])+\*\*|__(?:`[^`\n]+`|[^_`\n])+__|\*(?:`[^`\n]+`|[^*`\n])+\*)/g;
   let end = 0;
   for (const m of text.matchAll(pattern)) {
     if (m.index! > end) parts.push(literal(text.slice(end, m.index)));
@@ -76,8 +81,11 @@ export function inlineReport(text: string): Inline[] {
         parts.push(href ? { kind: 'link', text: alt, href } : literal(alt));
       }
     } else if (raw.startsWith('`')) parts.push({ kind: 'code', text: raw.slice(1, -1) });
-    else if (raw.startsWith('**') || raw.startsWith('__')) parts.push({ kind: 'strong', text: raw.slice(2, -2) });
-    else parts.push({ kind: 'em', text: raw.slice(1, -1) });
+    else if (raw.startsWith('**') || raw.startsWith('__')) {
+      const text=raw.slice(2,-2);parts.push({kind:'strong',text,children:parseInline(text,depth+1)});
+    } else {
+      const text=raw.slice(1,-1);parts.push({kind:'em',text,children:parseInline(text,depth+1)});
+    }
     end = m.index! + raw.length;
   }
   if (end < text.length) parts.push(literal(text.slice(end)));

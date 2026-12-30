@@ -72,3 +72,45 @@ export function reportTasks(report:DailyReport):DailyTask[]{
   const known=new Map((report.tasks??[]).map(row=>[row.taskId,row]));
   return [...new Set(report.taskIds??[])].map(taskId=>known.get(taskId)??{taskId});
 }
+
+export const DAILY_REPORT_REQUEST_CMD='mcp.daily_report.request';
+export const DAILY_REPORT_REQUEST_PAGE_LIMIT=20;
+export const DAILY_REPORT_REQUEST_NOTE_MAX=200;
+export interface DailyCoordinatorOption {sub:string;label?:string;identityKey?:string}
+export interface DailyPendingRequest {
+  requestId:string;date:string;requestedAt:string;state:'pending'|'fulfilled';
+  coordinatorSub:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;note?:string;
+}
+export interface DailyRequestPage {
+  pendingRequests:DailyPendingRequest[];pendingCount:number;coordinators:DailyCoordinatorOption[];nextCursor?:string;
+}
+export interface DailyRequestDraft {date:string;coordinatorSub:string;note:string}
+export interface DailyRequestReceipt {requestId:string;date:string;requestedAt:string;targetCount:number}
+/** Timezone is explicit; a US/UTC browser still requests today's Beijing report. */
+export function beijingReportDate(now:Date=new Date()):string{
+  const pieces=Intl.DateTimeFormat('en-US',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now);
+  return ['year','month','day'].map(k=>pieces.find(p=>p.type===k)?.value??'').join('-');
+}
+export function requestDraftError(draft:DailyRequestDraft):string{
+  if(!validDailyDate(draft.date))return '请选择有效的日报日期。';
+  if(draft.coordinatorSub.trim()&&!/^[A-Za-z0-9_:-][A-Za-z0-9_.:-]{0,127}$/.test(draft.coordinatorSub.trim()))return '请输入合法的协调者标识。';
+  if(Array.from(draft.note).length>DAILY_REPORT_REQUEST_NOTE_MAX)return '备注不得超过 200 字。';
+  return '';
+}
+/** No publication/body/stats fields: only request that the selected coordinator(s) update. */
+export function dailyRequestArgs(draft:DailyRequestDraft,requestKey:string):Record<string,string>{
+  if(requestDraftError(draft))throw new Error('日报催报参数无效');
+  const target=draft.coordinatorSub.trim(),note=draft.note.trim();
+  return {date:draft.date,...(target?{coordinatorSub:target}:{}),...(note?{note}:{}),requestKey};
+}
+export function dailyRequestListArgs():Record<string,unknown>{return {action:'requests',limit:DAILY_REPORT_REQUEST_PAGE_LIMIT};}
+/** The latest server projection supersedes the prior view; fulfilled entries
+ * never count as pending. Overlapping pagination cannot duplicate markers. */
+export function pendingRequestsOf(pages:readonly DailyRequestPage[]):DailyPendingRequest[]{
+  const map=new Map<string,DailyPendingRequest>();
+  for(const page of pages)for(const row of page.pendingRequests??[]){
+    const key=JSON.stringify([row.requestId,row.coordinatorSub]);
+    if(!map.has(key))map.set(key,row);
+  }
+  return [...map.values()].filter(row=>row.state==='pending');
+}

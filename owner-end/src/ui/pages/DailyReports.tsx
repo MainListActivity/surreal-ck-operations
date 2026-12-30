@@ -1,11 +1,14 @@
 import { useCallback,useEffect,useRef,useState } from 'preact/hooks';
 import { runCommand, outcomeText } from '../api.ts';
-import { EmptyState,ErrorState,Field,Loading,PageHeader,timeText } from '../common.tsx';
+import { Dialog,EmptyState,ErrorState,Field,Loading,PageHeader,timeText } from '../common.tsx';
 import { CoordinationReport } from '../CoordinationReport.tsx';
 import { presentText } from '../coordination-report.ts';
+import { useLiveRefresh } from '../realtime.ts';
 import {
   dailyDetailArgs,dailyFilterArgs,dailyFilterError,dailyFiltersOf,dailyListArgs,dailyStatEntries,
   orderedRevisions,parseDailyVersion,reportTasks,uniqueReportRows,
+  DAILY_REPORT_REQUEST_CMD,DAILY_REPORT_REQUEST_NOTE_MAX,beijingReportDate,dailyRequestArgs,dailyRequestListArgs,pendingRequestsOf,requestDraftError,
+  type DailyCoordinatorOption,type DailyRequestDraft,type DailyRequestPage,type DailyRequestReceipt,
   type DailyDetail,type DailyFilters,type DailyList,type DailyRow,type DailyStats,
 } from '../daily-reports.ts';
 import { shortSub,stateNames,type TaskState } from '../coordination-tasks.ts';
@@ -25,13 +28,13 @@ function DailyStatPills({stats}:{stats?:DailyStats}){
 
 /** Pages are tied to the serialized filter/selection and generation. A stale
  * response or an overlapping cursor may not alter a newer route. */
-function useDailyPages<T extends {nextCursor?:string}>(input:Record<string,unknown>,enabled=true){
+function useDailyPages<T extends {nextCursor?:string}>(input:Record<string,unknown>,enabled=true,retainOnRefresh=false){
   const key=JSON.stringify(input), serial=useRef(0), inFlight=useRef(false);
   const [state,setState]=useState<{key:string;pages:T[];busy:boolean;error:string}>({key:'',pages:[],busy:false,error:''});
   const read=useCallback(async(append:boolean,cursor?:string)=>{
     if(!enabled||(append&&(inFlight.current||!cursor)))return;
     const generation=++serial.current;inFlight.current=true;
-    setState(s=>({key,pages:append&&s.key===key?s.pages:[],busy:true,error:''}));
+    setState(s=>({key,pages:(append||retainOnRefresh)&&s.key===key?s.pages:[],busy:true,error:''}));
     try{
       const result=await runCommand<T>(CMD,{...JSON.parse(key),...(append?{after:cursor}:{})});
       if(generation!==serial.current)return;
@@ -40,13 +43,80 @@ function useDailyPages<T extends {nextCursor?:string}>(input:Record<string,unkno
     }catch{
       if(generation===serial.current)setState(s=>({...s,busy:false,error:'读取日报失败，请重试。'}));
     }finally{if(generation===serial.current)inFlight.current=false;}
-  },[key,enabled]);
+  },[key,enabled,retainOnRefresh]);
   useEffect(()=>{void read(false);return()=>{serial.current++;inFlight.current=false;};},[read]);
   const pages=enabled&&state.key===key?state.pages:[],cursor=pages.at(-1)?.nextCursor;
   return {pages,busy:enabled&&(state.busy||state.key!==key),error:enabled&&state.key===key?state.error:'',
     more:()=>read(true,cursor),refresh:()=>read(false),hasMore:!!cursor};
 }
 const projectText=(project?:string)=>presentText(project||'综合日报');
+
+function coordinatorText(option:DailyCoordinatorOption):string{
+  const name=[option.label,option.identityKey].find(v=>v&&v!==option.sub);
+  return (name?presentText(name)+' · ':'')+presentText(shortSub(option.sub));
+}
+function DailyRequestDialog({coordinators,close,submitted}:{coordinators:DailyCoordinatorOption[];close():void;submitted(receipt:DailyRequestReceipt):void}){
+  const [draft,setDraft]=useState<DailyRequestDraft>(()=>({date:beijingReportDate(),coordinatorSub:'',note:''}));
+  const [target,setTarget]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+  const latch=useRef(false),pending=useRef<{serialized:string;key:string}|undefined>(undefined);
+  const safeClose=()=>{if(!latch.current)close();};
+  const submit=async(e:Event)=>{
+    e.preventDefault();if(latch.current)return;
+    const validation=requestDraftError(draft)||(target==='manual'&&!draft.coordinatorSub.trim()?'请输入要催报的协调者标识。':'');
+    if(validation){setError(validation);return;}
+    const body=dailyRequestArgs(draft,'');
+    const serialized=JSON.stringify(body);
+    if(pending.current?.serialized!==serialized)pending.current={serialized,key:crypto.randomUUID()};
+    latch.current=true;setBusy(true);setError('');
+    try{
+      const result=await runCommand<DailyRequestReceipt>(DAILY_REPORT_REQUEST_CMD,dailyRequestArgs(draft,pending.current.key));
+      if(result.kind!=='ok'){setError(presentText(outcomeText(result,'')));return;}
+      if(typeof result.result?.requestId!=='string'||!Number.isSafeInteger(result.result.targetCount)){
+        setError('未收到明确的催报回执，请保留原内容重试或刷新待响应状态。'); return;
+      }
+      submitted(result.result);
+    }catch{setError('未能确认催报是否写入。保留本次内容重试会复用请求编号。');}
+    finally{latch.current=false;setBusy(false);}
+  };
+  return <Dialog title="请求更新日报" onClose={safeClose}>
+    <form class="ct-form dr-request-form" onSubmit={submit}>
+      <p class="hint">仅通知协调者撰写或修订对应日期的日报，不会自动生成日报，也不会修改已发布正文。</p>
+      <Field label="日报日期（北京时间）" required><input type="date" required data-autofocus value={draft.date} disabled={busy} onInput={e=>setDraft({...draft,date:e.currentTarget.value})}/></Field>
+      <Field label="协调者"><select value={target} disabled={busy} onChange={e=>{
+        const selected=e.currentTarget.value;setTarget(selected);setDraft({...draft,coordinatorSub:selected.startsWith('sub:')?selected.slice(4):''});
+      }}><option value="">全部协调者（当前已启用）</option>
+        {coordinators.map(c=><option key={c.sub} value={'sub:'+c.sub}>{coordinatorText(c)}</option>)}<option value="manual">其他协调者（输入完整标识）</option>
+      </select></Field>
+      {target==='manual'&&<Field label="协调者标识" required><input required maxLength={128} value={draft.coordinatorSub} disabled={busy}
+        onInput={e=>setDraft({...draft,coordinatorSub:e.currentTarget.value})} placeholder="现有协调者的完整 sub"/></Field>}
+      <Field label="备注（选填）" count={Array.from(draft.note).length} max={DAILY_REPORT_REQUEST_NOTE_MAX}><textarea rows={3} value={draft.note} maxLength={DAILY_REPORT_REQUEST_NOTE_MAX} disabled={busy}
+        onInput={e=>setDraft({...draft,note:e.currentTarget.value})} placeholder="补充需要在日报中回应的事项…"/></Field>
+      {error&&<p role="alert" class="notice err">{error}</p>}
+      <div class="button-row"><button type="button" disabled={busy} onClick={safeClose}>取消</button>
+        <button type="submit" class="primary" disabled={busy}>{busy?'正在提交…':'发送催报'}</button></div>
+    </form>
+  </Dialog>;
+}
+export function DailyRequestStatus({data}:{data:ReturnType<typeof useDailyPages<DailyRequestPage>>}){
+  const rows=pendingRequestsOf(data.pages),total=data.pages[0]?.pendingCount;
+  return <section class="panel dr-pending" aria-label="日报催报状态">
+    <div class="ct-list-head"><h2>待协调者响应 {typeof total==='number'?<span class="dr-pending-count">{total}</span>:null}</h2>
+      <button type="button" class="ghost tiny" disabled={data.busy} onClick={()=>void data.refresh()}>刷新状态</button></div>
+    {data.error&&<ErrorState message={data.error} onRetry={()=>void data.refresh()}/>}
+    {data.busy&&!data.pages.length&&<Loading label="正在读取催报状态…" rows={1}/>}
+    {!data.busy&&!data.error&&total===0&&<p class="hint" role="status">当前没有待响应的催报请求。</p>}
+    {rows.length>0&&<>
+      <p class="hint" role="status">已展示 {rows.length} / {total??rows.length} 条；对应协调者发布新版日报后，此列表自动更新。{data.busy?'（刷新中）':''}</p>
+      <ul class="dr-pending-list">{rows.map(r=><li key={JSON.stringify([r.requestId,r.coordinatorSub])}>
+        <div><span class="dr-pending-tag">待响应</span><strong>{presentText(r.date)}</strong>
+          <span>{coordinatorText({sub:r.coordinatorSub,label:r.coordinatorLabel,identityKey:r.coordinatorIdentityKey})}</span>
+          <time>{timeText(r.requestedAt)}</time></div>
+        {r.note&&<p>{presentText(r.note)}</p>}
+      </li>)}</ul>
+    </>}
+    {data.hasMore&&<div class="ct-more"><button type="button" disabled={data.busy} onClick={()=>void data.more()}>加载更多催报</button></div>}
+  </section>;
+}
 
 function DailyIndex({params}:{params:Record<string,string>}){
   const applied=dailyFiltersOf(params),filterKey=JSON.stringify(applied);
@@ -55,6 +125,14 @@ function DailyIndex({params}:{params:Record<string,string>}){
   const appliedError=dailyFilterError(applied);
   const list=useDailyPages<DailyList>(dailyListArgs(applied),!appliedError);
   const reports=uniqueReportRows(list.pages);
+  const [requestOpen,setRequestOpen]=useState(false),[requestNotice,setRequestNotice]=useState('');
+  const pendingRequests=useDailyPages<DailyRequestPage>(dailyRequestListArgs(),true,true);
+  const coordinators=pendingRequests.pages[0]?.coordinators??[];
+  // Existing company_meta LIVE channel detects owner requests/publish fulfilment.
+  // Refresh only the small request projection, never reset already-paged daily reports.
+  useLiveRefresh(['company_meta'],()=>pendingRequests.refresh(),!requestOpen&&!pendingRequests.busy&&
+    (pendingRequests.pages[0]?.pendingCount??0)>0);
+
   const label=(key:keyof DailyFilters,text:string,placeholder:string)=><Field label={text}>
     {key==='dateFrom'||key==='dateTo'? <input type="date" value={draft[key]} onInput={e=>setDraft({...draft,[key]:e.currentTarget.value})}/>:
       <input type="text" maxLength={128} value={draft[key]} placeholder={placeholder} onInput={e=>setDraft({...draft,[key]:e.currentTarget.value})}/>}
@@ -66,7 +144,16 @@ function DailyIndex({params}:{params:Record<string,string>}){
   return <div class="page dr-page ct-page">
     <PageHeader crumbs={[{label:'老板端',href:hrefOf('today')},{label:'双身份协作'}]} title="日报"
       description="查看协调者按日期发布的任务事实、工作进展和修订记录。仅展示协调者已发布的日报。"
-      actions={<button type="button" onClick={()=>void list.refresh()} disabled={list.busy||!!appliedError}>{refreshIcon} 刷新列表</button>}/>
+      actions={<>
+        <button type="button" onClick={()=>{void list.refresh();void pendingRequests.refresh();}} disabled={list.busy||!!appliedError}>{refreshIcon} 刷新列表</button>
+        <button type="button" class="primary" onClick={()=>setRequestOpen(true)}>请求更新日报</button>
+      </>}/>
+    {requestNotice&&<p class="notice ok" role="status">{requestNotice}<button type="button" class="ghost tiny" onClick={()=>setRequestNotice('')}>关闭</button></p>}
+    <DailyRequestStatus data={pendingRequests}/>
+    {requestOpen&&<DailyRequestDialog coordinators={coordinators} close={()=>setRequestOpen(false)} submitted={receipt=>{
+      setRequestOpen(false);setRequestNotice(`已请求 ${receipt.targetCount} 位协调者更新 ${presentText(receipt.date)} 的日报。`);
+      void pendingRequests.refresh();
+    }}/>}
     <section class="panel dr-filters" aria-label="筛选日报">
       <form class="dr-filter-form" onSubmit={submit}>
         {label('dateFrom','开始日期','')}{label('dateTo','结束日期','')}

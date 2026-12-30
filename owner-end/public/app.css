@@ -1275,3 +1275,14 @@ button:focus-visible, a.button:focus-visible, .filter-tab:focus-visible, .search
 .dr-revision-list time {margin-left:auto;color:var(--muted);font-size:12px;}
 @media(max-width:1200px){.dr-filter-form{grid-template-columns:repeat(3,minmax(0,1fr));}}
 @media(max-width:600px){.dr-filter-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}.dr-report-list{grid-template-columns:minmax(0,1fr)}.dr-page .panel{padding:13px}.dr-card{padding:12px}.dr-revision-list time{margin-left:0}.dr-summary dl{grid-template-columns:minmax(0,1fr)}}
+
+/* Owner-requested daily updates: a bounded status summary, not another editor. */
+.dr-pending .ct-list-head{margin-bottom:8px}
+.dr-pending-count,.dr-pending-tag{font-size:12px;color:var(--decide);border-radius:20px;background:var(--surface-2);border:1px solid var(--border);padding:2px 8px;font-variant-numeric:tabular-nums}
+.dr-pending-list{list-style:none;padding:0;margin:9px 0 0}
+.dr-pending-list li{border-top:1px solid var(--border);padding:9px 0;min-width:0}
+.dr-pending-list li>div{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 11px;font-size:13px;color:var(--text-2)}
+.dr-pending-list time{margin-left:auto;color:var(--muted);font-size:12px}
+.dr-pending-list p{font-size:13px;color:var(--text-2);margin:4px 0 0;overflow-wrap:anywhere;white-space:pre-wrap}
+.dr-request-form .hint{margin:0}
+@media(max-width:600px){.dr-pending-list time{margin-left:0}}

@@ -9,7 +9,7 @@ export const BACKEND_OWNER_COMMANDS: ReadonlySet<string> = new Set([
   'idp.client.claims.set', 'idp.user.list_agents', 'idp.request', 'agent.identity.ensure', 'agent.create',
   // 按目标锁（读 cfg.locks，仅 guard.list 需要；其余策略与守卫命令直连库执行）
   'guard.list',
-  'mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.daily_report.list', 'mcp.session.list', 'mcp.session.revoke',
+  'mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.daily_report.list', 'mcp.daily_report.request', 'mcp.session.list', 'mcp.session.revoke',
   // 译文（magpie）
   'translate.preview', 'translate.message',
   // Document review needs the scoped service, never browser direct DB access.

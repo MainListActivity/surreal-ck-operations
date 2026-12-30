@@ -472,12 +472,14 @@ function cloudAssetErrorCode(error:unknown):'forbidden'|'invalid'|'not_configure
   return 'upstream_error';
 }
 /** Only enum action/outcome and stable authenticated subject survive a rejected request. */
-async function auditCloudAsset(ctx:ToolContext,args:unknown,outcome:'ok'|'denied'|'error',reason:string,approved?:{project:string;asset:string;jobId?:string}){
+async function auditCloudAsset(ctx:ToolContext,args:unknown,outcome:'ok'|'denied'|'error',reason:string,approved?:{project:string;asset:string;jobId?:string;unit?:string},durationMs?:number){
   const action=cloudAssetAuditAction(args);
   // approved is created solely from the validated registry binding or server-generated result.
-  const metadata={action,...(approved??{})};
+  const metadata={action,...(approved??{}),...(durationMs===undefined?{}:{durationMs}),exitCode:null};
   await audit(ctx.db,{actorKind:'agent',actor:`mcp:${ctx.token.sub}`,command:'mcp.cloud_diagnose',args:metadata,outcome,
-    reason:`mcp:asset:${reason}`,summary:`asset ${action} ${reason}`+(approved?` ${approved.project} ${approved.asset}`:'')});
+    reason:`mcp:asset:${reason}`,summary:`asset ${action} ${reason}`+
+      (approved?` project=${approved.project} asset=${approved.asset}${approved.unit?' unit='+approved.unit:''}`:'')+
+      ` exitCode=null${durationMs===undefined?'':' durationMs='+durationMs}`});
 }
 
 /** 记一条 ops_audit（含被拒），reason 前缀 mcp:；审计失败不盖掉原错误。 */
@@ -515,6 +517,7 @@ function guard<T extends Record<string, unknown>>(
   run: (args: T) => Promise<{ actor: string; task?: string; value: unknown }>,
 ) {
   return async (args: T) => {
+    const started=performance.now();
     const publicName = name.replace(/^mcp\./, '');
     if (documentAuditName(name)) {
       try {
@@ -534,7 +537,7 @@ function guard<T extends Record<string, unknown>>(
     } catch (error) {
       if(name==='mcp.cloud_diagnose'&&isCloudAssetAttempt(args)){
         const code=cloudAssetErrorCode(error);
-        await auditCloudAsset(ctx,args,code==='forbidden'||code==='invalid'?'denied':'error',code).catch(()=>undefined);
+        await auditCloudAsset(ctx,args,code==='forbidden'||code==='invalid'?'denied':'error',code,undefined,Math.max(0,Math.round(performance.now()-started))).catch(()=>undefined);
         return toolError(new CompanyError(code,'受控资产诊断未完成：'+code,code==='temporarily_unavailable',error instanceof CompanyError&&code==='temporarily_unavailable'?error.details:code==='not_configured'?{need:cloudAssetNeedOf(error)}:undefined));
       }
       const reason = error instanceof CompanyError ? error.message : '工具执行失败';
@@ -868,7 +871,7 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
 const DUAL_COORDINATOR_TOOLS = new Set(['work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
-const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集当日真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。';
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集当日真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
 const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId；合法工具调用顺延当前有效租约至 2 小时，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
@@ -1341,7 +1344,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
 
   register('cloud_diagnose', {
     title:'项目内受控云诊断',
-    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），由服务端项目绑定解析目标。禁止密钥转储。${ctx.dualActor?' assets 列出已批准资产（project可省略）；exec 需要 project/asset/command，可用 timeoutSec 1..120。只接受受控语法及已授权公司资产，禁止任意解释器、跨资产外传及读取秘密；缺执行隔离能力即拒绝。':''}`,
+    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），由服务端项目绑定解析目标。禁止密钥转储。${ctx.dualActor?' assets 列出已批准资产及明确登记的诊断源（project可省略）；exec 需要 project/asset/command，可用 timeoutSec 1..120。日志、目录、仓库仅接受明确登记源，纯文本管道在安全投影上执行；仅 company.self_upgrade/product.ops 可请求明确登记的非核心服务受控重启。禁止任意解释器、外传、读取秘密及提权；缺执行隔离或系统权限即拒绝。':''}`,
     inputSchema:ctx.dualActor?cloudDiagnoseInput:legacyCloudDiagnoseInput,
   }, guard<Record<string, unknown>>(ctx, 'mcp.cloud_diagnose', async (args) => {
     const principal = await workPrincipalOf(ctx);

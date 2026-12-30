@@ -125,13 +125,20 @@ async function assertMcpAssetAuthorized(deps:McpBoundExecDeps,job:CloudAssetJobR
 async function executeMcpAssetJob(input:Record<string,unknown>,deps:McpBoundExecDeps):Promise<unknown>{
   const actor=deps.assetExec;
   if(!actor)fail('not_configured','asset_executor_not_configured');
-  let approved:{project:string;asset:string}|undefined;
+  let approved:{project:string;asset:string;unit?:string}|undefined;
+  let exitCode:number|null=null;
+  const started=performance.now();
   const auditStage=async(outcome:'ok'|'denied'|'error',reason:string)=>{
     const safeActor=/^mcp:[A-Za-z0-9:_-]{3,190}$/.test(actor.actor)?actor.actor:'mcp:invalid-subject';
     const jobId=actor.jobId&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(actor.jobId)?actor.jobId:undefined;
-    const metadata={action:'exec',...(approved??{}),...(jobId?{jobId}:{})};
+    const durationMs=Math.max(0,Math.round(performance.now()-started));
+    const metadata={action:'exec',...(approved??{}),...(jobId?{jobId}:{}),exitCode,durationMs};
+    // Existing append-only ops_audit stores argument digests; the bounded
+    // summary is the readable audit projection. Only validated registry data.
     await audit(deps.db,{actorKind:'agent',actor:safeActor,command:'mcp.cloud_diagnose',args:metadata,outcome,
-      reason:'mcp:asset:runner:'+reason,summary:'asset exec runner '+reason+(approved?` ${approved.project} ${approved.asset}`:'')});
+      reason:'mcp:asset:runner:'+reason,summary:'asset exec runner '+reason+
+        (approved?` project=${approved.project} asset=${approved.asset}${approved.unit?' unit='+approved.unit:''}`:'')+
+        ` exitCode=${exitCode===null?'null':exitCode} durationMs=${durationMs}`});
   };
   try{
     const job=parseMcpCloudAssetJobInput(input);
@@ -141,19 +148,30 @@ async function executeMcpAssetJob(input:Record<string,unknown>,deps:McpBoundExec
     const asset=await assertMcpAssetAuthorized(deps,job,now);
     // Verify canonical argv plan again under the current policy.
     const plan=cloudAssetJobPlan(job.project,job.assetId,job.scope,job.plan);
-    approved={project:job.project,asset:job.assetId};
+    approved={project:job.project,asset:job.assetId,...(plan.kind==='service-restart'?{unit:plan.unit}:{})};
     await auditStage('ok','authorized');
     // Authority might change during a potentially slow database/audit write.
     const liveAsset=await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
     const livePlan=cloudAssetJobPlan(job.project,job.assetId,job.scope,plan);
     const remaining=Math.floor((expires-(deps.now?.()??Date.now()))/1000);
     if(remaining<job.timeoutSec)fail('forbidden','asset_job_deadline');
+    // A changed binding cannot redirect an already-authorized command
+    // between audit and actual execution.
+    if(JSON.stringify(liveAsset)!==JSON.stringify(asset))fail('forbidden','asset_policy_changed');
     const result=await actor.execute(liveAsset,controlledPolicyOf(liveAsset),livePlan,job.timeoutSec);
-    await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
-    await auditStage('ok','completed');
+    if(typeof result.exitCode==='number'&&Number.isSafeInteger(result.exitCode))exitCode=result.exitCode;
+    const after=await assertMcpAssetAuthorized(deps,job,deps.now?.()??Date.now());
+    cloudAssetJobPlan(job.project,job.assetId,job.scope,livePlan);
+    if(JSON.stringify(after)!==JSON.stringify(liveAsset))fail('forbidden','asset_policy_changed');
+    await auditStage(result.exitCode===0&&!result.timedOut?'ok':'error',result.exitCode===0&&!result.timedOut?'completed':'failed');
     return {asset:asset.assetId,...result};
   }catch(error){
     const code=error instanceof CompanyError&&['invalid','forbidden','not_configured','upstream_error'].includes(error.code)?error.code:'upstream_error';
+    // An authenticated restart may be refused by the OS. Keep only a bounded
+    // numeric process exit observation; never its stderr/exception text.
+    const observed=error instanceof CompanyError&&error.details&&typeof error.details==='object'
+      ?(error.details as {exitCode?:unknown}).exitCode:undefined;
+    if(typeof observed==='number'&&Number.isSafeInteger(observed)&&observed>=0&&observed<=255)exitCode=observed;
     await auditStage(code==='forbidden'||code==='invalid'?'denied':'error',code).catch(()=>undefined);
     // Runtime error text or arbitrary command content must never become job/audit output.
     throw new CompanyError(code as 'invalid'|'forbidden'|'not_configured'|'upstream_error','asset_execution_'+code,false,code==='not_configured'?{need:cloudAssetNeedOf(error)}:undefined);

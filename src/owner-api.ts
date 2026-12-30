@@ -415,6 +415,7 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.coordination.audit':
     case 'mcp.coordination.list':
     case 'mcp.daily_report.list':
+    case 'mcp.daily_report.request':
     case 'mcp.agent.onboard':
     case 'mcp.agent.update':
     case 'mcp.agent.audit':

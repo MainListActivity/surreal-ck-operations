@@ -4,13 +4,14 @@ import {afterAll,beforeAll,expect,test} from 'bun:test';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {RecordId} from 'surrealdb';
+import {RecordId,type Surreal} from 'surrealdb';
 import {exportJWK,generateKeyPair,SignJWT} from 'jose';
 import {CompanyDatabase} from '../../src/database.ts';
 import {installNodeHost} from '../../src/host-node.ts';
 import {MCP_PRINCIPALS_RECORD} from '../../src/mcp-principals.ts';
 import {coordinationRecord} from '../../src/coordination.ts';
-import {dailyReport} from '../../src/daily-report.ts';
+import {dailyReport,dailyReportHint} from '../../src/daily-report.ts';
+import {sha256Hex} from '../../src/sha256.ts';
 import {ownerOpen,dualCall,type DualActor} from '../../src/dual-queue.ts';
 import worker from '../src/worker.ts';
 import type {Env} from '../src/env.ts';
@@ -66,10 +67,10 @@ afterAll(async()=>{
  server?.stop(true);jwks?.stop(true);await company?.close().catch(()=>undefined);proc?.kill();await proc?.exited;
  if(dir)rmSync(dir,{recursive:true,force:true});
 });
-async function cloud(input:unknown,subject='daily-owner'){
+async function cloud(input:unknown,subject='daily-owner',command='mcp.daily_report.list'){
   const headers:Record<string,string>={'content-type':'application/json'};
   if(subject)headers.authorization='Bearer '+await credentials(subject,true);
-  const response=await fetch(origin+'/api/cmd',{method:'POST',headers,body:JSON.stringify({command:'mcp.daily_report.list',input})});
+  const response=await fetch(origin+'/api/cmd',{method:'POST',headers,body:JSON.stringify({command,input})});
   return {status:response.status,body:await response.json() as any,type:response.headers.get('content-type')};
 }
 async function rpc(actor:DualActor,method:string,params?:unknown){
@@ -187,4 +188,173 @@ run('真实公司 fork：协调者起稿、幂等修订、CAS、不可变历史�
  const [journal]=await company.db.query<[any[]]>("SELECT * FROM audit WHERE kind='dual_daily_revision';");
  expect(journal.filter(r=>r.reportId===first.reportId).map(r=>r.version).sort()).toEqual([1,2]);
  const disk=JSON.stringify([stored,journal]);expect(disk).not.toContain('synthetic-private');expect(disk).not.toContain('private-relative');expect(disk).not.toContain('synthetic-signature');
+},30000);
+
+run('真公司 fork：北京21点精确边界、昨日漏报与结案/阻塞新活动触发，忽略他人当日事件',async()=>{
+ // Restore this wholly synthetic fixture grant after the preceding independent revocation regression.
+ await company.db.query('UPDATE ONLY $r SET enabled=true;',{r:coordinationRecord('grant',coordinator.sub)});
+ const before=new Date('2027-05-04T12:59:59.999Z'),cutoff=new Date('2027-05-04T13:00:00.000Z');
+ const hint=(at:Date=before)=>dailyReportHint(company.db,coordinator,at);
+ const today='2027-05-04',yesterday='2027-05-03';
+ expect(await hint()).toEqual({due:false,date:today,timezone:'Asia/Shanghai',cutoffHour:21,currentVersion:0,reason:'up_to_date'});
+ const tid='hint-fixed-clock-alpha';
+ await task(coordinator,tid,'open',5);
+ await event(coordinator,tid,1,'owner_open','2027-05-04T09:00:00.000Z');
+ expect((await hint()).reason).toBe('up_to_date');
+ expect(await hint(cutoff)).toMatchObject({due:true,date:today,currentVersion:0,reason:'cutoff_reached_unpublished'});
+ await event(coordinator,tid,2,'dispatch','2027-05-03T09:00:00.000Z');
+ expect(await hint(cutoff)).toMatchObject({due:true,date:yesterday,reason:'yesterday_missed'});
+ // Fixed-clock synthetic historical report heads (not a production or auto-generated report).
+ // Actual publish/revision/receipt behavior is tested via the real MCP below.
+ const seedReport=async(date:string,at:string,version:number)=>{
+   const id=sha256Hex(JSON.stringify([date,coordinator.sub,null]));
+   await company.db.query('CREATE ONLY $r CONTENT $body;',{r:new RecordId('company_meta','dual:daily:'+id),body:{
+     kind:'dual_daily_report',reportId:id,date,coordinatorSub:coordinator.sub,tenantId:tenant,scope,projects:['alpha'],
+     version,title:'固定时钟合成日报',reportMarkdown:'合成既有正文',stats:{},taskIds:[],createdAt:at,updatedAt:at}});
+ };
+ await seedReport(yesterday,'2027-05-03T10:00:00.000Z',1);
+ expect((await hint(cutoff)).reason).toBe('cutoff_reached_unpublished');
+ await seedReport(today,'2027-05-04T10:00:00.000Z',7);
+ expect(await hint(cutoff)).toMatchObject({due:false,currentVersion:7,reason:'up_to_date'});
+ await event(other,'hint-foreign-beta',1,'accept','2027-05-04T11:00:00.000Z');
+ expect((await hint(cutoff)).reason).toBe('up_to_date');
+ await event(coordinator,tid,3,'block','2027-05-04T11:00:00.000Z');
+ expect((await hint()).reason).toBe('up_to_date'); // new blocking alone waits for the cutoff
+ expect(await hint(cutoff)).toMatchObject({due:true,date:today,currentVersion:7,reason:'new_activity_since_last_publish'});
+ await event(coordinator,tid,4,'accept','2027-05-04T11:30:00.000Z');
+ expect((await hint()).reason).toBe('new_activity_since_last_publish'); // completion can prompt an immediate revision
+ // Future-stamped facts never make a signal before they actually happened.
+ expect((await hint(new Date('2027-05-04T10:30:00.000Z'))).reason).toBe('up_to_date');
+ await expect(dailyReportHint(company.db,executor,before)).rejects.toMatchObject({code:'forbidden'});
+ await company.db.query('UPDATE ONLY $r SET projects=[];',{r:coordinationRecord('grant',coordinator.sub)});
+ expect((await hint(cutoff)).reason).toBe('up_to_date');
+ await expect(d(coordinator,{action:'list'})).rejects.toMatchObject({code:'forbidden'});
+ await company.db.query('UPDATE ONLY $r SET projects=["alpha"];',{r:coordinationRecord('grant',coordinator.sub)});
+},30000);
+
+run('真HTTP：全体催报按主体独立满足，三处MCP回执只读提示、老板403/401与幂等审计、旧交卷不清新请求',async()=>{
+ const request=(input:unknown,subject='daily-owner')=>cloud(input,subject,'mcp.daily_report.request');
+ const date='2027-07-01',body={date,note:'请用真实进展更新本日纪要',requestKey:'owner-request-all-fixture'};
+ expect((await request(body,'not-owner')).status).toBe(403);
+ expect((await request(body,'')).status).toBe(401);
+ expect((await request({...body,coordinatorSub:executor.sub,requestKey:'executor-target'})).status).toBe(403);
+ expect((await request({...body,note:'https://auth.maplayer.top/api/agent-login?code=synthetic-private-reminder',requestKey:'unsafe-note'})).status).toBe(400);
+ const req=await request(body);expect(req.status).toBe(200);const first=req.body.result;
+ expect(first).toMatchObject({date,targetCount:2});
+ expect((await request(body)).body.result).toEqual(first);
+ expect((await request({...body,note:'另一备注'})).status).toBe(409);
+ const page1=await cloud({action:'requests',limit:1});
+ expect(page1.status).toBe(200);expect(page1.body.result.pendingCount).toBe(2);expect(page1.body.result.pendingRequests).toHaveLength(1);
+ expect(page1.body.result.coordinators.map((x:any)=>x.sub).sort()).toEqual([coordinator.sub,other.sub].sort());
+ const page2=await cloud({action:'requests',limit:1,after:page1.body.result.nextCursor});
+ expect(page2.body.result.pendingRequests).toHaveLength(1);
+ expect(new Set([...page1.body.result.pendingRequests,...page2.body.result.pendingRequests].map((r:any)=>r.coordinatorSub))).toEqual(new Set([coordinator.sub,other.sub]));
+ expect(page2.body.result.nextCursor).toBeUndefined();
+ const ownerList=await cloud({action:'list',date});
+ expect(ownerList.body.result.reports).toEqual([]);expect(ownerList.body.result.pendingCount).toBe(2);
+ expect(ownerList.body.result.pendingRequests.every((r:any)=>r.note===body.note)).toBe(true);
+ const h=(a:DualActor)=>dailyReportHint(company.db,a,new Date('2027-05-04T13:00:00.000Z'));
+ expect(await h(coordinator)).toMatchObject({due:true,date,reason:'owner_requested',requestedAt:first.requestedAt,note:body.note});
+ expect((await h(other)).reason).toBe('owner_requested');
+ const tool=async(actor:DualActor,name:string,args:unknown)=>{
+   const call=await rpc(actor,'tools/call',{name,arguments:args});
+   expect(call.status).toBe(200);expect(call.body.result.isError).not.toBe(true);
+   return call.body.result.structuredContent as any;
+ };
+ // Create a synthetic isolated executor lane so existing test queue rows cannot be claimed.
+ const lane='daily-hint-fixture-lane';
+ const execHint:DualActor={identity:'executor',sub:'daily-hint-exec-sub',sessionId:'daily-hint-exec-sid',scope,projects:['alpha'],lanes:[lane]};
+ await company.db.query('UPDATE ONLY $r SET principals += [$p]; CREATE ONLY $g CONTENT $grant;',{
+   r:MCP_PRINCIPALS_RECORD,p:{sub:execHint.sub,label:'提示夹具执行者',providers:['cloud-agent'],enabled:true,cloudAgent:{identityKey:'hint-executor',tenantId:tenant,scope,identity:'executor',lanes:[lane]}},
+   g:coordinationRecord('grant',execHint.sub),grant:{subject:execHint.sub,enabled:true,projects:['alpha'],tasks:[],roles:['engineering'],codeProjects:['alpha']}});
+ const open=await ownerOpen(company.db,{coordinatorSub:coordinator.sub,project:'alpha',title:'日报提示回执实测',message:'完成真实隔离验收',requestKey:'hint-task-key'},'fixture-owner') as any;
+ await tool(coordinator,'coordination_dispatch',{taskId:open.taskId,action:'dispatch',message:'验证任务队列优先级',expectedVersion:open.version,requestKey:'hint-dispatch',executorSub:execHint.sub,lane});
+ const claim=await tool(execHint,'work_next',{claim:true,project:'alpha',lane});
+ expect(claim.next.taskId).toBe(open.taskId);expect(claim.dailyReportHint).toBeUndefined();
+ const submitted=await tool(execHint,'task_submit',{taskId:open.taskId,leaseId:claim.next.leaseId,requestKey:'hint-submit',reportMarkdown:'隔离真库回执'});
+ const ready=await tool(coordinator,'work_next',{project:'alpha'});
+ expect(ready.dailyReportHint).toMatchObject({reason:'owner_requested',date,due:true});
+ expect(ready.next).toMatchObject({taskId:open.taskId,state:'awaiting_reply'}); // never displaced by reminder
+ const progress=await tool(coordinator,'coordination_progress',{project:'alpha',includeDone:true});
+ expect(progress.dailyReportHint).toMatchObject({reason:'owner_requested',date});
+ const acceptArgs={taskId:open.taskId,action:'accept',message:'实际隔离验收完成',reportId:submitted.reportId,expectedVersion:submitted.version,requestKey:'hint-accept'};
+ const hintReadFailure=new Proxy(company.db,{
+   get(target,prop,receiver){
+     if(prop==='query')return (sql:string,vars?:Record<string,unknown>)=>{
+       if(sql.includes('LET $requested=(SELECT markerId'))throw Error('synthetic supplementary hint unavailable');
+       return target.query(sql,vars);
+     };
+     const value=Reflect.get(target,prop,receiver);return typeof value==='function'?value.bind(target):value;
+   },
+ }) as Surreal;
+ const accepted=await dualCall(hintReadFailure,coordinator,'coordination_dispatch',acceptArgs) as any;
+ expect(accepted.state).toBe('done');expect(accepted.dailyReportHintUnavailable).toBe(true);
+ expect(accepted.dailyReportHint).toBeUndefined();expect(accepted.dailyReportHintRetry).toContain('原操作回执有效');
+ const acceptedAgain=await tool(coordinator,'coordination_dispatch',acceptArgs);
+ expect(acceptedAgain.version).toBe(accepted.version);
+ expect(acceptedAgain.dailyReportHint).toMatchObject({reason:'owner_requested',date});
+ const [mainEvents]=await company.db.query<[any[]]>("SELECT action FROM audit WHERE kind='dual_event' AND taskId=$t AND action='accept';",{t:open.taskId});
+ expect(mainEvents).toHaveLength(1);
+ const report={action:'publish',date,title:'甲协调者真实更新',reportMarkdown:'真实隔离日报文字',requestKey:'hint-publish',project:'alpha'};
+ const published=await tool(coordinator,'daily_report',report);
+ expect(published.version).toBe(1);
+ const remaining=await cloud({action:'requests'});
+ expect(remaining.body.result.pendingCount).toBe(1);expect(remaining.body.result.pendingRequests[0].coordinatorSub).toBe(other.sub);
+ expect((await h(other)).reason).toBe('owner_requested');
+ expect((await h(coordinator)).reason).not.toBe('owner_requested');
+ // Owner's later request is a new target generation: replay of old publication cannot fulfil it.
+ const again=await request({date,coordinatorSub:coordinator.sub,note:'请再补一次',requestKey:'owner-request-alpha-2'});
+ expect(again.status).toBe(200);expect(again.body.result.targetCount).toBe(1);
+ expect((await tool(coordinator,'daily_report',report))).toEqual(published);
+ expect((await h(coordinator)).reason).toBe('owner_requested');
+ const revised=await tool(coordinator,'daily_report',{...report,reportMarkdown:'第二版真实文字',requestKey:'hint-revise',expectedVersion:1});
+ expect(revised.version).toBe(2);
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(1);
+ // An unrelated date publication cannot clear another date's request; narrowing project grants
+ // hides the stale scoped marker itself, rather than leaking its note or fulfilling it across permissions.
+ await tool(other,'daily_report',{...report,date:'2027-07-02',project:'beta',requestKey:'beta-other-date'});
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(1);
+ await company.db.query('UPDATE ONLY $r SET projects=["beta"];',{r:coordinationRecord('grant',other.sub)});
+ expect((await h(other)).reason).not.toBe('owner_requested');
+ await company.db.query('UPDATE ONLY $r SET projects=["beta","alpha"];',{r:coordinationRecord('grant',other.sub)});
+ expect((await h(other)).reason).toBe('owner_requested');
+ await tool(other,'daily_report',{...report,project:'beta',requestKey:'beta-fulfil'});
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(0);
+ const [auditRows]=await company.db.query<[any[]]>("SELECT kind,action,coordinatorSub,requestId FROM audit WHERE kind='dual_daily_request_event';");
+ expect(auditRows.filter(r=>r.action==='requested')).toHaveLength(2);
+ expect(auditRows.filter(r=>r.action==='fulfilled')).toHaveLength(3);
+ const [rows]=await company.db.query<[unknown[]]>("SELECT * FROM company_meta WHERE kind='dual_daily_request' OR kind='dual_daily_request_receipt';");
+ expect(JSON.stringify([rows,auditRows])).not.toContain('synthetic-private-reminder');
+},30000);
+
+run('真库并发：未发过日报的协调者可定向催报，默认北京今日，写与发布按实际时序满足',async()=>{
+ const fresh:DualActor={identity:'coordinator',sub:'daily-fresh-coord-sub',sessionId:'daily-fresh-coord-sid',scope,projects:['alpha']};
+ await company.db.query('UPDATE ONLY $r SET principals += [$p]; CREATE ONLY $g CONTENT $grant;',{
+   r:MCP_PRINCIPALS_RECORD,p:{sub:fresh.sub,label:'尚未发布的协调者',providers:['company-coordinator'],enabled:true,cloudAgent:{identityKey:'fresh-fixture',tenantId:tenant,scope,identity:'coordinator'}},
+   g:coordinationRecord('grant',fresh.sub),grant:{subject:fresh.sub,enabled:true,projects:['alpha'],tasks:[],roles:['engineering'],codeProjects:['alpha']}});
+ const options=await cloud({action:'requests'});
+ expect(options.body.result.coordinators.some((x:any)=>x.sub===fresh.sub)).toBe(true);
+ const request=(input:unknown)=>cloud(input,'daily-owner','mcp.daily_report.request');
+ const initial=await request({coordinatorSub:fresh.sub,requestKey:'owner-default-today'});
+ expect(initial.status).toBe(200);
+ const date=initial.body.result.date;
+ const localParts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(initial.body.result.requestedAt));
+ expect(date).toBe(['year','month','day'].map(k=>localParts.find(p=>p.type===k)?.value).join('-'));
+ const nextBody={date,coordinatorSub:fresh.sub,requestKey:'owner-concurrent-next'};
+ const publish={action:'publish',date,title:'并发催报合成日报',reportMarkdown:'真实隔离并发验证',requestKey:'fresh-concurrent-publish'};
+ const [next,report]=await Promise.all([request(nextBody),d(fresh,publish)]);
+ let second=next;
+ if(second.status===409)second=await request(nextBody); // legitimate transaction retry, same request key
+ expect(second.status).toBe(200);
+ const [publishAfterRequest]=await company.db.query<[boolean]>(
+   'RETURN <datetime>$publish > <datetime>$request;',{publish:report.updatedAt,request:second.body.result.requestedAt});
+ const [markers]=await company.db.query<[any[]]>("SELECT state,requestId,reportId FROM company_meta WHERE kind='dual_daily_request' AND coordinatorSub=$subject AND date=$date;",
+   {subject:fresh.sub,date});
+ expect(markers).toHaveLength(1);expect(markers[0].requestId).toBe(second.body.result.requestId);
+ expect(markers[0].state).toBe(publishAfterRequest?'fulfilled':'pending');
+ if(!publishAfterRequest){
+   const latest=await d(fresh,{...publish,reportMarkdown:'请求之后真实更新',requestKey:'fresh-concurrent-revise',expectedVersion:1});
+   expect(latest.version).toBe(2);
+ }
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(0);
 },30000);

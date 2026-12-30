@@ -5,6 +5,7 @@
  */
 import { CompanyError } from './core-errors.ts';
 import { MCP_SCENARIO_SCOPES, type McpScenarioScope } from './mcp-scopes.ts';
+import { controlledHealthUrl, isPublicDiagnosticAddress } from './cloud/controlled-command.ts';
 
 export type HostKind = 'vps' | 'mac' | 'cloudflare';
 export type ServiceKind = 'systemd' | 'timer' | 'launchd' | 'paseo-plugin' | 'worker' | 'pages';
@@ -13,6 +14,18 @@ export type ServiceStatus = 'active' | 'review' | 'retire' | 'stale';
 /** Optional owner-deployed compute binding on the SAME private host registry.
  * No request-supplied target or secret file references. SSH uses the registered host
  * address, the restricted sck-agent account and the executing node's own key policy. */
+/** Explicit owner-only, per-project opt-in to non-sensitive diagnostics.
+ * Paths never leave this private registry; durable plans carry registered IDs.
+ * Runtime authorization still proves the exact filesystem/OS boundary. */
+export interface LandscapeComputePath {root:string;path:string}
+export interface LandscapeComputeDiagnostics {
+  logServices?:string[];
+  logFiles?:Record<string,LandscapeComputePath>;
+  directories?:Record<string,LandscapeComputePath>;
+  repositories?:Record<string,LandscapeComputePath>;
+  restartableServices?:string[];
+  healthPins?:Record<string,string>;
+}
 export interface LandscapeComputeBinding {
   assetId: string;
   label: string;
@@ -20,6 +33,7 @@ export interface LandscapeComputeBinding {
   projects: string[];
   scopes: McpScenarioScope[];
   nodeId: string;
+  diagnostics?:Record<string,LandscapeComputeDiagnostics>;
 }
 export interface LandscapeHost {
   id: string;
@@ -106,10 +120,68 @@ const ASSET_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 const NODE_ID = /^(?:native:)?[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const PROJECT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const ASSET_LABEL = /^[\p{L}\p{N} _-]{1,80}$/u;
+/** Owner's exact, non-sensitive absolute POSIX path registration. Reject
+ * expansion, traversal, private components and excessively broad roots here;
+ * the runner independently verifies actual types and resolved paths. */
+const DIAG_PATH_ID=/^[a-z0-9][a-z0-9_-]{0,63}$/;
+const DIAG_UNIT=/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
+const invalidDiagnostic=():never=>{throw new CompanyError('invalid','landscape: 计算资产诊断登记无效');};
+function diagnosticPath(value:unknown):value is string {
+  if(typeof value!=='string'||value.length>1024||!/^\/[A-Za-z0-9_. /-]+$/.test(value))return false;
+  const parts=value.slice(1).split('/');
+  if(parts.length<2||parts.some(c=>!c||c.length>255||c.trim()!==c||c.startsWith('.')||
+      /private|vault|secret|token|key|credential|password|keychain/i.test(c)))return false;
+  if(/^\/(?:proc|sys|dev|etc|root)(?:\/|$)/.test(value)||
+      /^\/(?:Users|home)\/[^/]+$/.test(value))return false;
+  return true;
+}
+function parseDiagnosticPaths(raw:unknown,logs=false):Record<string,LandscapeComputePath>|undefined{
+  if(raw===undefined)return undefined;
+  if(!isRecord(raw)||Object.keys(raw).length>32)return invalidDiagnostic();
+  return Object.fromEntries(Object.entries(raw).map(([id,entry])=>{
+    if(!DIAG_PATH_ID.test(id)||!isRecord(entry)||Object.keys(entry).length!==2||
+      !diagnosticPath(entry.root)||!diagnosticPath(entry.path)||
+      !(entry.path===entry.root||entry.path.startsWith(entry.root+'/'))||
+      (logs&&(!entry.root.endsWith('/logs')||entry.path===entry.root||!(/\.(?:log|jsonl)$/.test(entry.path)))))
+      return invalidDiagnostic();
+    return [id,{root:entry.root,path:entry.path}];
+  }));
+}
+function parseDiagnosticUnits(raw:unknown):string[]|undefined{
+  if(raw===undefined)return undefined;
+  if(!Array.isArray(raw)||raw.length>32||
+      raw.some(unit=>typeof unit!=='string'||!DIAG_UNIT.test(unit))||
+      new Set(raw).size!==raw.length)return invalidDiagnostic();
+  return [...raw];
+}
+function parseDiagnosticHealthPins(raw:unknown):Record<string,string>|undefined {
+  if(raw===undefined)return undefined;
+  if(!isRecord(raw)||Object.keys(raw).length>16)return invalidDiagnostic();
+  return Object.fromEntries(Object.entries(raw).map(([url,address])=>{
+    if(!url.startsWith('https://')||controlledHealthUrl(url)!==url||!isPublicDiagnosticAddress(address))return invalidDiagnostic();
+    // Core execution policy subsequently enforces publicly routable IPs and
+    // exact registered health URL membership. No private address inference.
+    return [url,address];
+  }));
+}
+function parseComputeDiagnostics(raw:unknown,projects:string[]):Record<string,LandscapeComputeDiagnostics>|undefined{
+  if(raw===undefined)return undefined;
+  if(!isRecord(raw)||Object.keys(raw).length>projects.length)return invalidDiagnostic();
+  return Object.fromEntries(Object.entries(raw).map(([project,policy])=>{
+    if(!projects.includes(project)||!isRecord(policy)||
+      Object.keys(policy).some(k=>!['logServices','logFiles','directories','repositories','restartableServices','healthPins'].includes(k)))
+      return invalidDiagnostic();
+    const logServices=parseDiagnosticUnits(policy.logServices),restartableServices=parseDiagnosticUnits(policy.restartableServices),
+      logFiles=parseDiagnosticPaths(policy.logFiles,true),directories=parseDiagnosticPaths(policy.directories),
+      repositories=parseDiagnosticPaths(policy.repositories),healthPins=parseDiagnosticHealthPins(policy.healthPins);
+    return [project,{...(logServices?{logServices}:{}),...(restartableServices?{restartableServices}:{}),
+      ...(logFiles?{logFiles}:{}),...(directories?{directories}:{}),...(repositories?{repositories}:{}),...(healthPins?{healthPins}:{})}];
+  }));
+}
 function parseCompute(raw: unknown, kind: HostKind, address: string | undefined): LandscapeComputeBinding | undefined {
   if (raw === undefined) return undefined;
   const invalid = ():never => {throw new CompanyError('invalid','landscape: 计算资产绑定无效');};
-  if (!isRecord(raw)||Object.keys(raw).some(key=>!['assetId','label','kind','projects','scopes','nodeId'].includes(key))||
+  if (!isRecord(raw)||Object.keys(raw).some(key=>!['assetId','label','kind','projects','scopes','nodeId','diagnostics'].includes(key))||
     typeof raw.assetId!=='string'||!ASSET_ID.test(raw.assetId)||typeof raw.label!=='string'||!ASSET_LABEL.test(raw.label)||
     typeof raw.nodeId!=='string'||!NODE_ID.test(raw.nodeId))return invalid();
   if (raw.kind!=='ssh'&&raw.kind!=='local-runner')return invalid();
@@ -119,7 +191,9 @@ function parseCompute(raw: unknown, kind: HostKind, address: string | undefined)
     raw.projects.some(p=>typeof p!=='string'||!PROJECT_ID.test(p))||new Set(raw.projects).size!==raw.projects.length||
     !Array.isArray(raw.scopes)||raw.scopes.length<1||raw.scopes.length>3||
     raw.scopes.some(sc=>!(MCP_SCENARIO_SCOPES as readonly unknown[]).includes(sc))||new Set(raw.scopes).size!==raw.scopes.length)return invalid();
-  return {assetId:raw.assetId,label:raw.label,kind:raw.kind,projects:[...raw.projects] as string[],scopes:[...raw.scopes] as McpScenarioScope[],nodeId:raw.nodeId};
+  const projects=[...raw.projects] as string[];
+  const diagnostics=parseComputeDiagnostics(raw.diagnostics,projects);
+  return {assetId:raw.assetId,label:raw.label,kind:raw.kind,projects,scopes:[...raw.scopes] as McpScenarioScope[],nodeId:raw.nodeId,...(diagnostics?{diagnostics}:{})};
 }
 /** Addresses are read only from the private registry. Still refuse option/URI/userinfo/path
  * syntax so even a malformed deployment file cannot turn an SSH target into command arguments. */
