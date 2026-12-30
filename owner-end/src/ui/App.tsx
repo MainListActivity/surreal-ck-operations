@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { beginLogin, CALLBACK_PATH, completeLogin, LOGIN_LABEL, LOGIN_HINT } from './auth.ts';
+import { beginLogin, CALLBACK_PATH, completeLogin, openOwnerTabRelay, signOutLocal, LOGIN_LABEL, LOGIN_HINT } from './auth.ts';
+import { safeReturnHash } from './safe-return-hash.ts';
 import { logout, onUnauthorized, readMe, type Me } from './api.ts';
 import { Dialog, Loading, NoticeLine, useAction } from './common.tsx';
 import { onDuty } from './meeting-rooms.ts';
@@ -158,7 +159,7 @@ function LoginPage({ notice }: { notice?: string }) {
     setBusy(true);
     setError(undefined);
     try {
-      const url = await beginLogin(location.origin);
+      const url = await beginLogin(location.origin, fetch, location.hash);
       location.assign(url);
     } catch (e) {
       setError(e instanceof Error ? e.message : '登录配置读取失败，请稍后重试');
@@ -181,6 +182,7 @@ function LoginPage({ notice }: { notice?: string }) {
         <button type="button" class="primary large" disabled={busy} onClick={() => void start()}>
           {busy ? '正在跳转…' : LOGIN_LABEL}
         </button>
+        {safeReturnHash(location.hash) && location.hash !== '#today' && <p class="login-hint">登录后将直接打开目标页面</p>}
         <p class="login-hint">{LOGIN_HINT}</p>
       </div>
     </main>
@@ -192,6 +194,8 @@ function CenterState({ children }: { children: preact.ComponentChildren }) {
 }
 
 export function App() {
+  const relayRef = useRef<ReturnType<typeof openOwnerTabRelay> | null>(null);
+  const generation = useRef(0);
   const [session, setSession] = useState<Session>({ kind: 'loading' });
   const [hash, setHash] = useState(() => location.hash);
   /** 未保存的消息原文，按 messageId 保存；切换页面或刷新数据后仍保留。退出登录时清空。 */
@@ -212,21 +216,32 @@ export function App() {
   }, []);
 
   const check = useCallback(async () => {
+    const current = ++generation.current;
     setSession({ kind: 'loading' });
     try {
       const found = await readMe();
+      if (generation.current !== current) return;
       setSession(found ? { kind: 'in', me: found.me } : { kind: 'out' });
     } catch (error) {
-      setSession({ kind: 'error', message: error instanceof Error ? error.message : '登录状态读取失败' });
+      if (generation.current === current) setSession({ kind: 'error', message: error instanceof Error ? error.message : '登录状态读取失败' });
     }
   }, []);
 
   useEffect(() => {
-    onUnauthorized(() => {
+    const clearView = (notice?: string) => {
+      generation.current++;
       resetShared();
       setDrafts({});
       setDirty(false);
-      setSession({ kind: 'out', notice: '登录已过期，请重新登录' });
+      setLeaveTo(null);
+      setPalette(false);
+      setSession({ kind: 'out', notice });
+    };
+    const relay = openOwnerTabRelay(() => { signOutLocal(); clearView(); });
+    relayRef.current = relay;
+    onUnauthorized(() => {
+      relay.cancel();
+      clearView('登录已过期，请重新登录');
     });
     const onHash = () => {
       const next = location.hash;
@@ -247,20 +262,28 @@ export function App() {
     };
     addEventListener('beforeunload', protect);
     void (async () => {
+      const mountGeneration = generation.current;
       if (location.pathname === CALLBACK_PATH) {
         const result = await completeLogin(location.search, location.origin);
-        // 去掉地址栏的 code 与 state，进入总览。
-        history.replaceState(null, '', '/#today');
-        hashRef.current = '#today';
-        setHash('#today');
+        // 目标仅来自本标签已消费的 PKCE 记录；无论成败都移除回调查询串。
+        const target = result.returnHash ?? '#today';
+        history.replaceState(null, '', '/' + target);
+        hashRef.current = target;
+        setHash(target);
+        if (generation.current !== mountGeneration) return;
         if (!result.ok) {
           setSession({ kind: 'out', notice: result.message });
           return;
         }
+      } else {
+        await relay.recover();
       }
-      await check();
+      if (generation.current === mountGeneration) await check();
     })();
     return () => {
+      generation.current++;
+      relayRef.current = null;
+      relay.close();
       removeEventListener('hashchange', onHash);
       removeEventListener('beforeunload', protect);
     };
@@ -291,6 +314,8 @@ export function App() {
   }, [session.kind]);
 
   async function signOut() {
+    generation.current++;
+    relayRef.current?.signout();
     await logout();
     resetShared();
     setDrafts({});
