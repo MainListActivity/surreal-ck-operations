@@ -1,9 +1,10 @@
 import { expect,test } from 'bun:test';
 import { platform,tmpdir } from 'node:os';
-import { mkdtempSync,writeFileSync,symlinkSync,chmodSync,rmSync } from 'node:fs';
+import { mkdtempSync,writeFileSync,symlinkSync,linkSync,mkdirSync,chmodSync,rmSync,realpathSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { compileControlledCommand, type ControlledCommandPolicy } from '../src/cloud/controlled-command.ts';
-import { controlledSshArgv, executeControlledCommand, redactControlledOutput, type ControlledTarget } from '../src/cloud/controlled-host-exec.ts';
+import { controlledSshArgv, executeControlledCommand, redactControlledOutput, verifyControlledSshTrustFiles, type ControlledTarget } from '../src/cloud/controlled-host-exec.ts';
 
 const linux:ControlledCommandPolicy={platform:'linux',services:['sck-owner-backend.service'],healthUrls:['http://127.0.0.1:39125/healthz','https://l.maplayer.top/health']};
 const target:ControlledTarget={kind:'ssh',platform:'linux',address:'fixture.example.invalid',user:'sck-agent',
@@ -13,7 +14,7 @@ test('fixed SSH transport and remote env+timeout, never forward raw commands or 
   const plan=compileControlledCommand('journalctl -u sck-owner-backend.service -n 20 | wc -l',linux);
   const argv=controlledSshArgv(plan,linux,target,30);
   expect(argv.slice(0,3)).toEqual(['-F','/dev/null','-T']);
-  for(const option of ['BatchMode=yes','StrictHostKeyChecking=yes','UserKnownHostsFile=/tmp/synthetic-known-hosts-only','IdentityAgent=none',
+  for(const option of ['BatchMode=yes','StrictHostKeyChecking=yes','UserKnownHostsFile="/tmp/synthetic-known-hosts-only"','IdentityAgent=none',
     'ProxyCommand=none','ProxyJump=none','ForwardAgent=no','ForwardX11=no','ClearAllForwardings=yes','PermitLocalCommand=no','RequestTTY=no'])
     expect(argv).toContain(option);
   expect(argv.at(-2)).toBe('sck-agent@fixture.example.invalid');
@@ -32,6 +33,66 @@ test('fixed SSH transport and remote env+timeout, never forward raw commands or 
 
 });
 
+test('OpenSSH -G parses actual synthetic Application Support files as one literal path (no connection)',async()=>{
+  // realpath handles macOS /var -> /private/var before choosing the fixture
+  // so the test never weakens production's canonical path check.
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'controlled-ssh-spaces-')));
+  const plan=compileControlledCommand('uname',linux);
+  try{
+    const makeFiles=(folder:string)=>{
+      const parent=join(dir,folder);mkdirSync(parent);
+      const keyPath=join(parent,'synthetic-key'),knownHostsPath=join(parent,'synthetic-known-hosts');
+      writeFileSync(keyPath,'not-a-real-key',{mode:0o600});writeFileSync(knownHostsPath,'not-a-real-known-host',{mode:0o600});
+      return {...target,address:'127.0.0.1',keyPath,knownHostsPath} as const;
+    };
+    const simple=makeFiles('Application Support');
+    const argsFor=(x:typeof simple)=>controlledSshArgv(plan,linux,x,30);
+    const parse=(args:string[])=>spawnSync('/usr/bin/ssh',['-G',...args],{shell:false,
+      env:{PATH:'/usr/bin:/bin',HOME:'/nonexistent',LANG:'C',LC_ALL:'C'},encoding:'utf8',timeout:5000});
+    const valueOf=(out:string,key:string)=>out.split(/\r?\n/).filter(line=>line.startsWith(key+' ')).map(line=>line.slice(key.length+1));
+    const verify=async(x:typeof simple)=>{
+      await expect(verifyControlledSshTrustFiles(x)).resolves.toBeUndefined();
+      const args=argsFor(x);
+      expect(args[args.indexOf('-i')+1]).toBe(x.keyPath);
+      expect(args).toContain('UserKnownHostsFile="'+x.knownHostsPath+'"');
+      const result=parse(args);
+      // Only the two synthetic path fields are checked; never print complete
+      // client config (nor any production path or credential).
+      expect(result.status).toBe(0);
+      expect(valueOf(result.stdout,'identityfile')).toEqual([x.keyPath]);
+      expect(valueOf(result.stdout,'userknownhostsfile')).toEqual([x.knownHostsPath]);
+      return args;
+    };
+    await verify(simple);
+    // -G joins multiple UserKnownHostsFile entries with spaces in its output.
+    // The ordinary displayed string alone CANNOT establish path cardinality.
+    // The actual parser has a bounded known-hosts vector. A valid quoted
+    // filename with many internal spaces must pass, whereas the same bare
+    // value exceeds OpenSSH's per-directive entry cap and fails, proving one
+    // entry rather than a series of filenames. All fixtures use real 0600
+    // inert files and the literal loopback host; -G does not connect.
+    const many=makeFiles('Application Support '+Array.from({length:90},()=> 'x').join(' '));
+    const manyArgs=await verify(many);
+    const bareArgs=manyArgs.map(arg=>arg==='UserKnownHostsFile="'+many.knownHostsPath+'"'?'UserKnownHostsFile='+many.knownHostsPath:arg);
+    const bare=parse(bareArgs);
+    expect(bare.status).not.toBe(0);
+    expect(bare.stderr).toMatch(/too many|arguments/i);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+},15000);
+
+test('literal SSH path grammar rejects expansion, quoting, traversal, controls and ambiguities for both paths',()=>{
+  const plan=compileControlledCommand('uname',linux);
+  const rejected=['relative/path','/tmp/../untrusted','/tmp/./file','/tmp//file','/tmp/file/','/','/tmp/ bad',
+    '/tmp/bad ','/tmp/quote"file',"/tmp/quote'file",'/tmp/back\\slash','/tmp/percent%h','/tmp/tilde~file',
+    '/tmp/$HOME/file','/tmp/glob*','/tmp/glob?','/tmp/[abc]','/tmp/{abc}','/tmp/semi;file','/tmp/pipe|file',
+    '/tmp/amp&file','/tmp/less<file','/tmp/hash#file','/tmp/cmd`file','/tmp/tab\tfile','/tmp/newline\nfile',
+    '/tmp/nul\0file','/tmp/delete\x7ffile','/tmp/unicode\u00a0space','/tmp/equals=file','/tmp/colon:file'];
+  for(const path of rejected){
+    expect(()=>controlledSshArgv(plan,linux,{...target,keyPath:path})).toThrow();
+    expect(()=>controlledSshArgv(plan,linux,{...target,knownHostsPath:path})).toThrow();
+  }
+});
+
 test('missing trusted SSH key metadata fails closed before contacting any remote host',async()=>{
   const plan=compileControlledCommand('uname',linux);
   await expect(executeControlledCommand(plan,linux,target)).rejects.toMatchObject({code:'not_configured'});
@@ -47,6 +108,17 @@ test('untrusted symlink and overly permissive SSH key metadata fail before any r
     await expect(executeControlledCommand(plan,linux,{...target,keyPath:key,knownHostsPath:link})).rejects.toMatchObject({code:'not_configured',details:{need:['ssh_trust']}});
     chmodSync(key,0o644);
     await expect(executeControlledCommand(plan,linux,{...target,keyPath:key,knownHostsPath:known})).rejects.toMatchObject({code:'not_configured',details:{need:['ssh_trust']}});
+    chmodSync(key,0o600);
+    chmodSync(known,0o664);
+    await expect(verifyControlledSshTrustFiles({...target,keyPath:key,knownHostsPath:known})).rejects.toMatchObject({code:'not_configured',details:{need:['ssh_trust']}});
+    chmodSync(known,0o644);
+    const hard=join(dir,'hard-key');linkSync(key,hard);
+    await expect(verifyControlledSshTrustFiles({...target,keyPath:hard,knownHostsPath:known})).rejects.toMatchObject({code:'not_configured',details:{need:['ssh_trust']}});
+    const nested=join(dir,'nested');mkdirSync(nested);const nestedKey=join(nested,'key');
+    writeFileSync(nestedKey,'not-a-real-key',{mode:0o600});
+    const parentLink=join(dir,'parent-link');symlinkSync(nested,parentLink);
+    await expect(verifyControlledSshTrustFiles({...target,keyPath:join(parentLink,'key'),knownHostsPath:known})).rejects.toMatchObject({code:'not_configured',details:{need:['ssh_trust']}});
+
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
 test('output defense masks synthetic credential shapes, signed URL parameters and loginUrl',()=>{
