@@ -4,7 +4,7 @@ import {reportWindowText} from '../src/ui/local-time.ts';
 // exercise the real client-local time helpers and rendered shared window component.
 function probe(zone:string){
  const r=Bun.spawnSync([process.execPath,new URL('./fixtures/ui-local-time-probe.ts',import.meta.url).pathname],{
-  env:{...process.env,TZ:zone},stdout:'pipe',stderr:'pipe'
+  cwd:new URL('../',import.meta.url).pathname,env:{...process.env,TZ:zone},stdout:'pipe',stderr:'pipe'
  });
  expect(r.exitCode).toBe(0);
  return JSON.parse(r.stdout.toString());
