@@ -343,6 +343,25 @@ export async function loadConfig(fetcher: Fetcher = fetch): Promise<AuthConfig> 
   return json;
 }
 
+/** Credentials are sent only to the tenant endpoints from a fresh server-owned
+ * configuration response, never a caller-edited sessionStorage URL. */
+async function loadTokenConfig(fetcher: Fetcher): Promise<AuthConfig> {
+  const res = await fetcher('/api/config', { headers: { Accept: 'application/json' },
+    cache: 'no-store', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10_000) });
+  const value: unknown = await res.json().catch(() => undefined);
+  if (!res.ok || !isConfig(value)) throw new Error('登录配置读取失败，请稍后重试');
+  const issuer = new URL(value.issuer);
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(issuer.hostname);
+  if ((issuer.protocol !== 'https:' && !(loopback && issuer.protocol === 'http:')) ||
+      issuer.username || issuer.password || issuer.search || issuer.hash ||
+      value.tokenUrl !== value.issuer.replace(/\/$/, '') + '/token' ||
+      value.authorizeUrl !== value.issuer.replace(/\/$/, '') + '/authorize') {
+    throw new Error('登录配置地址不合法，请稍后重试');
+  }
+  configCache = value;
+  return value;
+}
+
 export type ParsedMe =
   | { ok: true; me: { sub: string; roles: string[]; exp: number } }
   | { ok: false; code: 'unauthorized' | 'forbidden' };
@@ -383,7 +402,7 @@ export function parseMeFromToken(token: string, now: number = Date.now()): Parse
 export async function beginLogin(origin: string, fetcher: Fetcher = fetch, returnHash?: string): Promise<string> {
   const generation = sessionGeneration;
   const before = epoch();
-  const cfg = await loadConfig(fetcher);
+  const cfg = await loadTokenConfig(fetcher);
   const verifier = newVerifier();
   const state = newState();
   const challenge = await challengeOf(verifier);
@@ -408,7 +427,7 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
   if (!stateMatches(pending.state, params.state)) return failure('登录校验失败（state 不一致），请重新登录');
   let cfg: AuthConfig;
   try {
-    cfg = await loadConfig(fetcher);
+    cfg = await loadTokenConfig(fetcher);
   } catch (error) {
     return failure(error instanceof Error ? error.message : '登录配置读取失败');
   }
@@ -416,7 +435,7 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
   let res: Response;
   try {
     res = await fetcher(cfg.tokenUrl, {
-      method: 'POST', redirect: 'error', credentials: 'omit',
+      method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(25_000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: codeExchangeBody({ code: params.code, redirectUri, clientId: cfg.clientId, verifier: pending.verifier }),
     });
@@ -431,10 +450,66 @@ export async function completeLogin(search: string, origin: string, fetcher: Fet
   return { ok: true, ...target };
 }
 
+// IndexedDB readwrite transactions serialize acquisition across same-origin
+// tabs. The record is only a random lock owner plus deadline, never a credential.
+// Network requests are bounded well inside the lease, and abandoned tabs release
+// automatically after the deadline. No unsafe unlocked browser fallback.
+const REFRESH_LEASE_MS = 60_000;
+interface RefreshLease { holder: string; until: number }
+
+function openRefreshDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('sck.owner.auth-lock', 1);
+    const timer = setTimeout(() => reject(new Error('续期协调暂不可用，请重试')), 5_000);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('lease')) request.result.createObjectStore('lease');
+    };
+    request.onerror = request.onblocked = () => { clearTimeout(timer); reject(new Error('续期协调暂不可用，请重试')); };
+    request.onsuccess = () => { clearTimeout(timer); resolve(request.result); };
+  });
+}
+
+function leaseTransaction(db: IDBDatabase, holder: string, release: boolean): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('lease', 'readwrite');
+    const store = tx.objectStore('lease');
+    const request = store.get('refresh');
+    let until = 0;
+    request.onsuccess = () => {
+      const old = request.result as RefreshLease | undefined;
+      if (release) {
+        if (old?.holder === holder) store.delete('refresh');
+      } else if (!old || old.until <= Date.now()) {
+        until = Date.now() + REFRESH_LEASE_MS;
+        store.put({ holder, until } satisfies RefreshLease, 'refresh');
+      }
+    };
+    tx.oncomplete = () => resolve(until);
+    tx.onabort = tx.onerror = () => reject(new Error('续期协调暂不可用，请重试'));
+  });
+}
+
+async function withIndexedRefreshLease<T>(run: (leaseValid: () => boolean) => Promise<T>): Promise<T> {
+  if (typeof indexedDB === 'undefined') throw new Error('当前浏览器无法安全协调续期，请重试');
+  const db = await openRefreshDb();
+  const holder = newState();
+  let until = 0;
+  try {
+    const deadline = Date.now() + REFRESH_LEASE_MS + 5_000;
+    while (!until && Date.now() < deadline) {
+      until = await leaseTransaction(db, holder, false);
+      if (!until) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (!until) throw new Error('等待其他标签页续期超时，请重试');
+    return await run(() => Date.now() < until);
+  } finally {
+    try { if (until) await leaseTransaction(db, holder, true); } finally { db.close(); }
+  }
+}
+
 let refreshing: Promise<Session | undefined> | undefined;
 
-/** One refresh per tab, and one rotating grant per origin where Web Locks is available.
- * Without Web Locks, reread/compare the shared session before committing or clearing. */
+/** One refresh per tab and one rotating grant per origin (Web Locks/IDB). */
 export async function refreshSession(fetcher: Fetcher = fetch, now: number = Date.now()): Promise<Session | undefined> {
   if (refreshing) return refreshing;
   const generation = sessionGeneration;
@@ -442,8 +517,8 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
   const original = currentSession();
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
   const alive = () => generation === sessionGeneration && before === epoch();
-  const run = async () => {
-    if (!alive()) return undefined;
+  const run = async (leaseValid: () => boolean = () => true) => {
+    if (!alive() || !leaseValid()) return undefined;
     const current = currentSession();
     if (!current) return undefined;
     if (current !== original && !needsRefresh(current, now)) return current;
@@ -451,14 +526,19 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
       if (now >= current.expiresAt) clearSession();
       return now >= current.expiresAt ? undefined : current;
     }
-    const stillCurrent = () => alive() && currentSession() === current;
-    const replacement = () => alive() ? currentSession() : undefined;
-    const cfg = await loadConfig(fetcher);
+    const stillCurrent = () => alive() && leaseValid() && currentSession() === current;
+    const replacement = () => {
+      if (!alive()) return undefined;
+      const latest = currentSession();
+      if (!leaseValid() && latest === current) throw new Error('续期协调已超时，请重试');
+      return latest;
+    };
+    const cfg = await loadTokenConfig(fetcher);
     if (!stillCurrent()) return replacement();
     let res: Response;
     try {
       res = await fetcher(cfg.tokenUrl, {
-        method: 'POST', redirect: 'error', credentials: 'omit',
+        method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(25_000),
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
         body: refreshBody({ refreshToken: current.refreshToken, clientId: cfg.clientId }),
       });
@@ -472,13 +552,7 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
     const parsed = res.ok ? parseTokenResponse(json, now) : undefined;
     if (!parsed) {
       const code = json && typeof json === 'object' ? (json as Record<string, unknown>).error : undefined;
-      if (code === 'invalid_grant' || code === 'invalid_token' || res.status === 401) {
-        // On non-Web-Locks browsers a different tab may just have rotated.
-        // Wait briefly for its successful response before invalidating.
-        if (!locks) {
-          await new Promise(resolve => setTimeout(resolve, 250));
-          if (!stillCurrent()) return replacement();
-        }
+      if (code === 'invalid_grant' || code === 'invalid_token') {
         clearSession();
         return undefined;
       }
@@ -490,7 +564,9 @@ export async function refreshSession(fetcher: Fetcher = fetch, now: number = Dat
     return next;
   };
   refreshing = (async () => {
-    return locks ? locks.request('sck.owner.refresh', run) : run();
+    if (locks) return locks.request('sck.owner.refresh', () => run());
+    if (typeof window === 'undefined' || !storage) return run();
+    return withIndexedRefreshLease(run);
   })();
   try { return await refreshing; } finally { refreshing = undefined; }
 }

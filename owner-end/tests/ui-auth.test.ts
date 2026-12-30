@@ -433,3 +433,16 @@ test('Web Locks 获取后重读共享旋转结果；锁前过期 token 不重复
     else Reflect.deleteProperty(navigator,'locks');
   }
 });
+
+test('token endpoint 裸 401 与不一致 endpoints 不误登出/外传凭据', async () => {
+  const stale = {accessToken:'stale',refreshToken:'fixture-r',expiresAt:1};
+  storeSession(stale);
+  const {fetcher}=fakeFetch(()=>new Response('not configured',{status:401}));
+  await expect(refreshSession(fetcher,2000)).rejects.toThrow('暂时无法续期');
+  expect(currentSession()).toEqual(stale);
+  const calls:string[] = [];
+  const wrong=async(url:string) => { calls.push(url);return Response.json({...CONFIG,tokenUrl:'https://unapproved.example.test/token'}); };
+  await expect(refreshSession(wrong,2000)).rejects.toThrow('登录配置地址不合法');
+  expect(calls).toEqual(['/api/config']);
+  expect(currentSession()).toEqual(stale);
+});
