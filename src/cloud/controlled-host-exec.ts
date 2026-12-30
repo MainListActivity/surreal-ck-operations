@@ -4,24 +4,28 @@
 import { spawn } from 'node:child_process';
 import { lstat, realpath, statfs } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import { arch, platform, release, uptime } from 'node:os';
+import { arch, platform, release, uptime, totalmem, freemem } from 'node:os';
+import { lookup } from 'node:dns/promises';
+import type { LookupFunction } from 'node:net';
 import { request } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { CompanyError } from '../core-errors.ts';
 import { dualDisplayText } from '../dual-display-text.ts';
-import { compileControlledCommand, controlledHealthUrl, controlledPipeline, validateControlledPlan,
+import { compileControlledCommand, controlledHealthUrl, controlledPipeline, validateControlledPlan, isPublicDiagnosticAddress,
   type ControlledPlan, type ControlledCommandPolicy } from './controlled-command.ts';
+import { executeControlledFileProjection, projectSafeJournalMessages } from './controlled-files.ts';
+import { executeControlledRestart } from './controlled-restart.ts';
 
 export type ControlledTarget = {kind:'local-runner';platform:'linux'|'darwin';runtime?:{version:string;sha?:string}}
   | {kind:'ssh';platform:'linux';address:string;user:string;keyPath:string;knownHostsPath?:string};
 export type ControlledExecResult={exitCode:number|null;timedOut:boolean;stdout:string;stderr:string;truncated:boolean};
 type SshTarget=Extract<ControlledTarget,{kind:'ssh'}>;
 type Command={bin:string;args:string[]};
-type RawResult={exitCode:number|null;timedOut:boolean;stdout:string;truncated:boolean};
+type RawResult={exitCode:number|null;timedOut:boolean;stdout:string;truncated:boolean;permissionDenied?:boolean};
 const MAX_OUTPUT=65536;
 const env={PATH:'/usr/bin:/bin:/usr/sbin:/sbin',HOME:'/nonexistent',LANG:'C',LC_ALL:'C',
   GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_OPTIONAL_LOCKS:'0'};
-export type ControlledNeed='ssh_trust'|'restricted_identity'|'release_metadata'|'health_url'|'os_platform'|'fixed_program';
+export type ControlledNeed='ssh_trust'|'restricted_identity'|'release_metadata'|'health_url'|'os_platform'|'fixed_program'|'safe_log_source'|'safe_file_root'|'isolated_repository'|'service_restart_privilege';
 const fail=(reason:string,...need:ControlledNeed[]):never=>{throw new CompanyError('not_configured',reason,false,{need});};
 const invalid=():never=>{throw new CompanyError('invalid','timeoutSec 必须为 1..120 秒整数');};
 function timeoutOf(value:unknown):number{
@@ -49,10 +53,16 @@ const healthOf=(policy:ControlledCommandPolicy):string=>{
   if(value.kind!=='health')return fail('固定健康地址未配置','health_url');
   return value.url;
 };
-function healthCommand(url:string,timeout:number):Command{
+function healthCommand(url:string,timeout:number,policy:ControlledCommandPolicy):Command{
   if(controlledHealthUrl(url)!==url)return fail('固定健康地址无效','health_url');
   const protocol=url.startsWith('https:')?'=https':'=http';
-  return {bin:'/usr/bin/curl',args:['--disable','--noproxy','*','--proto',protocol,'--proto-redir',protocol,
+  // Remote SSH cannot safely run arbitrary code to resolve and then pin a
+  // hostname. Only an owner-registered public IP for this exact HTTPS URL
+  // permits the remote GET; TLS still verifies the original hostname.
+  const pin=policy.healthPins?.[url];
+  if(protocol==='=https'&&!isPublicDiagnosticAddress(pin))return fail('远端 HTTPS 健康请求缺少可信公网地址绑定','health_url');
+  const pinned=protocol==='=https'?(new URL(url).hostname+':443:'+(pin!.includes(':')?'['+pin+']':pin)):'';
+  return {bin:'/usr/bin/curl',args:['--disable','--noproxy','*','--proto',protocol,'--proto-redir',protocol,...(pinned?['--resolve',pinned]:[]),
     '--no-location','--max-redirs','0','--silent','--show-error','--request','GET',
     '--connect-timeout',String(Math.min(5,timeout)),'--max-time',String(timeout),'--max-filesize',String(MAX_OUTPUT-128),
     '--header','Accept: application/json','--write-out','\n%{http_code}\n%{content_type}\n','--',url]};
@@ -63,6 +73,7 @@ function commandOf(plan:ControlledPlan,policy:ControlledCommandPolicy,timeout:nu
     case 'os-version':return {bin:'/usr/bin/uname',args:['-srm']};
     case 'uptime':return {bin:'/usr/bin/uptime',args:['-p']};
     case 'disk':return {bin:'/bin/df',args:['--block-size=1024','--output=size,used,avail,pcent','/']};
+    case 'memory':return {bin:'/usr/bin/free',args:['-m']};
     // Never request command, argv, environ, users or filesystem paths.
     case 'processes':return linux?{bin:'/bin/ps',args:['-eo','pid=,ppid=,stat=']}:
       {bin:'/bin/ps',args:['-axo','pid=,ppid=,state=']};
@@ -77,10 +88,19 @@ function commandOf(plan:ControlledPlan,policy:ControlledCommandPolicy,timeout:nu
       // list with no arguments produces only PID/exit-status/registered label.
       // launchctl print/list <label> can expose program/environment dictionaries.
       {bin:'/bin/launchctl',args:['list']};
-    case 'journal-summary':if(!linux)return fail('此平台无固定日志字段投影能力','os_platform');return {bin:'/usr/bin/journalctl',
-      args:['--quiet','--no-pager','--output=json','--output-fields=PRIORITY','-u',plan.unit,'-n',String(plan.lines)]};
-    case 'runtime-version':return healthCommand(healthOf(policy),timeout);
-    case 'health':return healthCommand(plan.url,timeout);
+    case 'journal-summary':case 'journal-log':{
+      if(!linux)return fail('此平台无固定日志字段投影能力','os_platform');
+      if(plan.kind==='journal-log'&&!policy.logServices?.includes(plan.unit))return fail('日志源未明确登记为非敏感诊断源','safe_log_source');
+      return {bin:'/usr/bin/journalctl',args:['--quiet','--no-pager','--output=json',
+        plan.kind==='journal-log'?'--output-fields=PRIORITY,MESSAGE':'--output-fields=PRIORITY',
+        '-u',plan.unit,'-n',String(plan.lines),...(plan.sinceSeconds===undefined?[]:['--since=-'+plan.sinceSeconds+'s'])]};
+    }
+    case 'runtime-version':return healthCommand(healthOf(policy),timeout,policy);
+    case 'health':return healthCommand(plan.url,timeout,policy);
+    case 'log-tail':return fail('远端无可信文件读取隔离执行器','safe_log_source');
+    case 'dir-list':case 'dir-stat':case 'dir-link':return fail('远端无可信目录链读取执行器','safe_file_root');
+    case 'repo-head':case 'repo-status':case 'repo-log':return fail('远端无隔离仓库读取执行器','isolated_repository');
+    case 'service-restart':return fail('必须先复核真实规范服务身份','service_restart_privilege');
   }
 }
 /** Deployment paths, never MCP input. Only ordinary absolute POSIX path
@@ -155,20 +175,22 @@ function sshArgv(target:SshTarget,timeout:number,cmd:Command):string[]{
 /** Shared 64 KiB RAW byte budget, drains but never records raw stderr. Fixed
  * children cannot inherit app credentials, cwd, terminal or incidental fds.
  * Timeout/overflow terminates the whole detached local process group. */
-function run(cmd:Command,timeout:number):Promise<RawResult>{
+function run(cmd:Command,timeout:number,observePermission=false):Promise<RawResult>{
   return new Promise((done,reject)=>{
     const child=spawn(cmd.bin,cmd.args,{shell:false,cwd:'/',env,stdio:['ignore','pipe','pipe'],detached:true});
     let settled=false,timedOut=false,truncated=false,size=0;
-    const chunks:Buffer[]=[];
+    const chunks:Buffer[]=[], permissionChunks:Buffer[]=[];let permissionBytes=0;
     const finish=(exitCode:number|null)=>{
       if(settled)return;settled=true;clearTimeout(timer);
-      done({exitCode,timedOut,truncated,stdout:Buffer.concat(chunks).toString('utf8')});
+      const permissionDenied=observePermission&&exitCode!==null&&exitCode!==255&&/access denied|permission denied|authentication is required|interactive authentication required|not authorized|operation not permitted/i.test(Buffer.concat(permissionChunks).toString('utf8'));
+      done({exitCode,timedOut,truncated,stdout:Buffer.concat(chunks).toString('utf8'),...(permissionDenied?{permissionDenied:true}:{})});
     };
     const stop=()=>{if(child.pid){try{process.kill(-child.pid,'SIGKILL');}catch{try{child.kill('SIGKILL');}catch{}}}};
     const collect=(chunk:Buffer,isStdout:boolean)=>{
       if(settled)return;
       const room=Math.max(0,MAX_OUTPUT-size),kept=chunk.subarray(0,room);
       if(isStdout&&kept.length)chunks.push(kept);
+      else if(observePermission&&kept.length&&permissionBytes<4096){const part=kept.subarray(0,4096-permissionBytes);permissionChunks.push(part);permissionBytes+=part.length;}
       size+=kept.length;
       if(chunk.length>room){truncated=true;stop();finish(null);}
     };
@@ -207,9 +229,36 @@ function projectHealth(body:string,status:number,contentType:string,versionOnly:
   return {stdout:fields.join('\n'),exitCode:good&&data.ok!==false&&data.ready!==false&&db!=='down'&&config!==false?0:1};
 }
 function throwError():never{throw new Error('invalid');}
-function localHealth(url:string,timeout:number):Promise<{stdout:string;exitCode:number|null;timedOut:boolean;truncated:boolean}>{
+async function localHealth(url:string,timeout:number,policy:ControlledCommandPolicy):Promise<{stdout:string;exitCode:number|null;timedOut:boolean;truncated:boolean}>{
   if(controlledHealthUrl(url)!==url)return fail('固定健康地址无效','health_url');
-  const u=new URL(url);
+  const u=new URL(url),secure=u.protocol==='https:',started=performance.now();
+  let pin:{address:string;family:number}|undefined;
+  if(secure){
+    const registered=policy.healthPins?.[url];
+    if(registered!==undefined){
+      if(!isPublicDiagnosticAddress(registered))return fail('登记 HTTPS 地址不是受信公网地址','health_url');
+      pin={address:registered,family:registered.includes(':')?6:4};
+    }else{
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      let resolved:{address:string;family:number}[]|undefined;
+      try{resolved=await Promise.race([lookup(u.hostname,{all:true,verbatim:true}),
+        new Promise<undefined>(done=>{timer=setTimeout(()=>done(undefined),timeout*1000);})]);}
+      catch{return fail('无法解析登记 HTTPS 健康地址','health_url');}
+      finally{if(timer)clearTimeout(timer);}
+      if(!resolved)return {stdout:'',exitCode:null,timedOut:true,truncated:false};
+      // All answers must be public. No choice of a public address from a
+      // malicious mixed public/private DNS response, no second resolution.
+      if(!resolved.length||resolved.some(r=>!isPublicDiagnosticAddress(r.address)||(r.family!==4&&r.family!==6)))
+        return fail('HTTPS 域名解析包含非公网或无效地址','health_url');
+      pin=resolved[0];
+    }
+  }
+  const remaining=timeout-(performance.now()-started)/1000;
+  if(remaining<=0)return {stdout:'',exitCode:null,timedOut:true,truncated:false};
+  const pinnedLookup:LookupFunction=(hostname,_options,callback)=>{
+    if(!pin||hostname!==u.hostname){callback(new Error('固定 DNS 绑定不匹配'),'',4);return;}
+    callback(null,pin.address,pin.family);
+  };
   return new Promise(done=>{
     let settled=false,timedOut=false,truncated=false;
     const finish=(stdout:string,exitCode:number|null)=>{
@@ -218,9 +267,8 @@ function localHealth(url:string,timeout:number):Promise<{stdout:string;exitCode:
     // Literal loopback or exact registry-issued company HTTPS name; no proxy,
     // redirects, caller headers, cookies, credentials or arbitrary URL data.
     // Explicit certificate validation, regardless of ambient environment.
-    const secure=u.protocol==='https:';
     const options={hostname:secure?u.hostname:'127.0.0.1',port:secure?443:Number(u.port),path:u.pathname,
-      method:'GET',headers:{accept:'application/json'},agent:false as const,...(secure?{servername:u.hostname,rejectUnauthorized:true}: {})};
+      method:'GET',headers:{accept:'application/json'},agent:false as const,...(secure?{servername:u.hostname,rejectUnauthorized:true,family:pin!.family,lookup:pinnedLookup,autoSelectFamily:false}: {})};
     const req=(secure?httpsRequest:request)(options,res=>{
       const chunks:Buffer[]=[];let n=0;
       res.on('data',(part:Buffer)=>{
@@ -235,7 +283,7 @@ function localHealth(url:string,timeout:number):Promise<{stdout:string;exitCode:
       });
       res.on('error',()=>finish('health=unverified',1));
     });
-    const timer=setTimeout(()=>{timedOut=true;req.destroy();finish('',null);},timeout*1000);
+    const timer=setTimeout(()=>{timedOut=true;req.destroy();finish('',null);},remaining*1000);
     req.on('error',()=>finish('health=unreachable',1));req.end();
   });
 }
@@ -251,6 +299,11 @@ function project(plan:ControlledPlan,raw:string,policy:ControlledCommandPolicy):
     case 'disk':{
       const m=/(?:^|\n)\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s*$/.exec(raw.trim());
       return m?{stdout:[kv('sizeKiB',m[1]),kv('usedKiB',m[2]),kv('availableKiB',m[3]),kv('usedPercent',m[4])].join('\n'),valid:true}:{stdout:'',valid:false};
+    }
+    case 'memory':{
+      const row=lines(raw).find(line=>/^Mem:/.test(line));
+      const match=row?.match(/^Mem:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/);
+      return match?{stdout:[kv('totalMiB',match[1]),kv('usedMiB',match[2]),kv('freeMiB',match[3]),kv('availableMiB',match[6])].join('\n'),valid:true}:{stdout:'',valid:false};
     }
     case 'processes':
       for(const line of lines(raw)){const m=/^\s*(\d+)\s+(\d+)\s+([A-Za-z<>+-]{1,16})\s*$/.exec(line);
@@ -305,7 +358,9 @@ function project(plan:ControlledPlan,raw:string,policy:ControlledCommandPolicy):
       }
       return {stdout:[kv('unit',plan.unit),kv('records',counts.reduce((n,x)=>n+x,0)),...counts.map((n,i)=>'priority '+i+' count='+n)].join('\n'),valid:true};
     }
-    case 'health':case 'runtime-version':return {stdout:'',valid:false};
+    case 'journal-log':return policy.logServices?.includes(plan.unit)?projectSafeJournalMessages(raw):{stdout:'',valid:false};
+    case 'health':case 'runtime-version':case 'log-tail':case 'dir-list':case 'dir-stat':case 'dir-link':
+    case 'repo-head':case 'repo-status':case 'repo-log':case 'service-restart':return {stdout:'',valid:false};
   }
 }
 /** Final aggregate byte cap AFTER all projections and redaction. */
@@ -333,6 +388,7 @@ function projectResult(plan:ControlledPlan,policy:ControlledCommandPolicy,result
   }else if(truncated){
     // Only safe line-oriented projections can retain a complete bounded prefix.
     if(['processes','process-name','ports'].includes(plan.kind))stdout=project(plan,result.stdout,policy).stdout;
+    if(plan.kind==='journal-log')stdout=project(plan,result.stdout.slice(0,Math.max(0,result.stdout.lastIndexOf('\n'))),policy).stdout;
   }
   if(exitCode!==0&&!(plan.kind==='process-name'&&exitCode===1)&&!stderr)
     stderr=timedOut?'受控诊断超时':truncated?'受控诊断输出达到上限':'固定受控诊断未成功完成';
@@ -343,7 +399,19 @@ export async function executeControlledCommand(raw:unknown,policy:ControlledComm
   const plan=validateControlledPlan(raw,policy),timeout=timeoutOf(timeoutSec);
   checkTarget(target,policy);
   let stdout='',stderr='',exitCode:number|null=0,timedOut=false,truncated=false;
-  if(target.kind==='local-runner'&&plan.kind==='runtime-version'){
+  const fileKinds=['log-tail','dir-list','dir-stat','dir-link','repo-head','repo-status','repo-log'];
+  if(fileKinds.includes(plan.kind)){
+    if(target.kind!=='local-runner')return fail('远端未配置可信文件路径隔离执行器',plan.kind==='log-tail'?'safe_log_source':plan.kind.startsWith('repo-')?'isolated_repository':'safe_file_root');
+    // Bounded local metadata/file reads only. A timeout returns no output;
+    // the async reader still closes its descriptor in finally if interrupted.
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      const value=await Promise.race([executeControlledFileProjection(plan,policy),
+        new Promise<undefined>(done=>{timer=setTimeout(()=>done(undefined),timeout*1000);})]);
+      if(!value)return {exitCode:null,timedOut:true,stdout:'',stderr:'安全源读取超时',truncated:false};
+      stdout=value.stdout;truncated=value.truncated;
+    }finally{if(timer)clearTimeout(timer);}
+  }else if(target.kind==='local-runner'&&plan.kind==='runtime-version'){
     const version=versionText(target.runtime?.version),sha=shaText(target.runtime?.sha);
     if(!version||!sha)return fail('缺少可信执行端进程发行版本回执','release_metadata');
     stdout=[kv('version',version),kv('sha',sha)].join('\n');
@@ -351,33 +419,35 @@ export async function executeControlledCommand(raw:unknown,policy:ControlledComm
     stdout=[kv('os',platform()),kv('release',osText(release())??'unknown'),kv('arch',arch())].join('\n');
   }else if(target.kind==='local-runner'&&plan.kind==='uptime'){
     stdout=kv('uptimeSeconds',Math.floor(uptime()));
+  }else if(target.kind==='local-runner'&&plan.kind==='memory'){
+    stdout=[kv('totalMiB',Math.floor(totalmem()/1048576)),kv('freeMiB',Math.floor(freemem()/1048576))].join('\n');
   }else if(target.kind==='local-runner'&&plan.kind==='disk'){
     const info=await statfs('/',{bigint:true});
     stdout=[kv('sizeKiB',info.blocks*info.bsize/1024n),kv('usedKiB',(info.blocks-info.bfree)*info.bsize/1024n),
       kv('availableKiB',info.bavail*info.bsize/1024n)].join('\n');
   }else if(target.kind==='local-runner'&&plan.kind==='health'){
-    const result=await localHealth(plan.url,timeout);
+    const result=await localHealth(plan.url,timeout,policy);
     ({stdout,exitCode,timedOut,truncated}=result);
   }else{
-    let cmd:Command;
+    const started=performance.now();
     if(target.kind==='ssh'){
       await verifyControlledSshTrustFiles(target);
-      const started=performance.now();
-      // Verify the actual registered SSH account is non-root instead of
-      // merely trusting its name. This first fixed, metadata-only call
-      // uses the exact same strict transport and deployed key configuration.
-      const probe=await run({bin:'/usr/bin/ssh',args:sshArgv(target,Math.min(timeout,5),{bin:'/usr/bin/id',args:['-u']})},Math.min(timeout,5));
+      const budget=Math.min(timeout-(performance.now()-started)/1000,5);
+      if(budget<=0)return {exitCode:null,timedOut:true,stdout:'',stderr:'受控诊断超时',truncated:false};
+      const probe=await run({bin:'/usr/bin/ssh',args:sshArgv(target,Math.ceil(budget),{bin:'/usr/bin/id',args:['-u']})},budget);
       const uid=probe.stdout.trim();
       if(probe.exitCode!==0||probe.timedOut||probe.truncated||!/^\d{1,10}$/.test(uid)||Number(uid)===0)
         return fail('无法确认 SSH 远端非 root 受限执行身份','restricted_identity','ssh_trust');
-      const remaining=Math.floor(timeout-(performance.now()-started)/1000);
-      if(remaining<1)return {exitCode:null,timedOut:true,stdout:'',stderr:'受控诊断超时',truncated:false};
-      cmd={bin:'/usr/bin/ssh',args:controlledSshArgv(plan,policy,target,remaining)};
-      const result=await run(cmd,remaining);
-      return projectResult(plan,policy,result);
-    }else cmd=commandOf(plan,policy,timeout);
-    const result=await run(cmd,timeout);
-    return projectResult(plan,policy,result);
+    }
+    const remaining=()=>timeout-(performance.now()-started)/1000;
+    const invoke=async(cmd:Command,observePermission=false)=>{
+      const budget=remaining();
+      if(budget<=0)return {exitCode:null,timedOut:true,truncated:false,stdout:''};
+      return run(target.kind==='ssh'?{bin:'/usr/bin/ssh',args:sshArgv(target,Math.ceil(budget),cmd)}:cmd,budget,observePermission);
+    };
+    if(plan.kind==='service-restart')return executeControlledRestart(plan,policy,step=>invoke(step,true));
+    if(remaining()<=0)return {exitCode:null,timedOut:true,stdout:'',stderr:'受控诊断超时',truncated:false};
+    return projectResult(plan,policy,await invoke(commandOf(plan,policy,Math.max(1,Math.ceil(remaining())))));
   }
   const result=capped(controlledPipeline(stdout,plan),stderr);
   return {exitCode,timedOut,stdout:result.stdout,stderr:result.stderr,truncated:truncated||result.truncated};

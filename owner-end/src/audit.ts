@@ -30,6 +30,7 @@ const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: st
   ['mcp.agent.audit', [['身份', 'identityKey'], ['主体', 'sub']]],
   ['mcp.agent.onboard', [['身份', 'identityKey'], ['场景', 'scope'], ['项目', 'projects'], ['岗位', 'roles']]],
   ['mcp.coordination.open', [['协调者', 'coordinatorSub'], ['项目', 'project'], ['任务', 'taskId']]],
+  ['mcp.daily_report.request', [['日期', 'date'], ['协调者', 'coordinatorSub']]],
   ['mcp.coordination.audit', [['协调者', 'coordinatorSub'], ['执行者', 'executorSub'], ['项目', 'project'], ['任务', 'taskId']]],
   ['mcp.session.list', [['主体', 'sub']]],
   ['mcp.session.revoke', [['会话', 'sessionId'], ['主体', 'sub']]],

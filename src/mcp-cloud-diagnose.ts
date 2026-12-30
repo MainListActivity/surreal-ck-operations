@@ -274,7 +274,7 @@ export function cloudDiagnoseAuditSafe(value: unknown): unknown {
 import type { Surreal } from 'surrealdb';
 import type { McpScenarioScope } from './mcp-scopes.ts';
 import { listComputeAssets,resolveComputeAsset } from './cloud/compute-assets.ts';
-import { compileControlledCommand,validateControlledPlan,type ControlledCommandPolicy,type ControlledPlan } from './cloud/controlled-command.ts';
+import { compileControlledRequest,applyControlledPipeline,validateControlledPlan,type ControlledCommandPolicy,type ControlledPlan } from './cloud/controlled-command.ts';
 
 export const CLOUD_ASSET_ACTIONS=['assets','exec'] as const;
 export type CloudAssetAction=typeof CLOUD_ASSET_ACTIONS[number];
@@ -316,7 +316,14 @@ export function boundedCloudAssetTimeout(value:unknown):number {
 export function cloudAssetJobPlan(project:string,assetId:string,scope:McpScenarioScope,plan:unknown):ControlledPlan {
   // Re-resolve trusted target and policy (no queued IP, paths or untrusted shell).
   const asset=resolveComputeAsset(project,assetId,scope);
-  return validateControlledPlan(plan,controlledPolicyOf(asset));
+  const checked=validateControlledPlan(plan,controlledPolicyOf(asset));
+  // During rolling upgrades, only the old fixed safe words may exist in queued
+  // pipelines. New arbitrary literal searches are gateway-memory-only.
+  const historicalWords=new Set(['active','inactive','failed','running','LISTEN','version','sha','ok','ready','Linux','Darwin',
+    'pid','ppid','state','port','disk','used','available','priority','bun','node','surreal','sck','paseo','sshd','systemd']);
+  if(checked.pipeline.some(p=>p.kind==='grep'&&!historicalWords.has(p.term)))
+    throw new CompanyError('forbidden','asset_job_filter_denied');
+  return checked;
 }
 export function cloudAssetAuditAction(args:unknown):'assets'|'exec'|'invalid' {
   const action=args&&typeof args==='object'&&!Array.isArray(args)?(args as {action?:unknown}).action:undefined;
@@ -325,7 +332,7 @@ export function cloudAssetAuditAction(args:unknown):'assets'|'exec'|'invalid' {
 export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAssetAuth,deps:{
   db:Surreal;exec?:CloudAssetExecRunner;now?:number;
   /** Durable allow audit must succeed before any job is created. */
-  beforeExec:(entry:{project:string;asset:string})=>Promise<void>;
+  beforeExec:(entry:{project:string;asset:string;unit?:string})=>Promise<void>;
 }):Promise<unknown>{
   if(!ctx.enabled||!ctx.roles.length||!ctx.sessionId)throw new CompanyError('forbidden','asset_authorization_denied');
   const action=raw.action;
@@ -345,13 +352,19 @@ export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAs
   // Length check is UTF-8, never character count. Compiler must produce a canonical plan, not shell text.
   if(typeof raw.command!=='string'||!raw.command.trim()||new TextEncoder().encode(raw.command).length>4096||raw.command.includes('\0'))
     throw new CompanyError('invalid','asset_command_invalid');
-  const plan=compileControlledCommand(raw.command,controlledPolicyOf(asset));
+  const {plan,pipeline}=compileControlledRequest(raw.command,controlledPolicyOf(asset));
+  // Only the registered, canonical unit may enter durable audit. Never record
+  // raw path, literal, command or fields from an unvalidated request.
+  await deps.beforeExec({project,asset:asset.assetId,...(plan.kind==='service-restart'?{unit:plan.unit}:{})});
   if(!deps.exec)throw new CompanyError('not_configured','asset_execution_not_configured');
   const now=deps.now??Date.now(),expiresAt=Math.min(ctx.tokenExpiresAt,now+(timeoutSec+20)*1000);
   if(expiresAt<=now+(timeoutSec+1)*1000)throw new CompanyError('forbidden','asset_authorization_expires');
-  await deps.beforeExec({project,asset:asset.assetId});
-  return deps.exec.runAsset({subject:ctx.subject,projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
-    tenantId:ctx.tenantId,scope:ctx.scope,expiresAt:new Date(expiresAt).toISOString(),project,assetId:asset.assetId,plan,timeoutSec});
+  // The queue never sees a private search literal, raw path or pipeline. Only
+  // apply the original filters to the already-safe bounded returned projection.
+  const result=await deps.exec.runAsset({subject:ctx.subject,projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
+    tenantId:ctx.tenantId,scope:ctx.scope,expiresAt:new Date(expiresAt).toISOString(),project,assetId:asset.assetId,
+    plan:cloudAssetJobPlan(project,asset.assetId,ctx.scope,{...plan,pipeline:[]}),timeoutSec});
+  return {...result,stdout:pipeline.length?applyControlledPipeline(result.stdout,pipeline):result.stdout};
 }
 
 /** Diagnostics can expose only enumerated capability prerequisites, never
@@ -359,7 +372,7 @@ export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAs
 export function cloudAssetNeedOf(error:unknown):string[]|undefined {
   const e=error as {details?:{need?:unknown}}|null|undefined;
   if(!Array.isArray(e?.details?.need))return undefined;
-  const known=new Set(['ssh_trust','restricted_identity','release_metadata','health_url','os_platform','fixed_program']);
+  const known=new Set(['ssh_trust','restricted_identity','release_metadata','health_url','os_platform','fixed_program','safe_log_source','safe_file_root','isolated_repository','service_restart_privilege']);
   const needs=[...new Set(e.details.need.filter((v):v is string=>typeof v==='string'&&known.has(v)))];
   return needs.length?needs:undefined;
 }

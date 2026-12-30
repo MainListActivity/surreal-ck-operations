@@ -4,22 +4,22 @@
  * from an MCP caller. */
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from '../core-errors.ts';
-import { deploymentLandscape, validComputeAddress, type Landscape, type LandscapeHost, type LandscapeComputeBinding } from '../landscape.ts';
+import { deploymentLandscape, validComputeAddress, type Landscape, type LandscapeHost, type LandscapeComputeBinding, type LandscapeComputeDiagnostics } from '../landscape.ts';
 import { observationRecordId } from '../landscape-report.ts';
 import { MCP_SCENARIO_SCOPES, isMcpScenarioScope, type McpScenarioScope } from '../mcp-scopes.ts';
 import { isoDateTimeOf } from '../iso-time.ts';
 import { dualDisplayText } from '../dual-display-text.ts';
 import { clip } from '../ops/redact.ts';
-import { controlledHealthUrl } from './controlled-command.ts';
+import { controlledHealthUrl, safeRestartUnit, isPublicDiagnosticAddress, type ControlledCommandPolicy } from './controlled-command.ts';
 
 export type ComputeTarget = {kind:'ssh';nodeId:string;user:'sck-agent';address:string} | {kind:'local-runner';nodeId:string};
-export interface ComputePolicy {platform:'linux'|'darwin';services:string[];healthUrls:string[]}
+export interface ComputePolicy extends ControlledCommandPolicy {platform:'linux'|'darwin';services:string[];healthUrls:string[]}
 export interface ComputeAsset {
   assetId:string; label:string; hostId:string; kind:'ssh'|'local-runner';
   projects:string[]; scopes:McpScenarioScope[]; target:ComputeTarget;
   policy:ComputePolicy;
 }
-type RegisteredAsset=Omit<ComputeAsset,'policy'>&{platform:ComputePolicy['platform']};
+type RegisteredAsset=Omit<ComputeAsset,'policy'>&{platform:ComputePolicy['platform'];diagnostics?:Record<string,LandscapeComputeDiagnostics>};
 export interface PublicComputeAsset {
   assetId:string;label:string;kind:'ssh'|'local-runner';projects:string[];
   /** True means a recent real heartbeat (runner) or successful observation (VPS).
@@ -28,7 +28,7 @@ export interface PublicComputeAsset {
   status:'online'|'stale'|'unknown';
   lastHeartbeatAt?:string;lastObservedAt?:string;
   source?:'runner_heartbeat+node_release'|'runner_heartbeat'|'landscape_observation';
-  capabilities:{controlledExec:'runtime-verification-required'};
+  capabilities:{controlledExec:'runtime-verification-required';registeredDiagnostics?:Record<string,{logServices:string[];logFiles:string[];directories:string[];repositories:string[];restartableServices:string[]}>};
 }
 
 /** Historical owner-only SSH compatibility is explicit and independent of MCP grants.
@@ -73,11 +73,11 @@ function registeredAssets(landscape:Landscape):RegisteredAsset[] {
       ? address&&validComputeAddress(address)?{kind:'ssh',nodeId,user:'sck-agent',address}:missing()
       : {kind:'local-runner',nodeId};
     result.push({assetId:binding.assetId,label:binding.label,hostId:host.id,kind:binding.kind,projects:[...binding.projects],
-      scopes:[...binding.scopes],target,platform:host.kind==='mac'?'darwin':'linux'});
+      scopes:[...binding.scopes],target,platform:host.kind==='mac'?'darwin':'linux',...(binding.diagnostics?{diagnostics:binding.diagnostics}:{})});
   }
   return result.sort((a,b)=>a.assetId.localeCompare(b.assetId));
 }
-function policyFor(landscape:Landscape,asset:RegisteredAsset,project:string):ComputePolicy {
+function policyFor(landscape:Landscape,asset:RegisteredAsset,project:string,scope:McpScenarioScope):ComputePolicy {
   const rows=boundServices(landscape,asset.hostId,project).filter(s=>asset.platform==='linux'
     ? s.kind==='systemd'||s.kind==='timer' : s.kind==='launchd'||s.kind==='paseo-plugin');
   const services=rows.map(s=>s.unit).filter(unit=>/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/.test(unit));
@@ -86,14 +86,29 @@ function policyFor(landscape:Landscape,asset:RegisteredAsset,project:string):Com
   // Do not infer availability for arbitrary host listeners or other projects.
   if(project==='sck_company'&&asset.assetId==='arm-free-1'&&rows.some(s=>s.id==='sck-owner-backend'))
     healthUrls.push('http://127.0.0.1:39125/healthz');
-  return {platform:asset.platform,services:[...new Set(services)].sort(),healthUrls:[...new Set(healthUrls)].sort()};
+  const base:ComputePolicy={platform:asset.platform,services:[...new Set(services)].sort(),healthUrls:[...new Set(healthUrls)].sort()};
+  const diag=asset.diagnostics&&Object.hasOwn(asset.diagnostics,project)?asset.diagnostics[project]:undefined;
+  // Existing migration bindings carry NO new sensitive read/restart capability.
+  if(!diag)return base;
+  const verifiedUnits=new Set(rows.filter(r=>r.verified&&r.status==='active'&&
+    (asset.platform==='linux'?r.kind==='systemd':r.kind==='launchd')).map(r=>r.unit));
+  const logServices=asset.platform==='linux'?(diag.logServices??[]).filter(u=>verifiedUnits.has(u)&&base.services.includes(u)):[];
+  // Restart authority is granted by scope AND exact owner-approved unit AND
+  // verified active project service. Runtime validates canonical OS identity.
+  const restartableServices=scope==='company.self_upgrade'||scope==='product.ops'
+    ?(diag.restartableServices??[]).filter(u=>verifiedUnits.has(u)&&base.services.includes(u)&&safeRestartUnit(u,asset.platform)):[];
+  const healthPins=Object.fromEntries(Object.entries(diag.healthPins??{}).filter(([url,address])=>
+    url.startsWith('https://')&&base.healthUrls.includes(url)&&isPublicDiagnosticAddress(address)));
+  return {...base,scope,logServices,logFiles:diag.logFiles??{},directories:diag.directories??{},
+    repositories:diag.repositories??{},restartableServices,healthPins};
+
 }
 export function resolveComputeAsset(project:string,assetId:string,scope:McpScenarioScope):ComputeAsset {
   if(typeof project!=='string'||typeof assetId!=='string'||!isMcpScenarioScope(scope))return forbidden();
   const landscape=deploymentLandscape(),asset=registeredAssets(landscape).find(a=>a.assetId===assetId);
   if(!asset||!asset.projects.includes(project)||!asset.scopes.includes(scope))return forbidden();
-  const {platform:_,...value}=asset;
-  return {...value,policy:policyFor(landscape,asset,project)};
+  const {platform:_,diagnostics:__,...value}=asset;
+  return {...value,policy:policyFor(landscape,asset,project,scope)};
 }
 export function computeAssetIdsForLandscapeHost(hostId:string):string[] {
   return registeredAssets(deploymentLandscape()).filter(a=>a.hostId===hostId||a.assetId===hostId).map(a=>a.assetId);
@@ -122,7 +137,8 @@ export async function listComputeAssets(db:Surreal,projects:readonly string[],sc
     (filterProject!==undefined&&!projects.includes(filterProject)))return forbidden();
   const allowed=new Set(filterProject?[filterProject]:projects);
   if(!allowed.size)return [];
-  const assets=registeredAssets(deploymentLandscape()).filter(a=>a.scopes.includes(scope)&&a.projects.some(p=>allowed.has(p)));
+  const landscape=deploymentLandscape();
+  const assets=registeredAssets(landscape).filter(a=>a.scopes.includes(scope)&&a.projects.some(p=>allowed.has(p)));
   if(!assets.length)return [];
   const local=assets.filter(a=>a.target.kind==='local-runner');
   const ssh=assets.filter(a=>a.target.kind==='ssh');
@@ -152,8 +168,18 @@ export async function listComputeAssets(db:Surreal,projects:readonly string[],sc
     nodeOf=new Map(nodeRows.map(r=>[String(r.id.id),r])),obs=new Map(obsRows.map(r=>[String(r.id.id),r]));
   const now=Date.now();
   return assets.map(a=>{
-    const base={assetId:a.assetId,label:clip(dualDisplayText(a.label),80),kind:a.kind,projects:a.projects.filter(p=>allowed.has(p)),
-      capabilities:{controlledExec:'runtime-verification-required' as const}};
+    const visibleProjects=a.projects.filter(p=>allowed.has(p));
+    // Show only stable IDs, never the corresponding private paths/configuration,
+    // and only for projects in the caller's actual range.
+    const registeredDiagnostics=Object.fromEntries(visibleProjects.flatMap(project=>{
+      if(!a.diagnostics||!Object.hasOwn(a.diagnostics,project))return [];
+      const p=policyFor(landscape,a,project,scope);
+      return [[project,{logServices:[...p.logServices??[]],logFiles:Object.keys(p.logFiles??{}),
+        directories:Object.keys(p.directories??{}),repositories:Object.keys(p.repositories??{}),
+        restartableServices:[...p.restartableServices??[]]}]];
+    }));
+    const base={assetId:a.assetId,label:clip(dualDisplayText(a.label),80),kind:a.kind,projects:visibleProjects,
+      capabilities:{controlledExec:'runtime-verification-required' as const,...(Object.keys(registeredDiagnostics).length?{registeredDiagnostics}:{})}};
     if(a.kind==='local-runner'){
       const row=beatOf.get(a.target.nodeId),route=routeOf.get('telemetry:'+a.target.nodeId);
       const seen=row?.runner===a.target.nodeId?validSeen(row.at,now):undefined;

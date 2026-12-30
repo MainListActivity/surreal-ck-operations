@@ -1,5 +1,5 @@
 import { expect,test } from 'bun:test';
-import { compileControlledCommand, controlledHealthUrl, controlledPipeline, controlledPlanSummary, validateControlledPlan,
+import { compileControlledCommand, compileControlledRequest, applyControlledPipeline, isPublicDiagnosticAddress, controlledHealthUrl, controlledPipeline, controlledPlanSummary, validateControlledPlan,
   type ControlledCommandPolicy } from '../src/cloud/controlled-command.ts';
 
 const policy:ControlledCommandPolicy={platform:'linux',services:['sck-owner-backend.service'],
@@ -74,4 +74,78 @@ test('runner recompile rejects forged/stale/planted AST fields and rechecks curr
   for(const plan of bad)expect(()=>validateControlledPlan(plan,policy)).toThrow();
   expect(()=>validateControlledPlan(original,{...policy,services:[]})).toThrow();
   expect(()=>validateControlledPlan(original,mac)).toThrow();
+});
+
+test('stage C arbitrary literal grep stays in request memory; base plan has no literal or path',()=>{
+  const {plan,pipeline}=compileControlledRequest("ps | grep -F '连接失败 42' | head -n 3 | wc -l",policy);
+  expect(plan).toEqual({kind:'processes',pipeline:[]});
+  expect(JSON.stringify(plan)).not.toContain('连接失败');
+  expect(applyControlledPipeline('正常\n连接失败 42\n连接失败 7\n连接失败 42\n',pipeline)).toBe('2\n');
+  expect(validateControlledPlan(plan,policy)).toEqual(plan);
+  expect(()=>compileControlledCommand("ps | grep -F '连接失败 42'",policy)).toThrow();
+  expect(()=>validateControlledPlan({...plan,pipeline:[{kind:'grep',term:'连接失败 42'}]},policy)).toThrow();
+  for(const input of ["ps | grep -F 'bad;command'","ps | grep -F 'bad\u202Etext'","ps | grep -F '"+'a'.repeat(101)+"'","ps | grep -E test","ps | grep -F 'bad$sub'"])
+    expect(()=>compileControlledRequest(input,policy)).toThrow();
+});
+test('stage C service restart is positive owner registration + scene + non-core only',()=>{
+  const scoped:ControlledCommandPolicy={...policy,scope:'product.ops',services:['app-worker.service','sshd.service','systemd-networkd.service','sck-vault.service','sck-owner-backend.service'],
+    restartableServices:['app-worker.service','sshd.service','systemd-networkd.service','sck-vault.service','sck-owner-backend.service']};
+  const command=compileControlledRequest('systemctl restart app-worker.service',scoped);
+  expect(command.plan).toEqual({kind:'service-restart',unit:'app-worker.service',pipeline:[]});
+  expect(validateControlledPlan(command.plan,scoped)).toEqual(command.plan);
+  expect(()=>compileControlledRequest('systemctl restart app-worker.service | wc -l',scoped)).toThrow();
+  expect(()=>compileControlledCommand('systemctl restart app-worker.service',{...scoped,scope:'product.iterate'})).toThrow();
+  expect(()=>compileControlledCommand('systemctl restart app-worker.service',{...scoped,restartableServices:[]})).toThrow();
+  for(const unit of ['sshd.service','systemd-networkd.service','sck-vault.service','sck-owner-backend.service','unregistered.service'])
+    expect(()=>compileControlledCommand('systemctl restart '+unit,scoped)).toThrow();
+  const macPolicy:ControlledCommandPolicy={platform:'darwin',scope:'company.self_upgrade',
+    services:['org.example.worker','org.surrealck.native.mac-native','org.surrealck.vault'],
+    restartableServices:['org.example.worker','org.surrealck.native.mac-native','org.surrealck.vault']};
+  expect(compileControlledCommand('launchctl kickstart org.example.worker',macPolicy).kind).toBe('service-restart');
+  for(const label of ['org.surrealck.native.mac-native','org.surrealck.vault'])
+    expect(()=>compileControlledCommand('launchctl kickstart '+label,macPolicy)).toThrow();
+});
+test('stage C log, memory, directory and repository operations require exact owner source IDs; no path reaches plan',()=>{
+  const raw={...policy,logServices:['sck-owner-backend.service']};
+  const journal=compileControlledCommand('journalctl -u sck-owner-backend.service --since 6h -n 20',raw);
+  expect(journal).toEqual({kind:'journal-log',unit:'sck-owner-backend.service',lines:20,sinceSeconds:21600,pipeline:[]});
+  expect(validateControlledPlan(journal,raw)).toEqual(journal);
+  expect(compileControlledCommand('journalctl -u sck-owner-backend.service --since 30m',policy).kind).toBe('journal-summary');
+  expect(()=>validateControlledPlan(journal,policy)).toThrow();
+  expect(()=>compileControlledCommand('journalctl -u sck-owner-backend.service --since 999h',raw)).toThrow();
+  expect(compileControlledCommand('uname -a',policy).kind).toBe('os-version');
+  expect(compileControlledCommand('free -h',policy).kind).toBe('memory');
+  const root='/Users/fixture/Library/Application Support/SafeCompany';
+  const source={root:root+'/logs',path:root+'/logs/worker.log'};
+  const macPolicy:ControlledCommandPolicy={...mac,logFiles:{'worker-log':source},
+    directories:{'release-dir':{root,path:root+'/plugin-releases'}},repositories:{'release-repo':{root,path:root+'/repository'}}};
+  const tail=compileControlledRequest('tail -n 20 "'+source.path+'" | grep -F "connection error"',macPolicy);
+  expect(tail.plan).toEqual({kind:'log-tail',sourceId:'worker-log',lines:20,pipeline:[]});
+  expect(JSON.stringify(tail.plan)).not.toContain(root);
+  expect(validateControlledPlan(tail.plan,macPolicy)).toEqual(tail.plan);
+  expect(compileControlledCommand('vm_stat',macPolicy).kind).toBe('memory');
+  expect(compileControlledCommand('memory_pressure',macPolicy).kind).toBe('memory');
+  for(const [command,kind] of [['ls -la release-dir','dir-list'],['stat release-dir','dir-stat'],
+    ['readlink release-dir','dir-link'],['git -C release-repo rev-parse HEAD','repo-head'],['git -C release-repo status --short','repo-status'],
+    ['git -C release-repo log -n 20 --oneline','repo-log']] as const){
+    const plan=compileControlledCommand(command,macPolicy);expect(plan.kind).toBe(kind);expect(validateControlledPlan(plan,macPolicy)).toEqual(plan);
+    expect(JSON.stringify(plan)).not.toContain(root);
+  }
+  for(const path of [root+'/private/file.log',root+'/logs/.env.backup',root+'/logs/apiKey.log',root+'/logs/private-token.log',
+    root+'/logs/../worker.log',root+'/logs/other.log']){
+    expect(()=>compileControlledCommand('tail -n 1 "'+path+'"',macPolicy)).toThrow();
+  }
+  expect(()=>compileControlledCommand('tail -n 1 worker-log',{...macPolicy,logFiles:{}})).toThrow();
+  expect(()=>compileControlledCommand('git -C release-repo log -n 21 --oneline',macPolicy)).toThrow();
+});
+test('stage C public IP validation rejects DNS rebinding/private/transition ranges; exact loopback status only',()=>{
+  for(const value of ['93.184.216.34','8.8.8.8','2606:4700:4700::1111'])expect(isPublicDiagnosticAddress(value)).toBe(true);
+  for(const value of ['127.0.0.1','10.1.2.3','169.254.169.254','172.16.0.1','192.168.1.1','100.64.0.1','192.0.2.1','198.18.0.1',
+    '198.51.100.1','203.0.113.1','0.0.0.0','224.0.0.1','1.2.3.004','2130706433','::','::1','::ffff:127.0.0.1','fc00::1','fe80::1234',
+    'ff02::1','2001:db8::1','2002:7f00:1::1','2001::1','2606:::1','2606:4700::1%en0'])
+    expect(isPublicDiagnosticAddress(value)).toBe(false);
+  expect(controlledHealthUrl('http://localhost:39125/status')).toBe('http://127.0.0.1:39125/status');
+  expect(()=>compileControlledCommand('curl http://127.0.0.1:39125/status',policy)).toThrow();
+  expect(compileControlledCommand('curl http://127.0.0.1:39125/status',{...policy,healthUrls:['http://127.0.0.1:39125/status']})).toMatchObject({kind:'health'});
+  expect(controlledHealthUrl('https://l.maplayer.top/status')).toBeUndefined();
 });

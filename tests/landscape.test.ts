@@ -192,6 +192,58 @@ describe('统一私有计算资产登记',()=>{
     expect(()=>resolveComputeAsset('sck_company','arm-free-1','product.iterate')).toThrowError(expect.objectContaining({code:'not_configured'}));
     expect(legacySshTarget('arm-free-1')).toEqual({user:'sck-agent',address:'129.146.179.37'}); // legacy owner compatibility
   });
+  test('明示非敏感诊断登记按项目和scope裁剪，私有路径与其他项目ID不出现在资产投影',async()=>{
+    const fixture=computeFixture();
+    const host=fixture.hosts[2]!;
+    host.compute!.scopes=['product.ops','product.iterate'];
+    host.compute!.diagnostics={
+      beta:{logServices:['fixture-business.service','fixture-build.service'],
+        restartableServices:['fixture-business.service','sshd.service','gamma-business.service','fixture-build.service'],
+        directories:{'approved-build':{root:'/srv/fixture-build',path:'/srv/fixture-build/output'}},
+        repositories:{'approved-repo':{root:'/srv/fixture-build',path:'/srv/fixture-build/repo'}},
+        healthPins:{'https://fixture.maplayer.top/health':'1.1.1.1','https://other.maplayer.top/health':'8.8.8.8'}},
+      gamma:{directories:{'gamma-only':{root:'/srv/gamma-project',path:'/srv/gamma-project/output'}}}
+    };
+    for(const [id,unit,repo] of [['fixture-business','fixture-business.service','beta'],['fixture-ssh','sshd.service','beta'],['gamma-business','gamma-business.service','gamma']]){
+      fixture.services.push({id:id!,unit:unit!,repo:repo!,host:host.id,kind:'systemd',status:'active',verified:true,deploy:'synthetic',rollback:'synthetic',
+        ...(id==='fixture-business'?{health:'https://fixture.maplayer.top/health'}:{})});
+    }
+    installLandscapeSource(()=>fixture);
+    try{
+      const ops=resolveComputeAsset('beta','build-lab','product.ops').policy;
+      expect(ops.logServices).toEqual(['fixture-business.service']);
+      expect(ops.restartableServices).toEqual(['fixture-business.service']);
+      expect(ops.directories?.['approved-build']?.path).toBe('/srv/fixture-build/output');
+      expect(ops.healthPins).toEqual({'https://fixture.maplayer.top/health':'1.1.1.1'});
+      expect(resolveComputeAsset('beta','build-lab','product.iterate').policy.restartableServices).toEqual([]);
+      expect(resolveComputeAsset('gamma','build-lab','product.ops').policy.directories).toEqual({'gamma-only':{root:'/srv/gamma-project',path:'/srv/gamma-project/output'}});
+      const db={query:async()=>[[],[]]} as any;
+      const view=await listComputeAssets(db,['beta'],'product.iterate','beta');
+      const listed=view.find(a=>a.assetId==='build-lab')!;
+      expect(listed.capabilities.registeredDiagnostics?.beta).toMatchObject({logServices:['fixture-business.service'],directories:['approved-build'],repositories:['approved-repo'],restartableServices:[]});
+      expect(JSON.stringify(view)).not.toContain('/srv/');
+      expect(JSON.stringify(view)).not.toContain('gamma-only');
+      expect(JSON.stringify(view)).not.toContain('1.1.1.1');
+    }finally{installLandscapeSource(undefined);}
+    expect(()=>parseLandscape({...fixture,hosts:fixture.hosts.map((h,i)=>i===2?{...h,compute:{...h.compute,diagnostics:{beta:{directories:{invalid:{root:'/srv/fixture-build',path:'/srv/fixture-build/private'}}}}}}:h)})).toThrow();
+  });
+  test('诊断登记拒绝路径逃逸、宽泛根、凭据和未绑定项目；旧资产无额外能力',()=>{
+    const bad=(root:string,path:string)=>{
+      const fixture=computeFixture();
+      fixture.hosts[2]!.compute!.diagnostics={beta:{directories:{entry:{root,path}}}};
+      expect(()=>parseLandscape(fixture)).toThrow();
+    };
+    bad('/srv/fixtures','/srv/fixtures/../escape');
+    bad('/srv/fixtures','/srv/outside');
+    bad('/tmp','/tmp/sck-verify-fixture');
+    bad('/srv/fixtures','/srv/fixtures/.env');
+    bad('/srv/fixtures','/srv/fixtures/credentials');
+    const fixture=computeFixture();
+    fixture.hosts[2]!.compute!.diagnostics={unknown:{directories:{entry:{root:'/srv/fixtures',path:'/srv/fixtures/output'}}}};
+    expect(()=>parseLandscape(fixture)).toThrow();
+    fixture.hosts[2]!.compute!.diagnostics={beta:{healthPins:{'https://fixture.maplayer.top/health':'127.0.0.1'}}};
+    expect(()=>parseLandscape(fixture)).toThrow();
+  });
   test('扩展配置拒绝未知scope、重复ID、未登记项目、外部配置和SSH参数注入，默认不接受地址变更',()=>{
     const bad=(mutate:(raw:any)=>void)=>{const raw=computeFixture();mutate(raw);expect(()=>parseLandscape(raw)).toThrow();};
     bad(x=>x.hosts[2].compute.scopes=['company.work']);

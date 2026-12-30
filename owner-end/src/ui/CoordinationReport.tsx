@@ -1,6 +1,7 @@
 import { useState } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
 import { Dialog } from './common.tsx';
-import { approvedImage, blockReport, inlineReport, presentText, reportSource, type ReportAsset } from './coordination-report.ts';
+import { approvedImage, blockReport, inlineReport, presentText, reportSource, type ReportAsset, type InlineReportPart } from './coordination-report.ts';
 
 function ReportImage({ asset, alt, show }: { asset?: ReportAsset; alt: string; show(src: string, alt: string): void }) {
   const [failed, setFailed] = useState(false);
@@ -12,20 +13,27 @@ function ReportImage({ asset, alt, show }: { asset?: ReportAsset; alt: string; s
   </button>;
 }
 
+/** Render only this finite AST into Preact VNodes. No raw HTML interpretation. */
+export function renderReportInline(line:string,byId:ReadonlyMap<string,ReportAsset>=new Map(),
+  show:(src:string,alt:string)=>void=()=>{}):ComponentChildren[] {
+  const render=(parts:InlineReportPart[]):ComponentChildren[]=>parts.map((p,i)=>{
+    switch(p.kind){
+      case 'image':return <ReportImage key={String(byId.get(p.id??'')?.downloadUrl)+i} asset={byId.get(p.id??'')} alt={p.text} show={show}/>;
+      case 'code':return <code key={i}>{p.text}</code>;
+      case 'strong':return <strong key={i}>{render(p.children)}</strong>;
+      case 'em':return <em key={i}>{render(p.children)}</em>;
+      case 'link':return <a key={i} href={p.href} target="_blank" rel="noopener noreferrer">{p.text}</a>;
+      default:return p.text;
+    }
+  });
+  return render(inlineReport(line));
+}
+
 export function CoordinationReport({ markdown, assets = [] }: { markdown: string; assets?: ReportAsset[] }) {
   const [preview, setPreview] = useState<{ src: string; alt: string; failed?: boolean } | null>(null);
   const byId = new Map(assets.map(a => [a.assetId, a]));
   const show = (src: string, alt: string) => setPreview({ src, alt });
-  const spans = (line: string) => inlineReport(line).map((p, i) => {
-    switch (p.kind) {
-      case 'image': return <ReportImage key={String(byId.get(p.id ?? '')?.downloadUrl) + i} asset={byId.get(p.id ?? '')} alt={p.text} show={show} />;
-      case 'code': return <code key={i}>{p.text}</code>;
-      case 'strong': return <strong key={i}>{p.text}</strong>;
-      case 'em': return <em key={i}>{p.text}</em>;
-      case 'link': return <a key={i} href={p.href} target="_blank" rel="noopener noreferrer">{p.text}</a>;
-      default: return p.text;
-    }
-  });
+  const spans = (line:string)=>renderReportInline(line,byId,show);
   return <div class="ct-report">
     {blockReport(reportSource(markdown, assets)).map((b, i) => {
       switch (b.kind) {
