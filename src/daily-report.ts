@@ -283,7 +283,7 @@ function inputStats(raw:unknown):Stats {
   if(Object.keys(raw).some(k=>!keys.includes(k as FactKey)))return fail('stats');
   return out;
 }
-async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0){
+async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0):Promise<Input>{
   exact(input,['action','date','title','reportMarkdown','project','taskIds','stats','requestKey','expectedVersion','windowStart','windowEnd']);
   const supplied=input.windowStart!==undefined||input.windowEnd!==undefined;
   const end=supplied?isoTime(input.windowEnd,'windowEnd'):undefined;
