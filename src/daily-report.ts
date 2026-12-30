@@ -83,13 +83,22 @@ function windowOf(date:string,timezone:unknown){
 }
 const DAY_MS=86400000, FUTURE_MS=300000;
 function isoTime(raw:unknown,field:string):string {
-  if(typeof raw!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(raw))return fail(field);
+  if(typeof raw!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(raw))return fail(field);
   day(raw.slice(0,10));
   const t=Date.parse(raw);if(!Number.isFinite(t)||Number(raw.slice(11,13))>23||Number(raw.slice(14,16))>59||Number(raw.slice(17,19))>59)return fail(field);
-  return new Date(t).toISOString();
+  // SurrealDB's atomic transaction timestamp carries up to nine decimal digits.
+  // Date.parse is only millisecond precision; preserve the remaining digits when
+  // normalizing the offset to UTC so a published window round-trips losslessly.
+  const fractional=/\.(\d{1,9})/.exec(raw)?.[1]??'';
+  const iso=new Date(t).toISOString();
+  return fractional.length>3?iso.slice(0,20)+fractional+'Z':iso;
+}
+function instantNanos(iso:string):bigint {
+  const fraction=(/\.(\d{1,9})/.exec(iso)?.[1]??'').padEnd(9,'0');
+  return BigInt(Date.parse(iso))*1000000n+BigInt(fraction.slice(3));
 }
 function rollingWindow(end:string){
-  const start=new Date(Date.parse(end)-DAY_MS).toISOString();
+  const start=new Date(Date.parse(end)-DAY_MS).toISOString().slice(0,19)+end.slice(19);
   return {windowStart:start,windowEnd:end,windowHours:24,generatedAt:end};
 }
 const statsShape=Object.fromEntries(keys.map(k=>[k,z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()])) as Record<FactKey,z.ZodOptional<z.ZodNumber>>;
@@ -187,7 +196,7 @@ const shortSub=(s:string)=>s.length>12?s.slice(0,8)+'…'+s.slice(-4):s.slice(0,
 async function collect(db:Surreal,a:Authority,input:Input){
   exact(input,['action','date','timezone','project','asOf','windowMode']);
   const now=new Date(),asOf=input.asOf===undefined?now.toISOString():isoTime(input.asOf,'asOf');
-  if(Date.parse(asOf)>now.getTime()+FUTURE_MS)return fail('asOf');
+  if(instantNanos(asOf)>BigInt(now.getTime()+FUTURE_MS)*1000000n)return fail('asOf');
   const mode=input.windowMode??'rolling_24h',
     projects=taskProject(a,optKey(input.project,'project'));
   if(mode!=='rolling_24h'&&mode!=='calendar_day')return fail('windowMode');
@@ -279,7 +288,7 @@ async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0){
   const supplied=input.windowStart!==undefined||input.windowEnd!==undefined;
   const end=supplied?isoTime(input.windowEnd,'windowEnd'):undefined;
   const start=supplied?isoTime(input.windowStart,'windowStart'):undefined;
-  if(supplied&&Date.parse(end!)-Date.parse(start!)!==DAY_MS)return fail('window');
+  if(supplied&&instantNanos(end!)-instantNanos(start!)!==BigInt(DAY_MS)*1000000n)return fail('window');
   // Estimate the UTC key locally; the atomic database transaction verifies it against
   // its actual timestamp. A midnight rollover aborts before any persistent mutation.
   const date=input.date===undefined?dateKey(new Date(end??Date.now())):day(input.date),project=optKey(input.project,'project'),wanted=taskProject(a,project),rk=requiredKey(input.requestKey,'requestKey');

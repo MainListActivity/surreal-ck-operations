@@ -398,6 +398,16 @@ run('真库：可省略日期、精确窗口元数据、默认窗口日期一致
  expect(auto.updatedAt).toBe(auto.windowEnd);expect(auto.generatedAt).toBe(auto.updatedAt);
  expect(Date.parse(auto.windowEnd)-Date.parse(auto.windowStart)).toBe(86400000);
  expect(auto.generatedAt).toBe(auto.windowEnd);expect(await d(coordinator,omitted)).toEqual(auto);
+ // Return the actual transaction clock (including DB nanoseconds) verbatim to
+ // the same report's revision through the real MCP HTTP server, not a mock.
+ const revise=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{...omitted,date:auto.date,requestKey:'window-auto-roundtrip-v2',expectedVersion:1,windowStart:auto.windowStart,windowEnd:auto.windowEnd}});
+ expect(revise.status).toBe(200);expect(revise.body.result.isError).not.toBe(true);
+ expect(revise.body.result.structuredContent).toMatchObject({reportId:auto.reportId,version:2,windowStart:auto.windowStart,windowEnd:auto.windowEnd,generatedAt:auto.generatedAt,windowHours:24});
+ // A single nanosecond over 24 hours must not be rounded to milliseconds.
+ const bad=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{...args,requestKey:'over-window-nanosecond',windowStart:'2026-03-08T16:00:01.123456789Z',windowEnd:'2026-03-09T16:00:01.123456790Z'}});
+ expect(bad.status).toBe(200);expect(bad.body.result.isError).toBe(true);expect(bad.body.result.structuredContent.error.code).toBe('invalid');
+ const nanoCollect=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{action:'collect',asOf:'2026-03-09T16:00:01.123456789Z'}});
+ expect(nanoCollect.body.result.isError).not.toBe(true);expect(nanoCollect.body.result.structuredContent).toMatchObject({windowStart:'2026-03-08T16:00:01.123456789Z',windowEnd:'2026-03-09T16:00:01.123456789Z',windowHours:24});
  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(auto.windowEnd));
  expect(auto.date).toBe(['year','month','day'].map(k=>parts.find(p=>p.type===k)?.value).join('-'));
  // Simulate the client UTC date crossing midnight in flight without changing the
