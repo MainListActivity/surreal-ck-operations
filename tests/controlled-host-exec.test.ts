@@ -1,3 +1,4 @@
+import { storeCloudAssetResult } from '../src/cloud/ops-jobs.ts';
 import { expect,test } from 'bun:test';
 import { platform,tmpdir } from 'node:os';
 import { mkdtempSync,writeFileSync,symlinkSync,linkSync,mkdirSync,chmodSync,rmSync,realpathSync } from 'node:fs';
@@ -136,6 +137,8 @@ test('actual local OS, version, disk, fixed process table and safe pipeline run 
   const run=(input:string)=>executeControlledCommand(compileControlledCommand(input,policy),policy,local,10);
   if(process.getuid?.()===0){await expect(run('uname')).rejects.toMatchObject({code:'not_configured'});return;}
   const version=await run('version');expect(version.stdout).toContain('version=1.2.3');expect(version.stdout).toContain('sha='+'a'.repeat(40));
+  const savedVersion=JSON.parse(storeCloudAssetResult({asset:'mac-native',...version}));
+  expect(savedVersion.stdout).toContain('sha='+'a'.repeat(40));expect(savedVersion.stdout.trim()).toBe(version.stdout.trim());
   const os=await run('uname');expect(os.exitCode).toBe(0);expect(os.stdout).toContain('os='+actual);
   const uptime=await run('uptime');expect(uptime.stdout).toMatch(/uptimeSeconds=\d+/);
   const disk=await run('df -h');expect(disk.stdout).toMatch(/availableKiB=\d+/);

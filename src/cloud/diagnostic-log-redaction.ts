@@ -22,8 +22,8 @@ function probe(value:string):string {
 function normalizedKey(value:string):string{return probe(value).replace(/[-_.\s]/g,'').toLowerCase();}
 function secretField(value:string):boolean {
   const key=normalizedKey(value);
-  return /(?:token|password|passwd|secret|apikey|privatekey|accesskey|credential|cookie|tokenhash|secrethash|accesskeyid|privatekeypem)$/.test(key)
-    || /^(?:authorization|proxyauthorization|authorizationheader|proxyauthorizationheader|cookie|cookies|setcookie|headers|requestheaders|responseheaders|loginurl|logingrant|loginchallenge|activationurl|codeverifier|authorizationcode|oauthcode|clientassertion|assertion|signature|sig|sessionid|sessionkey|ticket|xamz.*|customer|customerdata|requestbody|responsebody|body|rawbody|payload|environment|env)$/.test(key);
+  return /(?:token|password|passwd|secret|apikey|privatekey|accesskey|credential|cookie|tokenhash|secrethash|accesskeyid|privatekeypem|credentials|secrets|apikeys|privatekeys|accesskeys)$/.test(key)
+    || /^(?:auth|authentication|oauth|private|tokens|keys|authorization|proxyauthorization|authorizationheader|proxyauthorizationheader|cookie|cookies|setcookie|headers|requestheaders|responseheaders|loginurl|logingrant|loginchallenge|activationurl|codeverifier|authorizationcode|oauthcode|clientassertion|assertion|signature|sig|sessionid|sessionkey|ticket|xamz.*|customer|customerdata|requestbody|responsebody|body|rawbody|payload|environment|env)$/.test(key);
 }
 const urlPattern=/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
 function secretUrl(value:string):boolean {
@@ -51,14 +51,23 @@ function sensitiveAssignment(value:string):{start:number;prefix:string;pending:b
   }
   return undefined;
 }
-function plain(value:string):string {
+// Fixed safe result fields from registered runtime/readlink projections only.
+// A bare 40-hex value is still opaque; do not whitelist all hashes.
+const fixedReleaseLine=/^(?:sha=[a-f0-9]{40}|target=plugin-releases\/[a-f0-9]{40}(?:\/runtime)?)$/;
+const releaseSha=/^[a-f0-9]{40}$/;
+const releaseVersion=/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-(?:alpha|beta|rc|dev)(?:\.\d{1,6})?)?(?:\+[a-f0-9]{7,40})?$/;
+const releaseEvents=new Set(['release','deploy','deployment','commit','runtime-version','runtime_version']);
+function plain(value:string,fixedMetadata=false):string {
   if(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFD]/u.test(value.replace(/\t/g,'')))return MASK;
   const inspected=probe(value);
   // Obfuscated representations are not a reason to emit the decoded bytes.
   if(inspected!==value&&(beginPem.test(inspected)||endPem.test(inspected)||
     sensitiveAssignment(inspected)||/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(inspected.replace(/\t/g,''))||maskOpaque(inspected)!==inspected||redactText(inspected)!==inspected))return MASK;
   // Opaque fragments are common after log rotation or a partial PEM window.
-  // Plain sha/version metadata and human error/stack text do not match.
+  // Only exact, unmodified projection lines may bypass the opaque-fragment
+  // guard. This runs inside the multiline state machine AFTER its header,
+  // PEM, malformed/partial-window and control/encoding checks.
+  if(fixedMetadata&&fixedReleaseLine.test(value))return value;
   const bare=value.trim();
   if(/^[a-z0-9+/=_-]{32,}$/i.test(bare)||
      /^[a-z0-9+/]{8,}={0,2}$/i.test(bare)&&/[0-9+/=]/.test(bare))return MASK;
@@ -69,10 +78,19 @@ function plain(value:string):string {
 }
 function structured(value:unknown,depth:number):unknown {
   if(depth>12)return MASK;
-  if(typeof value==='string')return redactDiagnosticLog(value);
+  if(typeof value==='string')return value?redactRows(splitRows(value),{fixedMetadata:false}).join('\n'):'';
   if(Array.isArray(value))return value.map(item=>structured(item,depth+1));
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value as Record<string,unknown>)
-    .map(([key,item])=>[plain(key),secretField(key)?MASK:structured(item,depth+1)]));
+  if(value&&typeof value==='object'){
+    const row=value as Record<string,unknown>;
+    const releaseObject=typeof row.version==='string'&&!/\s/.test(row.version)&&releaseVersion.test(row.version)
+      ||typeof row.event==='string'&&releaseEvents.has(row.event);
+    return Object.fromEntries(Object.entries(row).map(([key,item])=>[plain(key),
+      // The secret-field test always wins, including an entire sensitive
+      // parent object. Only an exact sha field with explicit release/commit
+      // semantics is preserved, never an opaque payload or generic value.
+      secretField(key)?MASK:releaseObject&&key==='sha'&&typeof item==='string'&&item.length===40&&releaseSha.test(item)
+        ?item:structured(item,depth+1)]));
+  }
   return value;
 }
 // The journal adapter adds only these fixed prefixes after first projection.
@@ -81,7 +99,7 @@ function structuredPart(value:string):{prefix:string;body:string}|undefined{
   const body=value.slice(prefix.length);
   return /^\s*(?:\{|\[\s*(?:\{|["\d]|\]|true\b|false\b|null\b))/.test(body)?{prefix,body}:undefined;
 }
-function redactLine(value:string):string {
+function redactLine(value:string,fixedMetadata:boolean):string {
   // Keep useful JSON event status and stack messages, but recursively mask
   // credential/headers/body fields including array/objects, never raw values.
   const part=structuredPart(value);
@@ -91,9 +109,9 @@ function redactLine(value:string):string {
       if(parsed&&typeof parsed==='object')return part.prefix+JSON.stringify(structured(parsed,0));
     }catch{return part.prefix+MASK;} // unparseable/truncated structured data has no safe boundaries
   }
-  return plain(value);
+  return plain(value,fixedMetadata);
 }
-type WindowOptions={truncatedStart?:boolean;truncatedEnd?:boolean};
+type WindowOptions={truncatedStart?:boolean;truncatedEnd?:boolean;fixedMetadata?:boolean};
 // At a clipped beginning, suppress uncertain continuations until an actual
 // recognizable record. Ordinary complete reads do not require this whitelist.
 const recordStart=/^(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d|\[(?:drain|native|runner|dispatcher|自更新|INFO|WARN|ERROR|DEBUG)\]|(?:DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|TRACE|Notice|Error):?\s|(?:runner|service|backend)\s+(?:started|stopped|ready|healthy|failed)\b)/u;
@@ -138,7 +156,7 @@ function redactRows(rows:string[],options:WindowOptions):string[] {
     if((a&&!completeStructured)||/\b(?:Bearer|Basic)[ \t]*$/i.test(inspected)){
       header=true;headerPending=!!a?.pending||/\b(?:Bearer|Basic)[ \t]*$/i.test(inspected);
     }
-    return redactLine(line);
+    return redactLine(line,options.fixedMetadata!==false&&line===original);
   });
 }
 function splitRows(text:string):string[]{

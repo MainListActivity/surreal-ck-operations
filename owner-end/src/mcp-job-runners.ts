@@ -16,7 +16,7 @@ import {
   mcpBoundJobResultAuditSafe,
 } from '../../src/mcp-bound-jobs.ts';
 import { parseMcpCloudAssetJobInput } from '../../src/mcp-bound-jobs.ts';
-import type { CloudDiagnoseRunner, CloudAssetExecRunner } from '../../src/mcp-cloud-diagnose.ts';
+import { CLOUD_ASSET_MIN_REMAINING_MS, type CloudDiagnoseRunner, type CloudAssetExecRunner } from '../../src/mcp-cloud-diagnose.ts';
 import { deviceVerifyEvidenceSafe, type DeviceVerifyRunner } from '../../src/mcp-device-verify.ts';
 import { createMcpTicketSealKeypair, isMcpSealedTicket } from '../../src/mcp-ticket-seal.ts';
 import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
@@ -41,18 +41,25 @@ async function runBoundJob(
   command: string,
   input: Record<string, unknown>,
   subject: string,
-  waitOverride?: number,
 ): Promise<{ jobId: string; result: unknown }> {
+  const clock=()=>(deps.now?.()??new Date()).getTime();
+  const assetDeadline=command===MCP_CLOUD_ASSET_JOB?Date.parse(String(input.expiresAt)):undefined;
   const db = await deps.db();
   try{
+    if(assetDeadline!==undefined&&(!Number.isFinite(assetDeadline)||assetDeadline<=clock()+CLOUD_ASSET_MIN_REMAINING_MS))
+      throw new CompanyError('forbidden','asset_authorization_expires');
     const jobId = await enqueueJob(db, {
       command,
       input,
       actorKind: 'agent',
       actor: `mcp:${subject}`.slice(0, 200),
     }, deps.now?.());
-    const outcome = await waitForJob(db, jobId, deps.waitMs ?? waitOverride ?? JOB_WAIT_MS);
-    if (outcome.state === 'pending') {
+    // Include actual queue and DB connection/enqueue time, not a fresh
+    // timeout window counted from a successful enqueue.
+    const waitMs=assetDeadline===undefined?(deps.waitMs??JOB_WAIT_MS):
+      Math.max(0,Math.min(deps.waitMs??Infinity,assetDeadline-clock()));
+    const outcome = await waitForJob(db, jobId, waitMs, assetDeadline!==undefined);
+    if (outcome.state === 'pending' || (assetDeadline!==undefined && clock()>=assetDeadline)) {
       if(command===MCP_CLOUD_ASSET_JOB)await db.query("UPDATE ONLY $job SET state='error', error='temporarily_unavailable: asset_wait_timeout',finished_at=time::now() WHERE state='queued';",{job:new RecordId('ops_job',jobId)}).catch(()=>undefined);
       throw new CompanyError('temporarily_unavailable', '执行端未在时限内完成 MCP 绑定作业', true, {
         need: ['native-runner', command], jobId,
@@ -154,8 +161,7 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
     cloudAssetExec: {
       async runAsset(input) {
         const job=parseMcpCloudAssetJobInput(input);
-        const {jobId,result}=await runBoundJob(deps,MCP_CLOUD_ASSET_JOB,job as unknown as Record<string,unknown>,job.subject,
-          (job.timeoutSec+25)*1000);
+        const {jobId,result}=await runBoundJob(deps,MCP_CLOUD_ASSET_JOB,job as unknown as Record<string,unknown>,job.subject);
         const row=asRecord(result);
         if(row.asset!==job.assetId||(row.exitCode!==null&&(typeof row.exitCode!=='number'||!Number.isInteger(row.exitCode)))||
           typeof row.timedOut!=='boolean'||typeof row.truncated!=='boolean'||typeof row.stdout!=='string'||typeof row.stderr!=='string')

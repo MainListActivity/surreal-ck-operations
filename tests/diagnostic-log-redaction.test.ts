@@ -143,3 +143,98 @@ test('storage truncates only after strong projection; no raw secret or raw comma
   absent(stored,[secret]);expect(result.stdout).toContain('INFO actual error retained');
   expect(result.stdout).not.toContain('\uFFFD');
 });
+
+test('exact fixed release targets and sha survive repeat projection, storage and pipeline; arbitrary hex remains opaque',()=>{
+  const sha='1234567890abcdef1234567890abcdef12345678';
+  const target='target=plugin-releases/'+sha+'/runtime';
+  const safeRows=['targetWithinRegisteredRoot=true',target,'kind=symlink','targetKind=directory','version=0.13.177','sha='+sha];
+  const safe=safeRows.join('\n');
+  expect(redactDiagnosticLog(safe)).toBe(safe);
+  expect(redactDiagnosticLog('target=plugin-releases/'+sha)).toBe('target=plugin-releases/'+sha);
+  expect(redactDiagnosticLog(sha)).toBe('[redacted]');
+  for(const invalid of [' sha='+sha,'sha='+sha+' ','sha='+sha.toUpperCase(),'sha='+sha+'extra',
+    'target=plugin-releases/'+sha+'/private','target=plugin-releases/'+sha+'/runtime/other','target=plugin-releases/'+sha.toUpperCase()+'/runtime'])
+    expect(redactDiagnosticLog(invalid)).toBe('[redacted]');
+  const stored=JSON.parse(storeCloudAssetResult({asset:'mac-native',exitCode:0,timedOut:false,truncated:false,stdout:safe,stderr:''}));
+  expect(stored.stdout).toBe(safe);
+  expect(redactDiagnosticLog(stored.stdout)).toBe(safe);
+  const pipeline=[{kind:'grep' as const,term:sha}];
+  expect(applyControlledPipeline(stored.stdout,pipeline)).toBe(target+'\nsha='+sha+'\n');
+});
+
+test('only an explicit version or release/commit record keeps an exact structured sha, with sensitive parent precedence',()=>{
+  const releaseSha='1234567890abcdef1234567890abcdef12345678';
+  const secret='9876543210fedcba9876543210fedcba98765432';
+  const row={version:'0.13.177',sha:releaseSha,status:'ok',
+    access_token:secret,secret:{version:'0.13.177',sha:secret},
+    headers:{event:'release',sha:secret},
+    unknown:{sha:secret},
+    payload:{version:'0.13.177',sha:secret},
+    value:'sha='+secret};
+  const expected={version:'0.13.177',sha:releaseSha,status:'ok',
+    access_token:'[redacted]',secret:'[redacted]',headers:'[redacted]',unknown:{sha:'[redacted]'},payload:'[redacted]',value:'[redacted]'};
+  const projected=redactDiagnosticLog(JSON.stringify(row));
+  expect(JSON.parse(projected)).toEqual(expected);
+  expect(projected).not.toContain(secret);
+  const stored=JSON.parse(storeCloudAssetResult({asset:'mac-native',exitCode:0,timedOut:false,truncated:false,stdout:projected,stderr:''}));
+  expect(JSON.parse(redactDiagnosticLog(stored.stdout))).toEqual(expected);
+  expect(JSON.parse(redactDiagnosticLog(JSON.stringify({event:'commit',sha:releaseSha})))).toEqual({event:'commit',sha:releaseSha});
+  expect(JSON.parse(redactDiagnosticLog(JSON.stringify({sha:secret})))).toEqual({sha:'[redacted]'});
+  expect(JSON.parse(redactDiagnosticLog(JSON.stringify({version:'invalid',sha:secret})))).toEqual({version:'invalid',sha:'[redacted]'});
+  const j=projectSafeJournalMessages(journal([JSON.stringify({version:'0.13.177',sha:releaseSha,token:secret})]));
+  expect(j.valid).toBe(true);
+  expect(j.stdout).toContain(releaseSha);expect(j.stdout).not.toContain(secret);
+  expect(redactDiagnosticLog(j.stdout)).toBe(j.stdout);
+});
+
+test('40-hex credentials and metadata-looking private continuations remain hidden',()=>{
+  const secret='abcdef0123456789abcdef0123456789abcdef01';
+  const disguised='sha='+secret;
+  for(const raw of [
+    secret,'Bearer '+secret,'Basic '+secret,'ghp_'+secret,'github_pat_'+secret,'sk-'+secret,
+    'eyJ'+secret+'.'+secret+'.'+secret,'token='+secret,'secret='+secret,'private_key='+secret,
+    'Authorization: '+disguised,'Cookie: '+disguised,
+    'https://fixture.invalid/health?sig='+secret,
+    'https://fixture.invalid/health?X-Amz-Signature='+secret,
+    'https://user:'+secret+'@fixture.invalid/health',
+    '-----BEGIN PRIVATE KEY-----\n'+disguised+'\ntarget=plugin-releases/'+secret+'/runtime\n-----END PRIVATE KEY-----',
+    'Authorization: Bearer\n'+disguised,
+    'Cookie:\ntarget=plugin-releases/'+secret+'/runtime',
+    'Authorization: Bearer '+secret+'\n'+disguised+'\nINFO recovered',
+    'token='+secret+'\n'+disguised,
+    JSON.stringify({client_secret:secret,private_key:{sha:secret,version:'0.13.177'}}),
+    'bGFuZ3VhZ2Vtb2RlbGJhc2U2NGZyYWdtZW50'+secret,
+  ]){
+    const masked=redactDiagnosticLog(raw);
+    expect(masked).not.toContain(secret);
+    expect(masked).toContain('[redacted]');
+    const stored=storeCloudAssetResult({asset:'mac-native',exitCode:0,timedOut:false,truncated:false,stdout:masked,stderr:''});
+    expect(stored).not.toContain(secret);
+  }
+  expect(diagnosticLogLines(disguised,1,{truncatedStart:true})).toEqual(['[redacted]']);
+  expect(diagnosticLogLines(disguised,1,{truncatedEnd:true})).toEqual(['[redacted]']);
+  expect(projectSafeJournalMessages(journal(['Authorization:',disguised])).stdout).not.toContain(secret);
+});
+
+test('obvious credential containers cannot disguise 40-hex values as release-shaped metadata',()=>{
+  const publicSha='1234567890abcdef1234567890abcdef12345678';
+  const secret='9876543210fedcba9876543210fedcba98765432';
+  const forged={version:'0.13.177',sha:secret};
+  const containers=['credentials','secrets','auth','authorization','tokens','keys','private',
+    'api_keys','private_keys','access_keys','login_credentials','client_secrets','Authentication','OAuth','%63redentials'];
+  const nested=Object.fromEntries(containers.map(k=>[k,[{metadata:forged}]]));
+  const source={version:'0.13.177',sha:publicSha,tokenCount:42,inputTokens:123,
+    ...Object.fromEntries(containers.map(k=>[k,forged])),nested};
+  const projected=redactDiagnosticLog(JSON.stringify(source)),safe=JSON.parse(projected);
+  expect(safe.sha).toBe(publicSha);expect(safe.tokenCount).toBe(42);expect(safe.inputTokens).toBe(123);
+  expect(projected).not.toContain(secret);
+  for(const k of containers){expect(safe[k]).toBe('[redacted]');expect(safe.nested[k]).toBe('[redacted]');}
+  const stored=JSON.parse(storeCloudAssetResult({asset:'mac-native',exitCode:0,timedOut:false,truncated:false,stdout:projected,stderr:''}));
+  expect(stored.stdout).toBe(projected);
+  const journalResult=projectSafeJournalMessages(journal([JSON.stringify(source)]));
+  expect(journalResult.valid).toBe(true);expect(journalResult.stdout).toContain(publicSha);expect(journalResult.stdout).not.toContain(secret);
+  for(const k of containers.filter(k=>!k.includes('%'))){
+    const text=redactDiagnosticLog(k+'=sha='+secret);
+    expect(text).toContain('[redacted]');expect(text).not.toContain(secret);
+  }
+});

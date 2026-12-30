@@ -1354,17 +1354,20 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
       const a=ctx.dualActor;
       if(!a||ctx.access.mode!=='scenario'||ctx.access.scenarioScopes.length!==1||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
         throw forbidden('asset_session_denied');
+      let assetDeadline:number|undefined;
       const value=await runCloudAssetAction(args,{subject:a.sub,enabled:principal.enabled&&grant.enabled,
         projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,tenantId:ctx.deps.cfg.idp.tenantId,
         scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},{db:ctx.db,exec:ctx.deps.cloudAssetExec,
-        now:(ctx.deps.now?.()??new Date()).getTime(),beforeExec:entry=>auditCloudAsset(ctx,args,'ok','authorized',entry)});
+        now:()=>(ctx.deps.now?.()??new Date()).getTime(),onDeadline:deadline=>{assetDeadline=deadline;},
+        beforeExec:entry=>auditCloudAsset(ctx,args,'ok','authorized',entry)});
       const livePrincipal=await workPrincipalOf(ctx),liveGrant=await workGrantOf(ctx);
       if(!livePrincipal.cloudAgent||livePrincipal.cloudAgent.identity!==a.identity||
         livePrincipal.cloudAgent.tenantId!==ctx.deps.cfg.idp.tenantId||
         !cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||!liveGrant||
         !grant.roles.some(role=>liveGrant.roles.includes(role))||
         (typeof args.project==='string'?!liveGrant.projects.includes(args.project):!grant.projects.every(p=>liveGrant.projects.includes(p)))||
-        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+        !await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId)||
+        Math.min(ctx.token.exp*1000,assetDeadline??Infinity)<=(ctx.deps.now?.()??new Date()).getTime())
         throw forbidden('asset_authorization_changed');
       return {actor:`mcp:${ctx.token.sub}`,value};
     }
@@ -1395,7 +1398,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
         try {
           const probe=await runCloudAssetAction(params,{subject:a.sub,enabled:true,projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,
             tenantId:ctx.deps.cfg.idp.tenantId,scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},
-            {db:ctx.db,exec:ctx.deps.cloudAssetExec,now:(ctx.deps.now?.()??new Date()).getTime(),
+            {db:ctx.db,exec:ctx.deps.cloudAssetExec,now:()=>(ctx.deps.now?.()??new Date()).getTime(),
               beforeExec:v=>auditCloudAsset(ctx,params,'ok','health_probe_authorized',v)});
           const result=probe as import('../../src/mcp-cloud-diagnose.ts').CloudAssetExecResult;
           probes.push({status:result.exitCode===0&&!result.timedOut?'probe_succeeded':'probe_failed',

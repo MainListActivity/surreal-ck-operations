@@ -138,14 +138,18 @@ export function jobFailure(outcome: { code: string; message: string; need?: stri
 }
 
 /** 等待任务结束，最多 waitMs 毫秒。 */
-export async function waitForJob(db: Surreal, id: string, waitMs = JOB_WAIT_MS): Promise<JobOutcome> {
+export async function waitForJob(db: Surreal, id: string, waitMs = JOB_WAIT_MS, strictDeadline = false): Promise<JobOutcome> {
   const deadline = Date.now() + waitMs;
   for (;;) {
+    // Only bounded asset jobs have an authorization deadline. Keep the old
+    // one-read-at-zero behavior for other owner/job APIs.
+    if (strictDeadline && Date.now() >= deadline) return { state: 'pending' };
     const job = await readJob(db, id);
+    if (strictDeadline && Date.now() >= deadline) return { state: 'pending' };
     if (job?.state === 'done') return { state: 'done', result: job.result };
     if (job?.state === 'error') return { state: 'error', ...errorFields(job.error) };
     if (Date.now() >= deadline) return { state: 'pending' };
-    await sleep(POLL_MS);
+    await sleep(strictDeadline ? Math.min(POLL_MS, Math.max(0, deadline - Date.now())) : POLL_MS);
   }
 }
 
