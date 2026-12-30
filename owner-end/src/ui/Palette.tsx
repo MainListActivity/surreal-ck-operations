@@ -7,6 +7,7 @@ interface Entry { key: string; group: string; label: string; hint?: string; href
 const PAGES: Entry[] = [
   { key: 'p:today', group: '页面', label: '今天', href: hrefOf('today') },
   { key: 'p:coordination-tasks', group: '页面', label: '协调任务', href: hrefOf('coordination-tasks') },
+  { key: 'p:daily-reports', group: '页面', label: '日报', href: hrefOf('daily-reports') },
   { key: 'p:projects', group: '页面', label: '项目', href: hrefOf('projects') },
   { key: 'p:overview', group: '页面', label: '现场大屏', href: hrefOf('overview') },
   { key: 'p:coordination', group: '页面', label: '协调席', href: hrefOf('coordination') },

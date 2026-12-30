@@ -49,7 +49,7 @@ test('explicit coordinator tools expose only role protocol and scoped utilities;
   expect(list.status).toBe(200);
   expect(list.body.result.tools.map((x:any)=>x.name).sort()).toEqual([
     'cloud_diagnose','company_landscape','coordination_create','coordination_dispatch','coordination_progress','coordination_task',
-    'device_verify','repo_access','verify_auth_ticket','work_next',
+    'daily_report','device_verify','repo_access','verify_auth_ticket','work_next',
   ]);
   const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}},fullScope);
   expect(init.status).toBe(200);
@@ -79,6 +79,8 @@ test('explicit executor can claim and return only its own lease; product.ops uti
     const res=await rpc('tools/call',{name,arguments:{}});
     expect(res.body.error!==undefined||res.body.result?.isError===true).toBe(true);
   }
+  const refusedDaily=await rpc('tools/call',{name:'daily_report',arguments:{action:'collect',date:'2026-12-30'}});
+  expect(refusedDaily.body.result?.structuredContent?.error?.code).toBe('forbidden');
   // Even schema validation should reject a client-attempted actor substitution.
   const spoof=await rpc('tools/call',{name:'work_next',arguments:{claim:true,sub:'spoofed'}});
   expect(spoof.body.error!==undefined||spoof.body.result?.isError===true).toBe(true);

@@ -35,6 +35,7 @@ const NotesPage = lazyPage(() => import('./pages/Notes.tsx').then((m) => m.Notes
 const StaffPage = lazyPage(() => import('./pages/Staff.tsx').then((m) => m.StaffPage));
 const OpsPage = lazyPage(() => import('./pages/Ops.tsx').then((m) => m.OpsPage));
 const CoordinationTasksPage = lazyPage(() => import('./pages/CoordinationTasks.tsx').then((m) => m.CoordinationTasksPage));
+const DailyReportsPage = lazyPage(() => import('./pages/DailyReports.tsx').then((m) => m.DailyReportsPage));
 const CoordinationPage = lazyPage(() => import('./pages/Coordination.tsx').then((m) => m.CoordinationPage));
 
 function LiveIndicator() {
@@ -123,6 +124,7 @@ function ProjectLinks({ current }: { current?: string }) {
 }
 
 const Icon = {
+  dailyReports: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8l4 4V20.5H6zM14 3.5v4h4M9 12h6M9 16h6"/></svg>,
   coordinationTasks: <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3.5" width="16" height="17" rx="2.5"/><path d="M8 8h1m3 0h4M8 12h1m3 0h4M8 16h1m3 0h4"/></svg>,
   today: <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5l8-7 8 7" /><path d="M6 10v9.5h12V10" /></svg>,
   projects: <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M3.5 9.5h17" /></svg>,
@@ -337,6 +339,7 @@ export function App() {
         <nav id="primary-nav" class="nav" aria-label="主导航">
           {nav('today', '今天', Icon.today, route.page === 'today', <TodayCount />)}
           {nav('coordination-tasks', '协调任务', Icon.coordinationTasks, route.page === 'coordination-tasks')}
+          {nav('daily-reports', '日报', Icon.dailyReports, route.page === 'daily-reports')}
           {nav('projects', '项目', Icon.projects, route.page === 'projects' && !route.id)}
           <ProjectLinks current={route.page === 'projects' ? route.id : undefined} />
           {nav('overview', '现场大屏', Icon.live, route.page === 'overview')}
@@ -372,6 +375,7 @@ export function App() {
           {route.page === 'projects' ? <ProjectsPage key={`projects-${pageKey}`} route={route} /> : null}
           {route.page === 'overview' ? <OverviewPage key={`overview-${pageKey}`} /> : null}
           {route.page === 'coordination-tasks' ? <CoordinationTasksPage key={`coordination-tasks-${pageKey}`} route={route} /> : null}
+          {route.page === 'daily-reports' ? <DailyReportsPage key={`daily-reports-${pageKey}`} route={route} /> : null}
           {route.page === 'coordination' ? <CoordinationPage key={`coordination-${pageKey}`} /> : null}
           {route.page === 'requirements' ? <RequirementsPage key={`requirements-${pageKey}`} route={route} onDirtyChange={setDirty} /> : null}
           {route.page === 'tasks' ? <TasksPage key={`tasks-${pageKey}`} route={route} /> : null}

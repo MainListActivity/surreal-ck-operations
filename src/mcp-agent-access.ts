@@ -6,11 +6,12 @@ import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
 import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
 import { ownerCoordinationList } from './owner-coordination-list.ts';
+import { ownerDailyReport } from './daily-report.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
 import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list']);
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.daily_report.list']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
@@ -248,6 +249,7 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
   const {command:_command,idempotencyKey:_idempotencyKey,...agentInput}=input;
   if (command === 'mcp.agent.audit') return agentPermissionAudit(db,agentInput);
   if (command === 'mcp.coordination.list') return ownerCoordinationList(db,input);
+  if (command === 'mcp.daily_report.list') return ownerDailyReport(db,agentInput);
   if (command === 'mcp.coordination.audit') return ownerAudit(db,input,reportStore);
   if (command === 'mcp.coordination.open') {
     if (input.coordinator === undefined) return ownerOpen(db,input,actor);
