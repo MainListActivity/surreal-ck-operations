@@ -10,7 +10,7 @@ import { MCP_SCENARIO_SCOPES, isMcpScenarioScope, type McpScenarioScope } from '
 import { isoDateTimeOf } from '../iso-time.ts';
 import { dualDisplayText } from '../dual-display-text.ts';
 import { clip } from '../ops/redact.ts';
-import { controlledHealthUrl, safeRestartUnit, isPublicDiagnosticAddress, type ControlledCommandPolicy } from './controlled-command.ts';
+import { controlledHealthUrl, safeRestartUnit, safeRegisteredPath, isPublicDiagnosticAddress, type ControlledCommandPolicy } from './controlled-command.ts';
 
 export type ComputeTarget = {kind:'ssh';nodeId:string;user:'sck-agent';address:string} | {kind:'local-runner';nodeId:string};
 export interface ComputePolicy extends ControlledCommandPolicy {platform:'linux'|'darwin';services:string[];healthUrls:string[]}
@@ -77,31 +77,81 @@ function registeredAssets(landscape:Landscape):RegisteredAsset[] {
   }
   return result.sort((a,b)=>a.assetId.localeCompare(b.assetId));
 }
+// Stage D explicitly approved these sources for the TWO builtin sck_company
+// assets. No equivalent permissions are inferred for any other host/project.
+const COMPANY_VPS_LOG_UNITS=['sck-owner-backend.service','sck-owner-minute.service','sck-owner-daily.service','caddy.service'] as const;
+const COMPANY_MAC_LOG_IDS=['native-runner','dispatcher'] as const;
+const COMPANY_MAC_DIRECTORY_IDS=['logs','releases','current'] as const;
+const COMPANY_MAC_REPO_IDS=['operations'] as const;
+
 function policyFor(landscape:Landscape,asset:RegisteredAsset,project:string,scope:McpScenarioScope):ComputePolicy {
+  // A private override can legitimately route the same display ID to a
+  // different machine, but cannot inherit the owner's builtin machine grant.
+  const defaultVps=project==='sck_company'&&asset.assetId==='arm-free-1'&&asset.platform==='linux'&&
+    asset.kind==='ssh'&&asset.target.kind==='ssh'&&asset.target.address===legacyAddress;
+  const defaultMac=project==='sck_company'&&asset.assetId==='mac-native'&&asset.platform==='darwin'&&
+    asset.kind==='local-runner'&&asset.target.kind==='local-runner'&&asset.target.nodeId==='native:mac-native';
   const rows=boundServices(landscape,asset.hostId,project).filter(s=>asset.platform==='linux'
     ? s.kind==='systemd'||s.kind==='timer' : s.kind==='launchd'||s.kind==='paseo-plugin');
   const services=rows.map(s=>s.unit).filter(unit=>/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/.test(unit));
+  // These exact log sources have explicit owner approval, independent of
+  // the historical completeness of the service inventory.
+  if(defaultVps)services.push(...COMPANY_VPS_LOG_UNITS);
   const healthUrls=rows.flatMap(s=>{const url=controlledHealthUrl(s.health);return url?[url]:[];});
-  // The backend's /healthz and port are declared in owner-end/src/server.ts.
-  // Do not infer availability for arbitrary host listeners or other projects.
-  if(project==='sck_company'&&asset.assetId==='arm-free-1'&&rows.some(s=>s.id==='sck-owner-backend'))
-    healthUrls.push('http://127.0.0.1:39125/healthz');
+  if(defaultVps&&rows.some(s=>s.id==='sck-owner-backend'))healthUrls.push('http://127.0.0.1:39125/healthz');
   const base:ComputePolicy={platform:asset.platform,services:[...new Set(services)].sort(),healthUrls:[...new Set(healthUrls)].sort()};
   const diag=asset.diagnostics&&Object.hasOwn(asset.diagnostics,project)?asset.diagnostics[project]:undefined;
-  // Existing migration bindings carry NO new sensitive read/restart capability.
-  if(!diag)return base;
+  if(!diag&&!defaultVps&&!defaultMac)return base;
   const verifiedUnits=new Set(rows.filter(r=>r.verified&&r.status==='active'&&
     (asset.platform==='linux'?r.kind==='systemd':r.kind==='launchd')).map(r=>r.unit));
-  const logServices=asset.platform==='linux'?(diag.logServices??[]).filter(u=>verifiedUnits.has(u)&&base.services.includes(u)):[];
-  // Restart authority is granted by scope AND exact owner-approved unit AND
-  // verified active project service. Runtime validates canonical OS identity.
+  const approvedLogs=new Set([...verifiedUnits,...(defaultVps?COMPANY_VPS_LOG_UNITS:[])]);
+  const logServices=asset.platform==='linux'?(diag?.logServices??(defaultVps?[...COMPANY_VPS_LOG_UNITS]:[]))
+    .filter(u=>approvedLogs.has(u)&&base.services.includes(u)):[];
+  // The explicitly approved restart still requires a current verified active
+  // unit, exact project binding, permitted scene and independent runtime proof.
   const restartableServices=scope==='company.self_upgrade'||scope==='product.ops'
-    ?(diag.restartableServices??[]).filter(u=>verifiedUnits.has(u)&&base.services.includes(u)&&safeRestartUnit(u,asset.platform)):[];
-  const healthPins=Object.fromEntries(Object.entries(diag.healthPins??{}).filter(([url,address])=>
+    ?(diag?.restartableServices??(defaultVps?['sck-owner-backend.service']:[]))
+      .filter(u=>verifiedUnits.has(u)&&base.services.includes(u)&&safeRestartUnit(u,asset.platform,defaultVps)):[];
+  const healthPins=Object.fromEntries(Object.entries(diag?.healthPins??{}).filter(([url,address])=>
     url.startsWith('https://')&&base.healthUrls.includes(url)&&isPublicDiagnosticAddress(address)));
-  return {...base,scope,logServices,logFiles:diag.logFiles??{},directories:diag.directories??{},
-    repositories:diag.repositories??{},restartableServices,healthPins};
+  let repositories:Record<string,{root:string;path:string}>=diag?.repositories??{};
+  // The only default repo is the exact active Operations repo with an
+  // owner-supplied localPath. Otherwise the symbolic ID stays unresolved and
+  // execution requests the trusted repo configuration; never infer ownership
+  // from a generic agent cwd, search the filesystem or guess home.
+  if(defaultMac&&diag?.repositories===undefined){
+    const known=landscape.repos.find(r=>r.project==='sck_company'&&r.status==='active'&&r.github.toLowerCase().replace(/^https:\/\/github\.com\//,'').replace(/\.git$/,'')==='mainlistactivity/surreal-ck-operations'&&safeRegisteredPath(r.localPath));
+    if(known?.localPath)repositories={operations:{root:known.localPath,path:known.localPath}};
+  }
+  const runtimeServiceHomeIds=defaultMac?{
+    ...(diag?.logFiles===undefined?{logFiles:[...COMPANY_MAC_LOG_IDS]}:{}),
+    ...(diag?.directories===undefined?{directories:[...COMPANY_MAC_DIRECTORY_IDS]}:{}),
+    ...(diag?.repositories===undefined&&!Object.hasOwn(repositories,'operations')?{repositories:[...COMPANY_MAC_REPO_IDS]}:{}),
+  }:undefined;
+  return {...base,scope,logServices,logFiles:diag?.logFiles??{},directories:diag?.directories??{},
+    repositories,restartableServices,healthPins,...(defaultVps?{allowOwnerBackendRestart:true as const}:{}),...(runtimeServiceHomeIds?{runtimeServiceHomeIds}:{})};
+}
 
+/** Only the target local runner supplies serviceHome/repository paths. The
+ * compiler sees stable IDs; the node resolves their fixed relative targets.
+ * This mapping grants no path trust: controlled-files rechecks ownership,
+ * canonical roots, type, symlinks and fd identity before reading anything. */
+export function resolveLocalComputePolicy(policy:ControlledCommandPolicy,serviceHome:string):ControlledCommandPolicy{
+  if(policy.platform!=='darwin'||!policy.runtimeServiceHomeIds)return policy;
+  const {logFiles, directories}=policy.runtimeServiceHomeIds;
+  const logs={...policy.logFiles},dirs={...policy.directories};
+  const safeHome=safeRegisteredPath(serviceHome)&&serviceHome.split('/').length>=3&&!/^\/(?:Users|home)\/[^/]+$/.test(serviceHome);
+  if(safeHome){
+    const logRoot=serviceHome+'/logs',releaseRoot=serviceHome+'/plugin-releases';
+    if(logFiles?.includes('native-runner')&&!Object.hasOwn(logs,'native-runner'))logs['native-runner']={root:logRoot,path:logRoot+'/native-mac-native.log'};
+    if(logFiles?.includes('dispatcher')&&!Object.hasOwn(logs,'dispatcher'))logs.dispatcher={root:logRoot,path:logRoot+'/dispatcher.log'};
+    if(directories?.includes('logs')&&!Object.hasOwn(dirs,'logs'))dirs.logs={root:logRoot,path:logRoot};
+    if(directories?.includes('releases')&&!Object.hasOwn(dirs,'releases'))dirs.releases={root:releaseRoot,path:releaseRoot};
+    if(directories?.includes('current')&&!Object.hasOwn(dirs,'current'))dirs.current={root:serviceHome,path:serviceHome+'/current'};
+  }
+  // Unresolved IDs cannot access files: the runtime has no concrete entry
+  // and returns not_configured from its own trusted map check.
+  return {...policy,logFiles:logs,directories:dirs};
 }
 export function resolveComputeAsset(project:string,assetId:string,scope:McpScenarioScope):ComputeAsset {
   if(typeof project!=='string'||typeof assetId!=='string'||!isMcpScenarioScope(scope))return forbidden();
@@ -172,10 +222,11 @@ export async function listComputeAssets(db:Surreal,projects:readonly string[],sc
     // Show only stable IDs, never the corresponding private paths/configuration,
     // and only for projects in the caller's actual range.
     const registeredDiagnostics=Object.fromEntries(visibleProjects.flatMap(project=>{
-      if(!a.diagnostics||!Object.hasOwn(a.diagnostics,project))return [];
       const p=policyFor(landscape,a,project,scope);
-      return [[project,{logServices:[...p.logServices??[]],logFiles:Object.keys(p.logFiles??{}),
-        directories:Object.keys(p.directories??{}),repositories:Object.keys(p.repositories??{}),
+      if(!a.diagnostics?.[project]&&!p.logServices&&!p.runtimeServiceHomeIds)return [];
+      const sourceIds=(rows:Readonly<Record<string,unknown>>|undefined,runtimeIds:readonly string[]|undefined)=>[...new Set([...Object.keys(rows??{}),...runtimeIds??[]])];
+      return [[project,{logServices:[...p.logServices??[]],logFiles:sourceIds(p.logFiles,p.runtimeServiceHomeIds?.logFiles),
+        directories:sourceIds(p.directories,p.runtimeServiceHomeIds?.directories),repositories:sourceIds(p.repositories,p.runtimeServiceHomeIds?.repositories),
         restartableServices:[...p.restartableServices??[]]}]];
     }));
     const base={assetId:a.assetId,label:clip(dualDisplayText(a.label),80),kind:a.kind,projects:visibleProjects,

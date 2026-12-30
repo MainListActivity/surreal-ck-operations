@@ -13,7 +13,7 @@ import {MCP_PRINCIPALS_RECORD} from '../../src/mcp-principals.ts';
 import {MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput} from '../../src/mcp-bound-jobs.ts';
 import {compileControlledCommand} from '../../src/cloud/controlled-command.ts';
 import {CompanyError} from '../../src/core-errors.ts';
-import {resolveComputeAsset} from '../../src/cloud/compute-assets.ts';
+import {LEGACY_SSH_HOSTS,resolveComputeAsset,resolveLocalComputePolicy} from '../../src/cloud/compute-assets.ts';
 import {executeMcpBoundJob} from '../../src/mcp-bound-exec.ts';
 import {OpsJobRunner} from '../../src/cloud/ops-jobs.ts';
 import {createMcpJobRunners} from '../src/mcp-job-runners.ts';
@@ -24,7 +24,7 @@ const on=process.env.RUN_COORDINATION_FORK_TESTS==='1';
 const run=test.skipIf(!on);
 const ns='asset_fixture',tenant='asset-tenant',sub='asset-executor',sid='asset-session',origin='https://asset.fixture.invalid',scope='product.iterate' as const;
 let proc:ReturnType<typeof Bun.spawn>,dir:string,url:string,company:CompanyDatabase,key:KeyFixture;
-let selected='mac-native',calls:string[]=[],restartPrivilegeDenied=false,changeGrantAfterExec=false;
+let selected='mac-native',calls:string[]=[],restartPrivilegeDenied=false,changeGrantAfterExec=false,usingDefaults=false;
 const tokenSids=new Map<string,string>();
 const cfg=testConfig({IDP_TENANT_ID:tenant,GATEWAY_CLIENT_ID:'fixture-gateway',GATEWAY_CLIENT_SECRET:'fixture-gateway-only'});
 const compute=(assetId:string,kind:'ssh'|'local-runner',projects:string[],nodeId:string)=>({assetId,label:'合成 '+assetId,kind,projects,scopes:[scope,'product.ops'],nodeId});
@@ -38,7 +38,7 @@ const landscape={version:1,updatedAt:'2026-01-01',rules:[],
   repos:[{id:'company',github:'fixture/repo',project:'sck_company',purpose:'synthetic',status:'active'},
     {id:'other',github:'fixture/other',project:'other',purpose:'synthetic',status:'active'}],
   services:[{id:'sck-owner-backend',repo:'company',host:'arm-free-1',kind:'systemd',unit:'sck-owner-backend.service',
-    deploy:'fixture',rollback:'fixture',status:'active',verified:true},
+    deploy:'fixture',rollback:'fixture',status:'active',verified:true,health:'http://127.0.0.1:39125/healthz'},
     {id:'fixture-business',repo:'company',host:'arm-free-1',kind:'systemd',unit:'fixture-business.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true},
     {id:'fixture-ssh',repo:'company',host:'arm-free-1',kind:'systemd',unit:'sshd.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true},
     {id:'fixture-native',repo:'company',host:'mac-native',kind:'launchd',unit:'org.surrealck.native.mac-native',deploy:'fixture',rollback:'fixture',status:'active',verified:true}]};
@@ -62,10 +62,17 @@ function queueRunner(runnerId:string){
          // production file read. Verify it receives only the registered plan.
          if(plan.kind==='service-restart'){
            expect(policy.scope).toBe('product.ops');
-           expect(plan.unit).toBe('fixture-business.service');
+           expect(plan.unit).toBe(usingDefaults?'sck-owner-backend.service':'fixture-business.service');
            if(restartPrivilegeDenied)throw new CompanyError('not_configured','synthetic OS refusal',false,{need:['service_restart_privilege'],exitCode:1});
          }
-         if(plan.kind==='log-tail')expect(plan.sourceId).toBe('fixture-log');
+         if(plan.kind==='log-tail')expect(plan.sourceId).toBe(usingDefaults?'native-runner':'fixture-log');
+         if(usingDefaults&&asset.kind==='local-runner'){
+           const home='/Users/fixture/Library/Application Support/SurrealCKCompany';
+           const local=resolveLocalComputePolicy(policy,home);
+           if(plan.kind==='log-tail')expect(local.logFiles?.[plan.sourceId]?.path).toBe(home+'/logs/native-mac-native.log');
+           if(plan.kind==='dir-list')expect(local.directories?.[plan.sourceId]?.path).toBe(home+'/plugin-releases');
+           if(plan.kind==='dir-link')expect(local.directories?.[plan.sourceId]?.path).toBe(home+'/current');
+         }
          if(changeGrantAfterExec)await grant(['other']);
          return {exitCode:0,timedOut:false,truncated:false,stdout:plan.kind==='health'?'health=ok\nfixture=synthetic':asset.kind+' fixture output',stderr:''};
        }
@@ -203,6 +210,44 @@ run('registered source IDs and literal filters stay private; restart gate and OS
  expect(audits.some(a=>a.reason==='mcp:asset:runner:not_configured'&&String(a.summary).includes('unit=fixture-business.service')&&String(a.summary).includes('exitCode=1 durationMs='))).toBe(true);
  expect(audits.some(a=>a.reason==='mcp:asset:runner:forbidden'&&String(a.summary).includes('unit=fixture-business.service')&&String(a.summary).includes('exitCode=0 durationMs='))).toBe(true);
  expect(audits.filter(a=>a.outcome==='denied'&&String(a.reason).startsWith('mcp:asset:')).length).toBeGreaterThanOrEqual(4);
+},60000);
+run('阶段D default asset IDs flow through actual HTTP, canonical durable jobs and runner-side resolution',async()=>{
+ const defaults=structuredClone(landscape) as any;
+ delete defaults.hosts[0].compute.diagnostics;delete defaults.hosts[1].compute.diagnostics;
+ installLandscapeSource(()=>defaults);usingDefaults=true;
+ try{
+   // Same reserved ID, different synthetic address: deny the builtin grant.
+   const changed=await rpc({action:'assets',project:'sck_company'},true,5000,'product.ops');
+   expect(changed.structuredContent.assets.find((a:any)=>a.assetId==='arm-free-1').capabilities.registeredDiagnostics).toBeUndefined();
+   expect((await rpc({action:'exec',project:'sck_company',asset:'arm-free-1',command:'systemctl restart sck-owner-backend.service'},true,5000,'product.ops')).isError).toBe(true);
+   // Restore the approved identity for the positive synthetic route. The
+   // injected queueRunner transport never establishes a real SSH connection.
+   defaults.hosts[0].address=LEGACY_SSH_HOSTS['arm-free-1'].address;
+   const list=await rpc({action:'assets',project:'sck_company'},true,5000,'product.ops');
+   expect(list.isError).not.toBe(true);
+   const assets=list.structuredContent.assets;
+   expect(assets.find((a:any)=>a.assetId==='arm-free-1').capabilities.registeredDiagnostics.sck_company).toMatchObject({
+     logServices:['sck-owner-backend.service','sck-owner-minute.service','sck-owner-daily.service','caddy.service'],
+     restartableServices:['sck-owner-backend.service']});
+   expect(assets.find((a:any)=>a.assetId==='mac-native').capabilities.registeredDiagnostics.sck_company).toMatchObject({
+     logFiles:['native-runner','dispatcher'],directories:['logs','releases','current'],repositories:['operations'],restartableServices:[]});
+   expect(JSON.stringify(list)).not.toContain('/Users/');
+   const runner=queueRunner('native:mac-native');
+   const attempt=async(asset:string,command:string,requestedScope:'product.iterate'|'product.ops'='product.iterate')=>{
+     selected=asset;const pending=rpc({action:'exec',project:'sck_company',asset,command,timeoutSec:5},true,5000,requestedScope);
+     for(let i=0;i<100;i++){const [rows]=await company.db.query<[unknown[]]>("SELECT id FROM ops_job WHERE state='queued' AND command=$command;",{command:MCP_CLOUD_ASSET_JOB});if(rows.length)break;await Bun.sleep(40);}
+     expect(await runner.drain()).toBe(1);const result=await pending;expect(result.isError).not.toBe(true);
+     const [rows]=await company.db.query<[Array<{input:string}>]>('SELECT input FROM $r;',{r:new RecordId('ops_job',result.structuredContent.jobId)});
+     expect(rows[0]?.input).not.toContain('/Users/');return JSON.parse(rows[0]!.input).plan;
+   };
+   expect((await attempt('arm-free-1','journalctl -u sck-owner-backend.service -n 5')).kind).toBe('journal-log');
+   expect(await attempt('mac-native','tail -n 5 native-runner')).toEqual({kind:'log-tail',sourceId:'native-runner',lines:5,pipeline:[]});
+   expect(await attempt('mac-native','ls -la releases')).toEqual({kind:'dir-list',sourceId:'releases',pipeline:[]});
+   expect(await attempt('mac-native','readlink current')).toEqual({kind:'dir-link',sourceId:'current',pipeline:[]});
+   // Synthetic transport only. No real business process is restarted in this test.
+   expect((await attempt('arm-free-1','systemctl restart sck-owner-backend.service','product.ops')).kind).toBe('service-restart');
+   expect((await rpc({action:'exec',project:'sck_company',asset:'arm-free-1',command:'systemctl restart sck-owner-backend.service'})).isError).toBe(true);
+ }finally{usingDefaults=false;installLandscapeSource(()=>landscape);}
 },60000);
 run('queued job loses current grant/session: target runner rejects before real execution',async()=>{
  const asset=resolveComputeAsset('sck_company','mac-native',scope);

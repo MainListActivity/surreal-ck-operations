@@ -14,6 +14,7 @@ import { dualDisplayText } from '../dual-display-text.ts';
 import { compileControlledCommand, controlledHealthUrl, controlledPipeline, validateControlledPlan, isPublicDiagnosticAddress,
   type ControlledPlan, type ControlledCommandPolicy } from './controlled-command.ts';
 import { executeControlledFileProjection, projectSafeJournalMessages } from './controlled-files.ts';
+import { redactDiagnosticLog } from './diagnostic-log-redaction.ts';
 import { executeControlledRestart } from './controlled-restart.ts';
 
 export type ControlledTarget = {kind:'local-runner';platform:'linux'|'darwin';runtime?:{version:string;sha?:string}}
@@ -358,14 +359,15 @@ function project(plan:ControlledPlan,raw:string,policy:ControlledCommandPolicy):
       }
       return {stdout:[kv('unit',plan.unit),kv('records',counts.reduce((n,x)=>n+x,0)),...counts.map((n,i)=>'priority '+i+' count='+n)].join('\n'),valid:true};
     }
-    case 'journal-log':return policy.logServices?.includes(plan.unit)?projectSafeJournalMessages(raw):{stdout:'',valid:false};
+    case 'journal-log':return policy.logServices?.includes(plan.unit)?projectSafeJournalMessages(raw,plan.lines):{stdout:'',valid:false};
     case 'health':case 'runtime-version':case 'log-tail':case 'dir-list':case 'dir-stat':case 'dir-link':
     case 'repo-head':case 'repo-status':case 'repo-log':case 'service-restart':return {stdout:'',valid:false};
   }
 }
 /** Final aggregate byte cap AFTER all projections and redaction. */
-function capped(stdout:string,stderr:string):{stdout:string;stderr:string;truncated:boolean}{
-  const a=Buffer.from(redactControlledOutput(stdout)),b=Buffer.from(redactControlledOutput(stderr));
+function capped(stdout:string,stderr:string,log=false):{stdout:string;stderr:string;truncated:boolean}{
+  const scrub=log?redactDiagnosticLog:redactControlledOutput;
+  const a=Buffer.from(scrub(stdout)),b=Buffer.from(scrub(stderr));
   if(a.length+b.length<=MAX_OUTPUT)return {stdout:a.toString(),stderr:b.toString(),truncated:false};
   const first=a.subarray(0,MAX_OUTPUT);
   const second=b.subarray(0,MAX_OUTPUT-first.length);
@@ -392,7 +394,7 @@ function projectResult(plan:ControlledPlan,policy:ControlledCommandPolicy,result
   }
   if(exitCode!==0&&!(plan.kind==='process-name'&&exitCode===1)&&!stderr)
     stderr=timedOut?'受控诊断超时':truncated?'受控诊断输出达到上限':'固定受控诊断未成功完成';
-  const cappedResult=capped(controlledPipeline(stdout,plan),stderr);
+  const cappedResult=capped(controlledPipeline(stdout,plan),stderr,plan.kind==='journal-log'||plan.kind==='log-tail');
   return {exitCode,timedOut,stdout:cappedResult.stdout,stderr:cappedResult.stderr,truncated:truncated||cappedResult.truncated};
 }
 export async function executeControlledCommand(raw:unknown,policy:ControlledCommandPolicy,target:ControlledTarget,timeoutSec?:number):Promise<ControlledExecResult>{
@@ -449,6 +451,6 @@ export async function executeControlledCommand(raw:unknown,policy:ControlledComm
     if(remaining()<=0)return {exitCode:null,timedOut:true,stdout:'',stderr:'受控诊断超时',truncated:false};
     return projectResult(plan,policy,await invoke(commandOf(plan,policy,Math.max(1,Math.ceil(remaining())))));
   }
-  const result=capped(controlledPipeline(stdout,plan),stderr);
+  const result=capped(controlledPipeline(stdout,plan),stderr,plan.kind==='journal-log'||plan.kind==='log-tail');
   return {exitCode,timedOut,stdout:result.stdout,stderr:result.stderr,truncated:truncated||result.truncated};
 }

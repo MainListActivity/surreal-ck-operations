@@ -4,7 +4,9 @@ import { homedir, tmpdir } from 'node:os';
 import { RecordId } from 'surrealdb';
 import { CompanyDatabase } from '../src/database.ts';
 import { installNodeHost } from '../src/host-node.ts';
-import { computeAssetIdsForLandscapeHost, legacySshTarget, listComputeAssets, registeredComputeHealth, resolveComputeAsset } from '../src/cloud/compute-assets.ts';
+import { computeAssetIdsForLandscapeHost, legacySshTarget, listComputeAssets, registeredComputeHealth, resolveComputeAsset, resolveLocalComputePolicy } from '../src/cloud/compute-assets.ts';
+import { compileControlledCommand,validateControlledPlan,safeRestartUnit } from '../src/cloud/controlled-command.ts';
+import { executeControlledRestart } from '../src/cloud/controlled-restart.ts';
 import { observationRecordId } from '../src/landscape-report.ts';
 import { ownerApi } from '../src/owner-api.ts';
 import { readPrivateLandscape } from '../src/landscape-private-node.ts';
@@ -169,7 +171,7 @@ describe('统一私有计算资产登记',()=>{
     try {
       const a=resolveComputeAsset('sck_company','arm-free-1','company.self_upgrade');
       expect(a).toMatchObject({assetId:'arm-free-1',hostId:'vps-data',projects:['sck_company'],target:{kind:'ssh',nodeId:'native:mac-native',user:'sck-agent',address:'129.146.179.37'},
-        policy:{platform:'linux',services:['sck-owner-backend.service'],healthUrls:['http://127.0.0.1:39125/healthz']}});
+        policy:{platform:'linux',services:['caddy.service','sck-owner-backend.service','sck-owner-daily.service','sck-owner-minute.service'],healthUrls:['http://127.0.0.1:39125/healthz']}});
       expect(a.policy.services).not.toContain('beta-private.service');
       const mac=resolveComputeAsset('sck_company','mac-native','product.iterate');
       expect(mac).toMatchObject({hostId:'mac-node',target:{kind:'local-runner',nodeId:'native:mac-native'},policy:{platform:'darwin'}});
@@ -191,6 +193,132 @@ describe('统一私有计算资产登记',()=>{
     } finally{installLandscapeSource(undefined);}
     expect(()=>resolveComputeAsset('sck_company','arm-free-1','product.iterate')).toThrowError(expect.objectContaining({code:'not_configured'}));
     expect(legacySshTarget('arm-free-1')).toEqual({user:'sck-agent',address:'129.146.179.37'}); // legacy owner compatibility
+  });
+  test('阶段D老板批准默认清单、精确symbolic ID、可选明示仓库路径和受限重启例外',async()=>{
+    const fixture=computeFixture();
+    installLandscapeSource(()=>fixture);
+    try{
+      const vps=resolveComputeAsset('sck_company','arm-free-1','product.ops').policy;
+      expect(vps.logServices).toEqual(['sck-owner-backend.service','sck-owner-minute.service','sck-owner-daily.service','caddy.service']);
+      for(const unit of vps.logServices??[])expect(compileControlledCommand('journalctl -u '+unit+' -n 5',vps).kind).toBe('journal-log');
+      expect(vps.restartableServices).toEqual(['sck-owner-backend.service']);
+      expect(safeRestartUnit('sck-owner-backend.service','linux')).toBe(false);
+      const restart=compileControlledCommand('systemctl restart sck-owner-backend.service',vps);
+      // Synthetic fixed-process receipt; NOT a real systemctl restart.
+      const invoked:string[][]=[];
+      const receipt=await executeControlledRestart(restart,vps,async step=>{
+        invoked.push(step.args);return {exitCode:0,timedOut:false,truncated:false,
+          stdout:invoked.length===1?'Id=sck-owner-backend.service\nNames=sck-owner-backend.service\nLoadState=loaded':'ActiveState=active'};
+      });
+      expect(receipt.exitCode).toBe(0);
+      expect(invoked.some(args=>args.includes('restart'))).toBe(true);
+      for(const unit of ['sshd.service','sck-vault.service','sck-owner-minute.service','systemd.service'])
+        expect(()=>compileControlledCommand('systemctl restart '+unit,vps)).toThrow();
+      const iterate=resolveComputeAsset('sck_company','arm-free-1','product.iterate').policy;
+      expect(iterate.restartableServices).toEqual([]);
+      expect(()=>compileControlledCommand('systemctl restart sck-owner-backend.service',iterate)).toThrow();
+      const mac=resolveComputeAsset('sck_company','mac-native','product.iterate').policy;
+      expect(mac.runtimeServiceHomeIds).toEqual({logFiles:['native-runner','dispatcher'],directories:['logs','releases','current'],repositories:['operations']});
+      expect(mac.logFiles).toEqual({});expect(mac.directories).toEqual({});
+      const p=compileControlledCommand('tail -n 5 native-runner',mac);
+      expect(p).toEqual({kind:'log-tail',sourceId:'native-runner',lines:5,pipeline:[]});
+      expect(JSON.stringify(mac)).not.toContain('/Users/');
+      const home='/Users/fixture/Library/Application Support/SurrealCKCompany';
+      const local=resolveLocalComputePolicy(mac,home);
+      expect(local.logFiles?.['native-runner']).toEqual({root:home+'/logs',path:home+'/logs/native-mac-native.log'});
+      expect(local.logFiles?.dispatcher?.path).toBe(home+'/logs/dispatcher.log');
+      expect(local.directories?.releases?.path).toBe(home+'/plugin-releases');
+      expect(local.directories?.current).toEqual({root:home,path:home+'/current'});
+      expect(validateControlledPlan(p,local)).toEqual(p);
+      expect(compileControlledCommand('readlink current',local)).toEqual({kind:'dir-link',sourceId:'current',pipeline:[]});
+      expect(()=>compileControlledCommand('tail -n 5 /Users/fixture/private/other.log',mac)).toThrow();
+      expect(resolveLocalComputePolicy(mac,'/Users/fixture/private').logFiles).toEqual({});
+      expect(local.repositories).toEqual({}); // No verified operations path has been configured yet.
+      const view=await listComputeAssets({query:async()=>[[],[]]} as any,['sck_company'],'product.ops','sck_company');
+      const byId=(id:string)=>view.find(a=>a.assetId===id)?.capabilities.registeredDiagnostics?.sck_company;
+      expect(byId('arm-free-1')).toMatchObject({logServices:vps.logServices,restartableServices:['sck-owner-backend.service']});
+      expect(byId('mac-native')).toMatchObject({logFiles:['native-runner','dispatcher'],directories:['logs','releases','current'],repositories:['operations'],restartableServices:[]});
+      expect(JSON.stringify(view)).not.toContain('/Users/');
+      // Static owner-declared repository path is recognized solely for the exact project/repo.
+      fixture.repos[0]!.github='MainListActivity/surreal-ck-operations';
+      fixture.repos[0]!.localPath='/Users/fixture/Company/operations';
+      const trusted=resolveComputeAsset('sck_company','mac-native','product.iterate').policy;
+      expect(trusted.repositories).toEqual({operations:{root:'/Users/fixture/Company/operations',path:'/Users/fixture/Company/operations'}});
+      expect(trusted.runtimeServiceHomeIds?.repositories).toBeUndefined();
+      // No permissions leak just because another host happens to register the same unit.
+      const other=fixture.hosts[2]!;
+      fixture.services.push({id:'other-owner',repo:'beta',host:other.id,kind:'systemd',unit:'sck-owner-backend.service',deploy:'fixture',rollback:'fixture',status:'active',verified:true});
+      other.compute!.diagnostics={beta:{restartableServices:['sck-owner-backend.service']}};
+      const beta=resolveComputeAsset('beta','build-lab','product.ops').policy;
+      expect(beta.allowOwnerBackendRestart).toBeUndefined();expect(beta.restartableServices).toEqual([]);
+      expect(()=>compileControlledCommand('systemctl restart sck-owner-backend.service',beta)).toThrow();
+      expect(beta.logServices).toEqual([]);
+    }finally{installLandscapeSource(undefined)}
+  });
+  test('显式空类别覆盖默认能力且不改变其它类别，verified active 仍是唯一后台重启门槛',()=>{
+    const fixture=computeFixture();
+    fixture.hosts[0]!.compute={assetId:'arm-free-1',label:'fixture VPS',kind:'ssh',nodeId:'native:mac-native',
+      projects:['sck_company'],scopes:['product.ops'],diagnostics:{sck_company:{logServices:[],restartableServices:[]}}};
+    fixture.hosts[1]!.compute={assetId:'mac-native',label:'fixture Mac',kind:'local-runner',nodeId:'native:mac-native',
+      projects:['sck_company'],scopes:['product.ops'],diagnostics:{sck_company:{logFiles:{},directories:{}}}};
+    installLandscapeSource(()=>fixture);
+    try{
+      expect(resolveComputeAsset('sck_company','arm-free-1','product.ops').policy.logServices).toEqual([]);
+      expect(resolveComputeAsset('sck_company','arm-free-1','product.ops').policy.restartableServices).toEqual([]);
+      const mac=resolveComputeAsset('sck_company','mac-native','product.ops').policy;
+      expect(mac.runtimeServiceHomeIds).toEqual({repositories:['operations']});
+      expect(()=>compileControlledCommand('tail -n 5 native-runner',mac)).toThrow();
+      expect(()=>compileControlledCommand('readlink current',mac)).toThrow();
+      delete fixture.hosts[0]!.compute!.diagnostics;
+      fixture.services[0]!.verified=false;
+      expect(resolveComputeAsset('sck_company','arm-free-1','product.ops').policy.logServices).toHaveLength(4);
+      expect(resolveComputeAsset('sck_company','arm-free-1','product.ops').policy.restartableServices).toEqual([]);
+    }finally{installLandscapeSource(undefined)}
+  });
+  test('重新指向其他机器的保留资产ID不继承默认诊断或特殊重启，但保留可信明示普通能力',async()=>{
+    const fixture=computeFixture(),vps=fixture.hosts[0]!,mac=fixture.hosts[1]!;
+    vps.address='replacement-vps.fixture.invalid';
+    vps.compute={assetId:'arm-free-1',label:'replacement fixture',kind:'ssh',nodeId:'native:mac-native',
+      projects:['sck_company'],scopes:['product.ops']};
+    mac.compute={assetId:'mac-native',label:'replacement Mac fixture',kind:'local-runner',nodeId:'native:other-mac',
+      projects:['sck_company'],scopes:['product.ops']};
+    installLandscapeSource(()=>fixture);
+    try{
+      const changedVps=resolveComputeAsset('sck_company','arm-free-1','product.ops').policy;
+      expect(changedVps.allowOwnerBackendRestart).toBeUndefined();
+      expect(changedVps.logServices).toBeUndefined();
+      expect(changedVps.restartableServices).toBeUndefined();
+      expect(changedVps.healthUrls).toEqual([]);
+      // Existing verified inventory can still use the older metadata-only
+      // journal summary. It must not gain the newly approved full log source.
+      expect(compileControlledCommand('journalctl -u sck-owner-backend.service -n 5',changedVps).kind).toBe('journal-summary');
+      expect(()=>compileControlledCommand('journalctl -u caddy.service -n 5',changedVps)).toThrow();
+      expect(()=>compileControlledCommand('systemctl restart sck-owner-backend.service',changedVps)).toThrow();
+      const changedMac=resolveComputeAsset('sck_company','mac-native','product.ops').policy;
+      expect(changedMac.runtimeServiceHomeIds).toBeUndefined();
+      expect(()=>compileControlledCommand('tail -n 5 native-runner',changedMac)).toThrow();
+      expect(()=>compileControlledCommand('readlink current',changedMac)).toThrow();
+      // Even explicitly listing the sensitive backend name on a different
+      // VPS is no substitute for the builtin machine's restart grant.
+      fixture.services.push({id:'custom-business',repo:'operations',host:vps.id,kind:'systemd',unit:'fixture-business.service',
+        deploy:'fixture',rollback:'fixture',status:'active',verified:true});
+      vps.compute.diagnostics={sck_company:{logServices:['fixture-business.service'],
+        restartableServices:['fixture-business.service','sck-owner-backend.service']}};
+      mac.compute.diagnostics={sck_company:{directories:{approved:{root:'/srv/fixtures',path:'/srv/fixtures/output'}}}};
+      const explicitVps=resolveComputeAsset('sck_company','arm-free-1','product.ops').policy;
+      expect(explicitVps.logServices).toEqual(['fixture-business.service']);
+      expect(explicitVps.restartableServices).toEqual(['fixture-business.service']);
+      expect(compileControlledCommand('journalctl -u fixture-business.service -n 5',explicitVps).kind).toBe('journal-log');
+      expect(()=>compileControlledCommand('systemctl restart sck-owner-backend.service',explicitVps)).toThrow();
+      const explicitMac=resolveComputeAsset('sck_company','mac-native','product.ops').policy;
+      expect(explicitMac.runtimeServiceHomeIds).toBeUndefined();
+      expect(explicitMac.directories).toEqual({approved:{root:'/srv/fixtures',path:'/srv/fixtures/output'}});
+      const view=await listComputeAssets({query:async()=>[[],[]]} as any,['sck_company'],'product.ops','sck_company');
+      const byId=(id:string)=>view.find(a=>a.assetId===id)?.capabilities.registeredDiagnostics?.sck_company;
+      expect(byId('arm-free-1')).toMatchObject({logServices:['fixture-business.service'],restartableServices:['fixture-business.service']});
+      expect(byId('mac-native')).toMatchObject({logFiles:[],directories:['approved'],repositories:[],restartableServices:[]});
+      expect(JSON.stringify(view)).not.toContain('replacement-vps.fixture.invalid');
+    }finally{installLandscapeSource(undefined)}
   });
   test('明示非敏感诊断登记按项目和scope裁剪，私有路径与其他项目ID不出现在资产投影',async()=>{
     const fixture=computeFixture();
