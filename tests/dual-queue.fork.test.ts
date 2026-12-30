@@ -12,7 +12,7 @@ import { CompanyDatabase } from '../src/database.ts';
 import { installNodeHost } from '../src/host-node.ts';
 import { coordinationRecord } from '../src/coordination.ts';
 import { MCP_PRINCIPALS_RECORD } from '../src/mcp-principals.ts';
-import { dualCall, ownerOpen, ownerAudit, releaseDualLeases, expireDualLeases, type DualActor } from '../src/dual-queue.ts';
+import { dualCall, ownerOpen, ownerAudit, releaseDualLeases, expireDualLeases, renewDualLease, type DualActor } from '../src/dual-queue.ts';
 
 const enabled = process.env.RUN_COORDINATION_FORK_TESTS === '1';
 const run = test.skipIf(!enabled);
@@ -283,13 +283,49 @@ run('多场景执行者只认领当前场景；owner open 与定向派工均写�
    expect((await grant(g.sub))?.dualFence).toBe(beforeTarget+1);
    expect((await call(g,'work_next',{claim:true,project:'beta'})).status).toBe('idle');
    const lease=await claim(altExec,t.taskId);
+   const ref=new RecordId('company_meta','dual:task:'+t.taskId);
+   await second.query('UPDATE ONLY $ref SET lease.expiresAt=time::unix(time::now())+40;',{ref});
+   const original=(await second.select<any>(ref))!.lease.expiresAt;
+   expect(await renewDualLease(second,g)).toBeUndefined();
+   expect((await second.select<any>(ref))!.lease.expiresAt).toBe(original);
+
    await set(expanded.map(p=>p.sub===g.sub?{...p,cloudAgent:{...p.cloudAgent,lanes:['red']}}:p));
    expect((await next(altExec,true)).status).not.toBe('claimed');
+   await expect(call(altExec,'work_next',{progressTaskId:t.taskId,leaseId:lease.leaseId,progressNote:'已收缩泳道，拒绝上报'})).rejects.toMatchObject({code:'lease_expired'});
+   expect((await second.select<any>(ref))!.lease.expiresAt).toBe(original);
    await expect(submit(altExec,lease,'unauthorized old lease')).rejects.toMatchObject({code:'forbidden'});
    await set(expanded);
+   expect((await renewDualLease(second,altExec))?.leaseId).toBe(lease.leaseId);
+   expect((await second.select<any>(ref))!.lease.expiresAt).toBeGreaterThan(original+7100);
    const final=await submit(altExec,lease,'authorized fixture report');
    await command(altCoord,t.taskId,final.version,'accept','fixture acceptance',{reportId:final.reportId});
    await set(expanded.map(p=>p.sub===g.sub?{...p,cloudAgent:{...p.cloudAgent,lanes:['red']}}:p));
    expect(JSON.stringify(await next(altExec,false))).not.toContain('fixture acceptance');
  }finally{await set(saved);}
+},60000);
+
+run('自然续租与会话撤销竞争后必须释放，旧代次永远不能写入或续活',async()=>{
+ const who={...a,sessionId:key()},t=await open(c1,'alpha','renew-revoke-race');
+ await command(c1,t.taskId,t.version,'dispatch','合成撤销续租竞态',{executorSub:a.sub,lane:'red'});
+ const lease=await claim(who,t.taskId),record=new RecordId('company_meta','dual:task:'+t.taskId);
+ const fence=new RecordId('company_meta','mcp_agent_revoke:session:'+who.sessionId);
+ try{
+  const revocation=async()=>{
+   await second.query("CREATE ONLY $f CONTENT {kind:'fixture_revoke',subject:$sub,state:'confirmed'};",{f:fence,sub:who.sub});
+   await releaseDualLeases(second,{kind:'session',id:who.sessionId,sub:who.sub});
+  };
+  const results=await Promise.allSettled([renewDualLease(db,who),revocation()]);
+  expect(results[1]!.status).toBe('fulfilled');
+  const released=await db.select<any>(record);
+  expect(released!.state).toBe('queued');expect(released!.lease).toBeUndefined();
+  await expect(renewDualLease(db,who)).rejects.toMatchObject({code:'forbidden'});
+  await expect(call(who,'work_next',{progressTaskId:t.taskId,leaseId:lease.leaseId,progressNote:'撤销后旧会话不得上报'})).rejects.toMatchObject({code:'forbidden'});
+  const fresh={...a,sessionId:key()},newLease=await claim(fresh,t.taskId);
+  expect(newLease.leaseId).not.toBe(lease.leaseId);
+  const before=await db.select<any>(record);
+  await expect(renewDualLease(db,who)).rejects.toMatchObject({code:'forbidden'});
+  expect((await db.select<any>(record))!.lease).toEqual(before!.lease);
+  const report=await submit(fresh,newLease,'合成竞态验收报告；撤销后仅新会话有权交卷。');
+  await command(c1,t.taskId,report.version,'accept','合成竞态验收通过',{reportId:report.reportId});
+ }finally{await db.delete(fence);}
 },60000);

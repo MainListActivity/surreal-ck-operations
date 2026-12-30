@@ -29,7 +29,24 @@
 | 交卷／回复 | task_submit(taskId,leaseId,reportMarkdown,requestKey) → 协调者 coordination_dispatch(action=accept/rework/next,reportId,expectedVersion,message,requestKey,taskId) | awaiting_reply；只有 accept 结案，本人之后的 work_next 附 recentAcceptances 原文；rework/next 发给报告原作者；错报告/旧版本不推进 |
 | 执行者不得自由聊天或复验别人的交卷 | 服务端只开放 work_next/task_submit/task_block 三项协同工具；无 task_review | 工具列表与直调都拒绝越界；原场景项目辅助工具仍按授权裁剪 |
 
-租约绑定已验证的 subject、IdP 会话及新租约 ID；同一会话最多一份活跃指令。授权时效用数据库时间判定（30 分钟），并不依赖定时清理的准点程度。现有分钟作业每次最多清 50 个到期租约；领取路径亦可当场回收，到期或撤销后旧租约交卷拒绝。会话级吊销保留同主体其他会话；按 sub 吊销回收其全部租约。任务状态版本、追加事件与幂等证明同处一个数据库事务；无更新或删除历史报告/回复的业务命令。该边界不声称能够防住拥有破坏数据库权限的运维管理员。
+租约绑定已验证的 subject、IdP 会话及新租约 ID；同一会话最多一份活跃指令。授权时效用数据库时间判定（第二阶段 A 起为 7200 秒即 2 小时），并不依赖定时清理的准点程度。现有分钟作业每次最多清 50 个到期租约；领取路径亦可当场回收，到期或撤销后旧租约交卷拒绝。会话级吊销保留同主体其他会话；按 sub 吊销回收其全部租约。任务状态版本、追加事件与幂等证明同处一个数据库事务；无更新或删除历史报告/回复的业务命令。该边界不声称能够防住拥有破坏数据库权限的运维管理员。
+
+## 第二阶段 A：续租、自然节点与协调者日报
+
+持有效租约的显式 executor 成功调用合法 MCP 工具后，由数据库时间滚动顺延 7200 秒并刷新心跳；不更换 leaseId、不写主事件或递增任务版本。其他会话、其他场景、无效调用、到期或撤销的租约不能续活；交卷和上报阻塞仍释放原租约，不另领任务。R2 已准备附件继续绑定原 leaseId。自然节点不需要另开工具：
+
+```json
+{"progressTaskId":"<本人当前任务ID>","leaseId":"<本人当前租约ID>","progressNote":"CI 运行中"}
+```
+
+将这三项一同传给既有 `work_next`（可同时用 project、lane 过滤）。progressNote 非空、最多 500 字，存储前脱敏；每任务只保留近期 20 条节点，跨租约的历史与当前节点通过 currentLease 区分。不同时传三项则拒绝；旧调用 `work_next({claim,project})` 不受影响。上报节点不会认领新任务。
+
+`coordination_progress` 可按 project、includeDone（默认 false）、states（open/queued/claimed/blocked/awaiting_reply/done）、since/until（ISO UTC 或带时区时间戳，匹配任务 updatedAt，含边界）、limit（1..50）、cursor 查询本人授权范围任务。下一页使用 nextCursor 和同一组筛选条件；无需为历史任务解除权限或改写状态。`coordination_task` 仍按 after/limit 分页读取不可变事件。两者补充 queuedSeconds/claimedSeconds、leaseExpiresAt（Unix 秒）、lastHeartbeatAt（ISO 时间）、progressNote、reportId；未知字段不编造。近期节点不含真实租约或会话标识。
+
+仅 coordinator 可调用 `daily_report`，执行者列表中无该工具且直调被拒。协调者自行根据真实事实包产生正文，系统定时器不代写：
+- collect：date（YYYY-MM-DD）、timezone（默认 Asia/Shanghai）、project 可选。动作统计与查询时当前状态分别呈现；缺失事实标为未知，不把自报进展当通过验收。stale_queued 指当前排队达到两小时的任务。
+- publish：date、title、reportMarkdown、requestKey，及可选 project、taskIds、stats、expectedVersion。首次省略或用 0；修订必须传当前版本。每次有效修订保留历史。同一次重试使用同一 requestKey，不得在正文带任何登录链接、令牌或密钥。
+- list/get：按授权范围回看归档正文与版本，列表按 limit/after 有界翻页。老板端独立日报页只读查询，不替协调者生成或发布日报。
 
 ## 可重复的验收
 

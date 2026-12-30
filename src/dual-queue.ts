@@ -9,6 +9,8 @@ import { MCP_PRINCIPALS_RECORD, mcpPrincipalsOf } from './mcp-principals.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 import { redactText } from './ops/redact.ts';
 import { dualDisplayText } from './dual-display-text.ts';
+import { DUAL_LEASE_SECONDS, DUAL_PROGRESS_LIMIT, progressFacts, progressFactsOf } from './dual-progress.ts';
+import { ISO_TIME, isoDateTimeOf } from './iso-time.ts';
 import { sha256Hex } from './sha256.ts';
 import type { ReportStore } from './r2-report-store.ts';
 import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAssetInput, sweepReportAssets } from './dual-report-assets.ts';
@@ -25,12 +27,12 @@ interface Work {
   coordinatorSub:string; project:string; scope:McpScenarioScope; tenantId:string;
   ownerMessage:string; ownerMessageVersion?:number; ownerReplyVersion?:number; lastCoordinatorReply?:string; instruction?:string; target?:string; lane?:string; participants:string[];
   lease?:{id:string; sub:string; sid:string; expiresAt:number}; lastExecutor?:string; reportId?:string;
-  parentTaskId?:string;
+  parentTaskId?:string; stateEnteredAt?:unknown;
 }
 type Output = Record<string,unknown>;
 type Receipt = {digest:string; result:Output};
 type Entry = {action:string; actor:string; recipientSub?:string; title?:string; message?:string; executorSub?:string; reportId?:string; assetIds?:string[]};
-const leaseSeconds = 30 * 60;
+const leaseSeconds = DUAL_LEASE_SECONDS;
 const taskRef = (id:string) => new RecordId('company_meta','dual:task:'+id);
 const fenceRef = (type:'session'|'sub', id:string) => new RecordId('company_meta','mcp_agent_revoke:'+type+':'+id);
 const receiptRef = (namespace:string, key:string) => new RecordId('company_meta','dual:req:'+sha256Hex(JSON.stringify([namespace,key])));
@@ -123,8 +125,13 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
       ${leaseGuard}
       ${opts.assets?.sql??''}
       ${before ? 'UPDATE ONLY' : 'CREATE ONLY'} $record CONTENT $next;
+      -- A heartbeat can commit without changing version. Preserve its newer lease
+      -- when this business action keeps the same lease (e.g. owner_message).
+      IF $old.lease != NONE AND $next.lease != NONE AND $old.lease.id = $next.lease.id { UPDATE ONLY $record SET lease=$old.lease; };
       CREATE ONLY $event CONTENT $entry;
       UPDATE ONLY $record SET updatedAt=time::now();
+      IF $old=NONE OR $old.state != $next.state { UPDATE ONLY $record SET stateEnteredAt=time::now(); }
+      ELSE IF $old.stateEnteredAt != NONE { UPDATE ONLY $record SET stateEnteredAt=$old.stateEnteredAt; };
       ${opts.receipt ? 'CREATE ONLY $receipt CONTENT {kind:"dual_receipt", digest:$signature, result:$result};' : ''}
       RETURN $result;
       COMMIT;`;
@@ -222,6 +229,75 @@ const eligible = `kind='dual_task' AND tenantId=$tenant AND scope=$scope AND pro
 const heldView=(t:Work)=>({status:'claimed',next:{taskId:t.taskId,title:t.title,project:t.project,version:t.version,
   coordinatorSub:t.coordinatorSub,instruction:t.instruction,leaseId:t.lease!.id,expiresAt:t.lease!.expiresAt,
   guidance:'持本会话租约用 task_submit 提交真实测试报告，或 task_block 说明阻塞。图片先调用 report_assets_prepare 批量登记，再直传至返回地址；正文引用 asset://<assetId> 并提交对应 assetIds。不要发自由聊天或把签名地址写进正文。'}});
+type ProgressInput={taskId:string;leaseId:string;progressNote:string;project?:string;lane?:string};
+function progressInput(args:Input):ProgressInput|undefined{
+  if(args.progressTaskId===undefined && args.leaseId===undefined && args.progressNote===undefined)return undefined;
+  const taskId=key(args.progressTaskId,'progressTaskId'),leaseId=key(args.leaseId,'leaseId');
+  if(typeof args.progressNote!=='string'||!args.progressNote.trim()||args.progressNote.length>500)return invalid('progressNote 不能为空或超过 500 字');
+  // Sanitize before persistence, not merely on read. Trim after redaction if a
+  // replacement grew the string; never copy signed URLs, secrets or controls.
+  let note=dualDisplayText(args.progressNote.trim().replace(/[\x00-\x1f\x7f]/g,' '));
+  if(note.length>500){const end=note.charCodeAt(499)>=0xd800&&note.charCodeAt(499)<=0xdbff?499:500;note=note.slice(0,end);}
+  return {taskId,leaseId,progressNote:note,project:opt(args.project,'project'),lane:opt(args.lane,'lane')};
+}
+type Renewal={taskId:string;leaseId:string;expiresAt:number;lastHeartbeatAt:string};
+/** After a successful tool only: re-read grant + session fences and lease under a
+ * transaction that serializes revocation, claim, release and submission. No
+ * main event/version or updatedAt changes; expired leases are never revived. */
+export async function renewDualLease(db:Surreal,actor:DualActor,progress?:ProgressInput):Promise<Renewal|undefined>{
+  if(actor.identity!=='executor')return undefined;
+  const a=await caller(db,actor);
+  if(progress && ((progress.project&&!a.projects.includes(progress.project))||(progress.lane&&!a.lanes?.includes(progress.lane))))return denial();
+  const vars={projects:a.projects,scope:a.scope,tenant:a.tenantId,project_id:progress?.project,chosen_lane:progress?.lane,
+    subject:a.sub,sid:a.sessionId,bound:a.coordinatorSub,lanes:a.lanes??[],task_id:progress?.taskId,lease_id:progress?.leaseId,note:progress?.progressNote,
+    grant:coordinationRecord('grant',a.sub),sub_fence:fenceRef('sub',a.sub),sid_fence:fenceRef('session',a.sessionId),registration:MCP_PRINCIPALS_RECORD,
+    seconds:DUAL_LEASE_SECONDS,max_notes:DUAL_PROGRESS_LIMIT};
+  for(let attempt=0;attempt<5;attempt++){
+    try {
+      const result=await db.query<unknown[]>(`BEGIN;
+        LET $old = (SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${eligible}
+          AND state='claimed' AND lease.sub=$subject AND lease.sid=$sid AND lease.expiresAt>time::unix(time::now())
+          AND ($task_id=NONE OR taskId=$task_id) AND ($lease_id=NONE OR lease.id=$lease_id) LIMIT 1)[0];
+        IF $old=NONE { THROW 'dual no lease' };
+        LET $g=SELECT * FROM ONLY $grant;
+        LET $sf=SELECT * FROM ONLY $sub_fence;
+        LET $who=((SELECT VALUE principals FROM ONLY $registration) ?? []).filter(|$e| $e.sub=$subject AND $e.enabled=true AND $e.cloudAgent.identity='executor' AND $scope IN ($e.cloudAgent.allowedScopes ?? [$e.cloudAgent.scope]) AND $e.cloudAgent.tenantId=$tenant);
+        IF array::len($who)!=1 OR $g.enabled!=true OR $g.subject!=$subject OR $old.project NOT IN $g.projects
+          OR ($sf!=NONE AND $sf.state!='confirmed') OR (SELECT * FROM ONLY $sid_fence)!=NONE
+          OR ($who[0].cloudAgent.coordinatorSub!=NONE AND $who[0].cloudAgent.coordinatorSub!=$old.coordinatorSub)
+          OR ($old.lane!=NONE AND $old.lane NOT IN ($who[0].cloudAgent.lanes ?? []))
+          OR ($old.target!=NONE AND $old.target!=$subject) { THROW 'dual forbidden' };
+        UPDATE ONLY $grant SET dualFence=(dualFence ?? 0)+1;
+        LET $now=time::now();
+        IF $old.lease.expiresAt<=time::unix($now) { THROW 'dual no lease' };
+        LET $expires=IF $old.lease.expiresAt>time::unix($now)+$seconds { $old.lease.expiresAt } ELSE { time::unix($now)+$seconds };
+        LET $at=<string>$now;
+        LET $activity=type::record('company_meta','dual:activity:'+$old.taskId);
+        LET $prior=SELECT * FROM ONLY $activity;
+        LET $history=$prior.recentProgress ?? [];
+        LET $notes=IF $note!=NONE {array::append($history,{at:$at,progressNote:$note,executorSub:$subject,leaseId:$old.lease.id,version:$old.version})} ELSE {$history};
+        LET $start=IF array::len($notes)>$max_notes {array::len($notes)-$max_notes} ELSE {0};
+        LET $latest=IF $note!=NONE {$note} ELSE IF $prior.leaseId=$old.lease.id AND $prior.executorSub=$subject {$prior.progressNote} ELSE {NONE};
+        UPDATE ONLY $old.id SET lease.expiresAt=$expires;
+        UPSERT ONLY $activity CONTENT {kind:'dual_activity',taskId:$old.taskId,project:$old.project,coordinatorSub:$old.coordinatorSub,
+          tenantId:$old.tenantId,scope:$old.scope,executorSub:$subject,leaseId:$old.lease.id,lastHeartbeatAt:$at,
+          progressNote:$latest,recentProgress:array::slice($notes,$start,array::len($notes))};
+        RETURN {taskId:$old.taskId,leaseId:$old.lease.id,expiresAt:$expires,lastHeartbeatAt:$at};
+        COMMIT;`,vars);
+      const renewed=result.find(x=>x!==null&&typeof x==='object'&&!Array.isArray(x)&&'leaseId' in x&&'expiresAt' in x) as Renewal|undefined;
+      if(progress&&!renewed)throw new CompanyError('lease_expired','执行会话或租约已过期或非本人持有');
+      return renewed;
+    }catch(e){
+      if(e instanceof CompanyError)throw e;
+      const m=e instanceof Error?e.message:'';
+      if(/dual forbidden/.test(m))return denial();
+      if(/dual no lease/.test(m)){if(progress)throw new CompanyError('lease_expired','执行会话或租约已过期或非本人持有');return undefined;}
+      if(/transaction.*(conflict|retry)|conflict.*transaction|read or write conflict/i.test(m)&&attempt<4)continue;
+      throw e;
+    }
+  }
+  return undefined;
+}
 async function release(db:Surreal,t:Work,reason:'lease_expired'|'lease_revoked'){
   const n={...t,state:'queued' as const,version:t.version+1};delete n.lease;
   await change(db,t,n,{action:reason,actor:'system',executorSub:t.lease!.sub},{guard:reason==='lease_expired'?'expired':'release'});
@@ -312,23 +388,62 @@ export async function ownerAudit(db:Surreal,input:Input,store?:ReportStore) {
     ...(typeof row.message==='string'?{message:dualDisplayText(row.message)}:{})}));
   return {events:await renderReportAssets(db,events,store),...(rows.length>Number(limit)?{nextCursor:events[events.length-1]!.eventKey}:{})};
 }
+const progressStates=['open','queued','claimed','blocked','awaiting_reply','done'] as const;
+const progressPriority="IF state='awaiting_reply' {0} ELSE IF ownerMessageVersion!=NONE AND ownerMessageVersion!=(ownerReplyVersion ?? 0) {1} ELSE IF state='blocked' {1} ELSE IF state='open' {2} ELSE IF state='queued' {3} ELSE {4}";
+const dateBound=(v:unknown,field:string):string|undefined=>{
+  if(v===undefined)return undefined;
+  if(typeof v!=='string'||!ISO_TIME.test(v)||!Number.isFinite(Date.parse(v)))return invalid(field+' 必须为 ISO 时间戳');
+  return v;
+};
+type ProgressCursor={priority:number;at:string;taskId:string;filter:string};
+const encodeProgressCursor=(value:ProgressCursor)=>btoa(JSON.stringify(value)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+function decodeProgressCursor(raw:unknown,filter:string):ProgressCursor|undefined{
+  if(raw===undefined)return undefined;
+  if(typeof raw!=='string'||raw.length>500||!/^[A-Za-z0-9_-]+$/.test(raw))return invalid('cursor 无效');
+  let c:ProgressCursor;try{c=JSON.parse(atob(raw.replaceAll('-','+').replaceAll('_','/')));}catch{return invalid('cursor 无效');}
+  if(!c||typeof c.at!=='string'||!ISO_TIME.test(c.at)||!Number.isFinite(Date.parse(c.at))||!Number.isInteger(c.priority)||c.priority<0||c.priority>4
+      ||typeof c.taskId!=='string'||!/^[\w.:-]{1,128}$/.test(c.taskId)||c.filter!==filter||encodeProgressCursor(c)!==raw)return invalid('cursor 无效');
+  return c;
+}
 async function desk(db:Surreal,a:Who,tool:string,args:Input,store?:ReportStore):Promise<Output>{
   if(tool==='coordination_task'){
     const t=owned(a,await get(db,key(args.taskId,'taskId')));
     return {...view(t),project:t.project,title:t.title,ownerMessage:t.ownerMessage,lastCoordinatorReply:t.lastCoordinatorReply,instruction:t.instruction,
-      ...(await ownerAudit(db,{coordinatorSub:a.sub,taskId:t.taskId,after:args.after,limit:args.limit},store))};
+      ...(await progressFacts(db,t)),...(await ownerAudit(db,{coordinatorSub:a.sub,taskId:t.taskId,after:args.after,limit:args.limit},store))};
   }
   const project=opt(args.project,'project'),lane=opt(args.lane,'lane');
   if(project && !a.projects.includes(project))return denial();
-  const [tasks]=await db.query<[Array<{taskId:string;version:number;state:State;title:string;project:string;reportId?:string;ownerAwaitingReply?:boolean}>]>(
-    `SELECT taskId,version,state,title,project,reportId,updatedAt,(ownerMessageVersion!=NONE AND ownerMessageVersion!=(ownerReplyVersion ?? 0)) AS ownerAwaitingReply,
-      IF state='awaiting_reply' {0} ELSE IF ownerMessageVersion!=NONE AND ownerMessageVersion!=(ownerReplyVersion ?? 0) {1} ELSE IF state='blocked' {1} ELSE IF state='open' {2} ELSE IF state='queued' {3} ELSE {4} AS priority
-      FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND tenantId=$tenant AND scope=$scope AND coordinatorSub=$sub AND project IN $projects AND state!='done'
-      AND ($project=NONE OR project=$project) AND ($lane=NONE OR lane=$lane) ORDER BY priority,updatedAt,taskId LIMIT 100;`,
-    {sub:a.sub,projects:a.projects,tenant:a.tenantId,scope:a.scope,project,lane});
-  const actionable=tasks.find(row=>row.ownerAwaitingReply || ['awaiting_reply','blocked','open'].includes(row.state));
-  return {status:actionable?'actionable':tasks.length?'in_progress':'idle',next:actionable??null,tasks};
-
+  if(args.includeDone!==undefined && typeof args.includeDone!=='boolean')return invalid('includeDone 无效');
+  const includeDone=args.includeDone===true;
+  if(args.states!==undefined&&(!Array.isArray(args.states)||!args.states.length||args.states.length>6||args.states.some(state=>!progressStates.includes(state as State))))return invalid('states 无效');
+  const states=args.states===undefined?undefined:[...new Set(args.states as State[])].sort();
+  const since=dateBound(args.since,'since'),until=dateBound(args.until,'until');
+  if(since&&until&&Date.parse(since)>Date.parse(until))return invalid('since 不得晚于 until');
+  const limit=args.limit??(tool==='work_next'?100:50);
+  if(typeof limit!=='number'||!Number.isInteger(limit)||limit<1||limit>(tool==='work_next'?100:50))return invalid('limit 范围 1..50');
+  const filter=sha256Hex(JSON.stringify([a.tenantId,a.scope,a.sub,[...a.projects].sort(),project??'',lane??'',includeDone,states??[],since??'',until??''])).slice(0,24);
+  const cursor=decodeProgressCursor(args.cursor,filter);
+  type PageTask=Work & {updatedAt?:unknown;updatedAtText:string;ownerAwaitingReply?:boolean;priority:number};
+  const [rows]=await db.query<[PageTask[]]>(
+    `SELECT taskId,version,state,title,project,reportId,updatedAt,<string>updatedAt AS updatedAtText,stateEnteredAt,lease,
+      (ownerMessageVersion!=NONE AND ownerMessageVersion!=(ownerReplyVersion ?? 0)) AS ownerAwaitingReply,
+      ${progressPriority} AS priority
+      FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND tenantId=$tenant AND scope=$scope AND coordinatorSub=$sub AND project IN $projects
+      AND ($include_done OR state!='done') AND ($states=NONE OR state IN $states)
+      AND ($project=NONE OR project=$project) AND ($lane=NONE OR lane=$lane)
+      ${since?'AND updatedAt >= <datetime>$since':''} ${until?'AND updatedAt <= <datetime>$until':''}
+      ${cursor?`AND ((${progressPriority})>$cursor_priority OR ((${progressPriority})=$cursor_priority AND (updatedAt><datetime>$cursor_at OR (updatedAt=<datetime>$cursor_at AND taskId>$cursor_id))))`:''}
+      ORDER BY priority,updatedAt,taskId LIMIT $count;`,
+    {sub:a.sub,projects:a.projects,tenant:a.tenantId,scope:a.scope,project,lane,include_done:includeDone,states,since,until,
+      cursor_priority:cursor?.priority,cursor_at:cursor?.at,cursor_id:cursor?.taskId,count:limit+1});
+  const page=rows.slice(0,limit);
+  const facts=await progressFactsOf(db,page);
+  const tasks=page.map(t=>({taskId:t.taskId,version:t.version,state:t.state,title:dualDisplayText(t.title),project:t.project,
+    reportId:t.reportId,updatedAt:t.updatedAt,ownerAwaitingReply:t.ownerAwaitingReply,priority:t.priority,...facts.get(t.taskId)}));
+  const actionable=tasks.find(row=>row.state!=='done'&&(row.ownerAwaitingReply || ['awaiting_reply','blocked','open'].includes(row.state)));
+  const last=page.at(-1);
+  return {status:actionable?'actionable':tasks.some(row=>row.state!=='done')?'in_progress':'idle',next:actionable??null,tasks,
+    ...(last&&rows.length>limit?{nextCursor:encodeProgressCursor({priority:last.priority,at:last.updatedAtText,taskId:last.taskId,filter})}:{})};
 }
 export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input,store?:ReportStore):Promise<Output>{
   const a=await caller(db,actor);
@@ -341,7 +456,22 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   };
   if(a.identity==='executor'){
     if(tool==='work_next'){
-      const result=await pull(db,a,args);
+      const progress=progressInput(args);
+      let result:Output;
+      if(progress){
+        const renewal=await renewDualLease(db,actor,progress);
+        const t=await get(db,progress.taskId);
+        if(!renewal||!t||!executorScope(a,t)||t.state!=='claimed'||!t.lease||t.lease.sub!==a.sub||t.lease.sid!==a.sessionId||t.lease.id!==progress.leaseId)
+          throw new CompanyError('lease_expired','执行会话或租约已过期');
+        result=heldView(t);
+      }else{
+        result=await pull(db,a,args);
+        const renewal=await renewDualLease(db,actor);
+        if(result.status==='claimed' && renewal){
+          const next=result.next as Record<string,unknown>;
+          if(next.taskId===renewal.taskId && next.leaseId===renewal.leaseId)result={...result,next:{...next,expiresAt:renewal.expiresAt}};
+        }
+      }
       // Terminal replies are receipts rather than additional work. The submitter can recover them
       // after a lost response. Do not expose any other executor's reports or unclaimed instructions.
       const [acceptances]=await db.query<[Output[]]>(`SELECT taskId,project,reportId,message,version,at FROM audit:⟨dual:⟩..⟨dual;⟩
@@ -351,7 +481,12 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
         {sub:a.sub,tenant:a.tenantId,scope:a.scope,projects:a.projects,project:args.project,lane:args.lane,bound:a.coordinatorSub,lanes:a.lanes??[]});
       return stillAuthorized(acceptances.length ? {...result,recentAcceptances:acceptances} : result);
     }
-    if(tool==='report_assets_prepare'){if(!store)throw new CompanyError('not_configured','报告图片存储未配置');return stillAuthorized(await reserveReportAssets(db,a,args,store));}
+    if(tool==='report_assets_prepare'){
+      if(!store)throw new CompanyError('not_configured','报告图片存储未配置');
+      const result=await reserveReportAssets(db,a,args,store);
+      await renewDualLease(db,actor);
+      return stillAuthorized(result);
+    }
     if(tool==='task_submit'||tool==='task_block')return stillAuthorized(await receive(db,a,tool,args,store));
     return denial();
   }

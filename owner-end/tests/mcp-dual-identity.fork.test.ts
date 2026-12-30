@@ -8,7 +8,8 @@ import { CompanyDatabase } from '../../src/database.ts';
 import { installNodeHost } from '../../src/host-node.ts';
 import { coordinationRecord } from '../../src/coordination.ts';
 import { MCP_PRINCIPALS_RECORD } from '../../src/mcp-principals.ts';
-import { ownerOpen } from '../../src/dual-queue.ts';
+import { ownerOpen, expireDualLeases } from '../../src/dual-queue.ts';
+import { installLandscapeSource } from '../../src/landscape.ts';
 import { keyFixture,signToken,testConfig,type KeyFixture } from './_support.ts';
 import { runOwnerCommandOn } from '../src/commands.ts';
 import { installMcpRunners } from '../src/mcp-runner-host.ts';
@@ -54,9 +55,9 @@ afterAll(async()=>{
  await company?.close().catch(()=>undefined);proc?.kill();await proc?.exited;
  if(dir)rmSync(dir,{recursive:true,force:true});
 });
-async function rpc(subject:string,method:string,params:unknown){
+async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid'){
  const auth=await signToken(key,{sub:subject,ac:'agent',scope,identity:'untrusted',sessionId:'untrusted-session'}, {audience:origin+'/api/mcp'});
- sessions.set(auth,subject+'-sid');
+ sessions.set(auth,sessionId);
  const introspect=async(input:RequestInfo|URL,init?:RequestInit)=>{
   const request=new Request(input,init),raw=await request.formData();
   const sid=sessions.get(String(raw.get('token')));
@@ -128,7 +129,13 @@ run('HTTP MCP report upload metadata, HEAD, signed report lookup and owner plain
  const file={filename:'test.png',contentType:'image/png',sizeBytes:3,sha256:'0'.repeat(64)};
  const ask={taskId:task.taskId,leaseId:claim.leaseId,requestKey:keyOf(),files:[file]};
  denied(await call(outsider,'report_assets_prepare',ask));denied(await call(coordinator,'report_assets_prepare',ask));
+ const leaseRef=new RecordId('company_meta','dual:task:'+task.taskId);
+ await company.db.query('UPDATE ONLY $r SET lease.expiresAt=time::unix(time::now())+30;',{r:leaseRef});
+ const shortExpiry=(await company.db.select<any>(leaseRef))!.lease.expiresAt;
  const assets=ok(await call(executor,'report_assets_prepare',ask)).assets;
+ const renewed=(await company.db.select<any>(leaseRef))!;
+ expect(renewed.lease.id).toBe(claim.leaseId);expect(renewed.lease.expiresAt).toBeGreaterThan(shortExpiry+7000);
+ expect(renewed.version).toBe(claim.version);
  expect(assets).toHaveLength(1);expect(assets[0].uploadUrl).toContain(marker);
  const id=assets[0].assetId,key='reports/v1/'+task.taskId+'/'+id;
  const submit={taskId:task.taskId,leaseId:claim.leaseId,requestKey:keyOf(),reportMarkdown:'![合成截图](asset://'+id+')',assetIds:[id],localHint:{hostId:'fixture',path:'/tmp/report.png'}};
@@ -210,3 +217,89 @@ run('老板协调任务列表：真库六态统计、按身份与关键词过滤
    await expect(list(bad)).rejects.toMatchObject({code:'invalid'});
  }
 },30000);
+
+run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不续、历史时间窗游标及日报工具隔离',async()=>{
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'renewal fixture',message:'合成心跳测试任务',requestKey:keyOf()},'fixture-owner') as any;
+ const ref=new RecordId('company_meta','dual:task:'+task.taskId), activity=new RecordId('company_meta','dual:activity:'+task.taskId);
+ const row=()=>company.db.select<any>(ref);
+ const heartbeat=()=>company.db.select<any>(activity);
+ const [clock]=await company.db.query<[number]>('RETURN time::unix(time::now());');
+ const issued=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'执行续租测试',requestKey:keyOf(),executorSub:executor}));
+ await company.db.query('UPDATE ONLY $ref SET stateEnteredAt=time::now()-31s;',{ref});
+ const queued=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
+ expect(queued.queuedSeconds).toBeGreaterThanOrEqual(30);
+ const lease=ok(await call(executor,'work_next',{claim:true,project:'alpha'})).next;
+ expect(lease.taskId).toBe(task.taskId);expect(lease.expiresAt-Number(clock)).toBeGreaterThanOrEqual(7200);
+ expect(lease.expiresAt-Number(clock)).toBeLessThan(7210);
+ const priorVersion=lease.version;
+ const reduce=async()=>{await company.db.query('UPDATE ONLY $ref SET lease.expiresAt=time::unix(time::now())+30;',{ref});return (await row())!.lease.expiresAt as number;};
+ let shortened=await reduce();
+ const marker='synthetic-note-private-value-123456';
+ const bad=await call(executor,'work_next',{project:'alpha',progressTaskId:task.taskId,leaseId:'wrong-lease',progressNote:'不应写入'});
+ denied(bad);expect((await row())!.lease.expiresAt).toBe(shortened);
+ const partial=await call(executor,'work_next',{progressNote:'缺少租约'});denied(partial);expect((await row())!.lease.expiresAt).toBe(shortened);
+ const sibling=await rpc(executor,'tools/call',{name:'work_next',arguments:{progressTaskId:task.taskId,leaseId:lease.leaseId,progressNote:'别的会话无权'}},'executor-other-sid');
+ denied(sibling.body);expect((await row())!.lease.expiresAt).toBe(shortened);
+ denied(await call(outsider,'work_next',{progressTaskId:task.taskId,leaseId:lease.leaseId,progressNote:'别的主体无权'}));
+ expect((await row())!.lease.expiresAt).toBe(shortened);
+ denied(await call(executor,'repo_access',{project:'beta'}));expect((await row())!.lease.expiresAt).toBe(shortened);
+ // Both an explicit progress note and a general authorized utility renew the SAME lease.
+ const note=ok(await call(executor,'work_next',{progressTaskId:task.taskId,leaseId:lease.leaseId,progressNote:'CI 运行中 https://fixture.invalid/a?X-Amz-Signature='+marker}));
+ expect(note.next.leaseId).toBe(lease.leaseId);expect(note.next.expiresAt).toBeGreaterThan(shortened+7000);
+ expect(note.next.expiresAt).toBe((await row())!.lease.expiresAt);
+ expect((await row())!.version).toBe(priorVersion);
+ expect(JSON.stringify(await heartbeat())).not.toContain(marker);
+ const d1=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
+ expect(d1.lastHeartbeatAt).toMatch(/^\d{4}-\d\d-/);expect(d1.progressNote).toContain('CI 运行中 [redacted]');
+ expect(d1.claimedSeconds).toBeGreaterThanOrEqual(0);expect(d1.leaseExpiresAt).toBe(note.next.expiresAt);
+ expect(JSON.stringify(d1)).not.toContain(lease.leaseId);expect(d1.events.at(-1).action).toBe('claim');
+ installLandscapeSource(()=>({version:1,updatedAt:'synthetic',rules:[],
+  hosts:[{id:'fixture-host',kind:'vps',baselineUnits:[]}],
+  repos:[{id:'fixture-repo',project:'alpha',github:'https://example.invalid/fixture',purpose:'fixture',status:'active'}],
+  services:[{id:'fixture-service',repo:'fixture-repo',host:'fixture-host',kind:'systemd',unit:'fixture',deploy:'fixture',rollback:'fixture',status:'active',verified:true}]}));
+ try{
+  shortened=await reduce();
+  const utility=ok(await call(executor,'company_landscape',{}));expect(utility.scope.projects).toEqual(['alpha']);
+  expect((await row())!.lease.expiresAt).toBeGreaterThan(shortened+7000);
+  expect((await row())!.lease.id).toBe(lease.leaseId);
+  expect((await row())!.version).toBe(priorVersion);
+  for(let i=0;i<22;i++)ok(await call(executor,'work_next',{progressTaskId:task.taskId,leaseId:lease.leaseId,progressNote:'真实合成节点 '+i}));
+  const progress=ok(await call(coordinator,'coordination_progress',{project:'alpha',states:['claimed'],limit:10}));
+  const item=progress.tasks.find((t:any)=>t.taskId===task.taskId);
+  expect(item.progressNote).toBe('真实合成节点 21');expect(item.recentProgress).toHaveLength(20);expect(item.recentProgress.every((p:any)=>p.currentLease)).toBe(true);
+  expect(JSON.stringify(item)).not.toContain(lease.leaseId);expect(item.version).toBe(priorVersion);
+  const ownerMsg=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',taskId:task.taskId,message:'老板继续核对验收',requestKey:keyOf()},'fixture-owner');
+  const current=await row();expect(current!.version).toBe(priorVersion+1);expect(current!.lease.id).toBe(lease.leaseId);
+  // Security: legitimate utility may still be called after timeout but cannot revive the lease.
+  await company.db.query('UPDATE ONLY $ref SET lease.expiresAt=1;',{ref});
+  denied(await call(executor,'work_next',{progressTaskId:task.taskId,leaseId:lease.leaseId,progressNote:'已过期'}));
+  ok(await call(executor,'company_landscape',{}));expect((await row())!.lease.expiresAt).toBe(1);
+  expect(await expireDualLeases(company.db)).toBeGreaterThanOrEqual(1);
+  const replacement=ok(await call(executor,'work_next',{claim:true,project:'alpha'})).next;
+  expect(replacement.taskId).toBe(task.taskId);expect(replacement.leaseId).not.toBe(lease.leaseId);
+  denied(await call(executor,'work_next',{progressTaskId:task.taskId,leaseId:lease.leaseId,progressNote:'旧代次不续'}));
+  const replacementDetail=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
+  expect(replacementDetail.progressNote).toBeUndefined();expect(replacementDetail.recentProgress.every((p:any)=>!p.currentLease)).toBe(true);
+  const report=ok(await call(executor,'task_submit',{taskId:task.taskId,leaseId:replacement.leaseId,requestKey:keyOf(),reportMarkdown:'隔离真库与HTTP续租实测报告'}));
+  expect((await row())!.lease).toBeUndefined();
+  const done=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:report.version,action:'accept',reportId:report.reportId,message:'完成测试',requestKey:keyOf()}));
+  expect(done.state).toBe('done');
+  const legacy=ok(await call(coordinator,'coordination_progress',{project:'alpha'}));expect(legacy.tasks.some((t:any)=>t.taskId===task.taskId)).toBe(false);
+  const historyArgs={project:'alpha',includeDone:true,states:['done'],limit:1};
+  let cursor:string|undefined;const ids:string[]=[];
+  for(let i=0;i<30;i++){
+    const page=ok(await call(coordinator,'coordination_progress',{...historyArgs,...(cursor?{cursor}:{})}));
+    ids.push(...page.tasks.map((t:any)=>t.taskId));cursor=page.nextCursor;if(!cursor)break;
+  }
+  expect(new Set(ids).size).toBe(ids.length);expect(ids).toContain(task.taskId);
+  const since=ok(await call(coordinator,'coordination_progress',{...historyArgs,since:'2099-01-01T00:00:00Z'}));expect(since.tasks).toHaveLength(0);
+  denied(await call(coordinator,'coordination_progress',{since:'bad-date'}));
+  denied(await call(coordinator,'coordination_progress',{project:'beta'}));
+  denied(await call(coordinator,'coordination_progress',{cursor:'invalid',limit:1}));
+ }finally{installLandscapeSource(undefined);}
+ const coordinatorTools=(await rpc(coordinator,'tools/list',{})).body.result.tools.map((t:any)=>t.name);
+ const executorTools=(await rpc(executor,'tools/list',{})).body.result.tools.map((t:any)=>t.name);
+ expect(coordinatorTools).toContain('daily_report');expect(executorTools).not.toContain('daily_report');
+ const deniedDaily=await call(executor,'daily_report',{action:'collect',date:'2026-12-30'});
+ expect(deniedDaily.result.structuredContent.error.code).toBe('forbidden');
+},90000);
