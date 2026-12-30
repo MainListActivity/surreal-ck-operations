@@ -80,7 +80,7 @@
 | 老板调整已登记云 Agent 权限（以 identityKey 或 sub 唯一定位；requestKey 幂等；可传 expectedRevision 防并发；不强制退出 OAuth） | `sck owner mcp.agent.update '{"identityKey":"qa-cloud","requestKey":"<唯一请求键>","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
 | 查看指定云 Agent 权限变更不可变审计（仅老板；支持 limit、after 分页） | `sck owner mcp.agent.audit '{"identityKey":"qa-cloud","limit":20}'` |
 | 为协调者开任务或追加老板对话（可合并入职，见[双身份说明](dual-identity-cooperation.md)） | `sck owner mcp.coordination.open '{"coordinatorSub":"<sub>","project":"iteration_verify","title":"合成验收","message":"核验客户端","requestKey":"open-001"}'` |
-| 请求协调者更新指定日期日报（默认北京今日；不填协调者为全体；仅写催报标记，唯一 requestKey 幂等） | `sck owner mcp.daily_report.request '{"date":"2026-12-30","coordinatorSub":"<协调者sub>","requestKey":"<唯一键>"}'`；`mcp.daily_report.list action=requests` 分页查询待响应标记 |
+| 请求协调者更新指定日期日报（命令省略 date 时使用 UTC 日期索引；浏览器表单预填客户端本地日期；不填协调者为全体；仅写催报标记，唯一 requestKey 幂等） | `sck owner mcp.daily_report.request '{"date":"2026-12-30","coordinatorSub":"<协调者sub>","requestKey":"<唯一键>"}'`；`mcp.daily_report.list action=requests` 分页查询待响应标记 |
 | 协调者日报有界分页，读取指定报告及修订版（仅老板只读） | `sck owner mcp.daily_report.list '{"action":"list","dateFrom":"2026-12-01"}'`，`action=get, reportId, version?`；limit 1..50 |
 | 分页浏览双身份协调任务（不含员工工单）：状态、项目/身份、关键词与任务 ID；返回筛选计数和 nextCursor | `sck owner mcp.coordination.list '{"project":"iteration_verify","limit":20}'`；下一页带相同筛选与 after，limit 1..50 |
 | 完整回放单向指令、阻塞、报告、回复（按协调者/执行者/项目/任务，支持分页） | `sck owner mcp.coordination.audit '{"project":"iteration_verify","taskId":"<任务ID>","limit":20}'` |

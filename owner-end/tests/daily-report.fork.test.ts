@@ -107,7 +107,7 @@ run('真实公司 fork：当日报真实动作与当前状态、时区夏令时�
  await task(coordinator,legacy,'queued',1);await task(coordinator,unknown,'queued',1);
  for(const taskId of [legacy,unknown])await company.db.query('UPDATE ONLY $r UNSET stateEnteredAt;',{r:new RecordId('company_meta','dual:task:'+taskId)});
  await event(coordinator,legacy,1,'dispatch','2026-01-08T07:00:00.000Z');
- const facts=await d(coordinator,{action:'collect',date:'2026-03-08',timezone:'America/New_York',project:'alpha'});
+ const facts=await d(coordinator,{action:'collect',date:'2026-03-08',windowMode:'calendar_day',timezone:'America/New_York',project:'alpha'});
  expect(facts.start).toBe('2026-03-08T05:00:00.000Z');expect(facts.end).toBe('2026-03-09T04:00:00.000Z');
  expect(facts.stats).toMatchObject({created:2,dispatched:1,claimed:1,blocked:1,done:0,lease_expired:1,stale_queued:2});
  expect(facts.stateCounts).toMatchObject({queued:3,claimed:1});expect(facts.staleQueuedUnknown).toBe(1);
@@ -116,15 +116,22 @@ run('真实公司 fork：当日报真实动作与当前状态、时区夏令时�
  expect(facts.tasks.find((t:any)=>t.taskId===active)).toMatchObject({lastHeartbeatAt:'2026-03-08T08:00:00.000Z',progressNote:'CI 进行中',executor:{label:'执行甲'}});
  expect(JSON.stringify(facts)).not.toContain('历史原文不能进入事实摘要');expect(JSON.stringify(facts)).not.toContain(foreign);
  expect(JSON.stringify(facts)).not.toContain('private-lease-marker');expect(JSON.stringify(facts)).not.toContain(executor.sub);
- const sh=await d(coordinator,{action:'collect',date:'2026-03-08'});
+ const sh=await d(coordinator,{action:'collect',date:'2026-03-08',windowMode:'calendar_day'});
  expect(sh.timezone).toBe('Asia/Shanghai');expect(sh.start).toBe('2026-03-07T16:00:00.000Z');
+ const rollReq=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{action:'collect',asOf:'2026-03-09T04:00:00.000Z'}});
+ expect(rollReq.status).toBe(200);expect(rollReq.body.result.isError).not.toBe(true);const roll=rollReq.body.result.structuredContent;
+ expect(roll).toMatchObject({windowStart:'2026-03-08T04:00:00.000Z',windowEnd:'2026-03-09T04:00:00.000Z',windowHours:24,generatedAt:'2026-03-09T04:00:00.000Z',asOf:'2026-03-09T04:00:00.000Z',windowMode:'rolling_24h',timezone:'UTC'});
+ expect(roll.stats).toMatchObject({created:3,dispatched:1,claimed:1,blocked:1,done:1,lease_expired:1});
+ expect(roll.semantics.actionCounts).toContain('报告生成时间前 24 小时');
+ await expect(d(coordinator,{action:'collect',asOf:new Date(Date.now()+360000).toISOString()})).rejects.toMatchObject({code:'invalid'});
+ await expect(d(coordinator,{action:'collect',asOf:'2026-02-30T00:00:00Z'})).rejects.toMatchObject({code:'invalid'});
  await expect(d(coordinator,{action:'collect',date:'2026-02-30'})).rejects.toMatchObject({code:'invalid'});
  await expect(d(coordinator,{action:'collect',date:'2026-03-08',timezone:'invalid/tz'})).rejects.toMatchObject({code:'invalid'});
  await expect(d(coordinator,{action:'collect',date:'2026-03-08',project:'beta'})).rejects.toMatchObject({code:'forbidden'});
  await expect(d(executor,{action:'collect',date:'2026-03-08'})).rejects.toMatchObject({code:'forbidden'});
  const list=await rpc(coordinator,'tools/list');expect(list.status).toBe(200);expect(list.body.result.tools.map((x:any)=>x.name)).toContain('daily_report');
  const execList=await rpc(executor,'tools/list');expect(execList.status).toBe(200);expect(execList.body.result.tools.map((x:any)=>x.name)).not.toContain('daily_report');
- const actual=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{action:'collect',date:'2026-03-08',timezone:'America/New_York',project:'alpha'}});
+ const actual=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{action:'collect',date:'2026-03-08',windowMode:'calendar_day',timezone:'America/New_York',project:'alpha'}});
  expect(actual.status).toBe(200);expect(actual.body.result.isError).not.toBe(true);expect(actual.body.result.structuredContent.stats).toEqual(facts.stats);
  const forbidden=await rpc(executor,'tools/call',{name:'daily_report',arguments:{action:'collect',date:'2026-03-08'}});
  expect(forbidden.status).toBe(200);expect(forbidden.body.result.isError).toBe(true);expect(forbidden.body.result.structuredContent.error.code).toBe('forbidden');
@@ -135,7 +142,10 @@ run('真实公司 fork：协调者起稿、幂等修订、CAS、不可变历史�
  const date='2026-03-08',base={action:'publish',date,project:'alpha',title:'甲日报',reportMarkdown:'## 实测\n真实正文 v1\n<script>alert(1)</script>',taskIds:[linked.taskId],stats:{created:0,claimed:1},requestKey:'report-one'};
  const result=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:base});
  expect(result.status).toBe(200);expect(result.body.result.isError).not.toBe(true);
- const first=result.body.result.structuredContent;expect(first.version).toBe(1);expect((await d(coordinator,base))).toEqual(first);
+ const first=result.body.result.structuredContent;expect(first.version).toBe(1);expect(first.generatedAt).toBe(first.windowEnd);expect(first.windowHours).toBe(24);
+ expect(Date.parse(first.windowEnd)-Date.parse(first.windowStart)).toBe(86400000);
+ expect((await d(coordinator,base))).toEqual(first);
+ await expect(d(coordinator,{...base,windowStart:'2026-03-08T05:00:00Z',windowEnd:'2026-03-09T04:00:00Z',requestKey:'bad-window'})).rejects.toMatchObject({code:'invalid'});
  await expect(d(coordinator,{...base,title:'不同标题'})).rejects.toMatchObject({code:'conflict'});
  await expect(d(coordinator,{...base,requestKey:'report-stale'})).rejects.toMatchObject({code:'conflict'});
  for(const [i,body] of ['https://auth.maplayer.top/api/agent-login?code=synthetic-private-link','password: synthetic-private-pw','![图](/api/agent-login?code=private-relative)','https://r2.invalid/obj?X-Amz-Signature=synthetic-signature','https://r2.invalid/obj?%63ode=synthetic-private-encoded'].entries()){
@@ -152,7 +162,7 @@ run('真实公司 fork：协调者起稿、幂等修订、CAS、不可变历史�
  expect(both.find(r=>r.status==='rejected')).toMatchObject({reason:{code:'conflict'}});
  expect(await d(coordinator,base)).toEqual(first); // replay remains revision 1 after revision 2
  const old=await d(coordinator,{action:'get',reportId:first.reportId,version:1,limit:1});
- expect(old.report.reportMarkdown).toBe(base.reportMarkdown);expect(old.report.stats).toEqual(base.stats);
+ expect(old.report.reportMarkdown).toBe(base.reportMarkdown);expect(old.report.stats).toEqual(base.stats);expect(old.report.windowStart).toBe(first.windowStart);expect(old.report.windowEnd).toBe(first.windowEnd);expect(old.revisions[0].windowHours).toBe(24);
  expect(old.revisions.map((v:any)=>v.version)).toEqual([2]);expect(old.report.tasks[0].taskId).toBe(linked.taskId);
  const history=await d(coordinator,{action:'get',reportId:first.reportId,after:old.nextCursor,limit:1});
  expect(history.revisions.map((v:any)=>v.version)).toEqual([1]);expect(history.nextCursor).toBeUndefined();
@@ -190,20 +200,20 @@ run('真实公司 fork：协调者起稿、幂等修订、CAS、不可变历史�
  const disk=JSON.stringify([stored,journal]);expect(disk).not.toContain('synthetic-private');expect(disk).not.toContain('private-relative');expect(disk).not.toContain('synthetic-signature');
 },30000);
 
-run('真公司 fork：北京21点精确边界、昨日漏报与结案/阻塞新活动触发，忽略他人当日事件',async()=>{
+run('真公司 fork：滚动24小时、结案/阻塞新活动立即触发，隔离他人事件',async()=>{
  // Restore this wholly synthetic fixture grant after the preceding independent revocation regression.
  await company.db.query('UPDATE ONLY $r SET enabled=true;',{r:coordinationRecord('grant',coordinator.sub)});
  const before=new Date('2027-05-04T12:59:59.999Z'),cutoff=new Date('2027-05-04T13:00:00.000Z');
  const hint=(at:Date=before)=>dailyReportHint(company.db,coordinator,at);
  const today='2027-05-04',yesterday='2027-05-03';
- expect(await hint()).toEqual({due:false,date:today,timezone:'Asia/Shanghai',cutoffHour:21,currentVersion:0,reason:'up_to_date'});
+ expect(await hint()).toMatchObject({due:false,date:today,currentVersion:0,reason:'up_to_date',windowHours:24});
  const tid='hint-fixed-clock-alpha';
  await task(coordinator,tid,'open',5);
  await event(coordinator,tid,1,'owner_open','2027-05-04T09:00:00.000Z');
- expect((await hint()).reason).toBe('up_to_date');
- expect(await hint(cutoff)).toMatchObject({due:true,date:today,currentVersion:0,reason:'cutoff_reached_unpublished'});
+ expect((await hint()).reason).toBe('rolling_24h_unpublished');
+ expect(await hint(cutoff)).toMatchObject({due:true,date:today,currentVersion:0,reason:'rolling_24h_unpublished'});
  await event(coordinator,tid,2,'dispatch','2027-05-03T09:00:00.000Z');
- expect(await hint(cutoff)).toMatchObject({due:true,date:yesterday,reason:'yesterday_missed'});
+ expect(await hint(cutoff)).toMatchObject({due:true,date:today,reason:'rolling_24h_unpublished'});
  // Fixed-clock synthetic historical report heads (not a production or auto-generated report).
  // Actual publish/revision/receipt behavior is tested via the real MCP below.
  const seedReport=async(date:string,at:string,version:number)=>{
@@ -213,13 +223,13 @@ run('真公司 fork：北京21点精确边界、昨日漏报与结案/阻塞新�
      version,title:'固定时钟合成日报',reportMarkdown:'合成既有正文',stats:{},taskIds:[],createdAt:at,updatedAt:at}});
  };
  await seedReport(yesterday,'2027-05-03T10:00:00.000Z',1);
- expect((await hint(cutoff)).reason).toBe('cutoff_reached_unpublished');
+ expect((await hint(cutoff)).reason).toBe('rolling_24h_unpublished');
  await seedReport(today,'2027-05-04T10:00:00.000Z',7);
  expect(await hint(cutoff)).toMatchObject({due:false,currentVersion:7,reason:'up_to_date'});
  await event(other,'hint-foreign-beta',1,'accept','2027-05-04T11:00:00.000Z');
  expect((await hint(cutoff)).reason).toBe('up_to_date');
  await event(coordinator,tid,3,'block','2027-05-04T11:00:00.000Z');
- expect((await hint()).reason).toBe('up_to_date'); // new blocking alone waits for the cutoff
+ expect((await hint()).reason).toBe('new_activity_since_last_publish');
  expect(await hint(cutoff)).toMatchObject({due:true,date:today,currentVersion:7,reason:'new_activity_since_last_publish'});
  await event(coordinator,tid,4,'accept','2027-05-04T11:30:00.000Z');
  expect((await hint()).reason).toBe('new_activity_since_last_publish'); // completion can prompt an immediate revision
@@ -310,24 +320,26 @@ run('真HTTP：全体催报按主体独立满足，三处MCP回执只读提示�
  const revised=await tool(coordinator,'daily_report',{...report,reportMarkdown:'第二版真实文字',requestKey:'hint-revise',expectedVersion:1});
  expect(revised.version).toBe(2);
  expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(1);
- // An unrelated date publication cannot clear another date's request; narrowing project grants
- // hides the stale scoped marker itself, rather than leaking its note or fulfilling it across permissions.
- await tool(other,'daily_report',{...report,date:'2027-07-02',project:'beta',requestKey:'beta-other-date'});
- expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(1);
+ const secondDate=await request({date:'2027-07-04',coordinatorSub:other.sub,requestKey:'owner-request-beta-next-date'});
+ expect(secondDate.status).toBe(200);expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(2);
+ // Different date key no longer prevents fulfilment; narrowing project grants
+ // still hides the stale scoped marker and cannot clear unauthorized requests.
  await company.db.query('UPDATE ONLY $r SET projects=["beta"];',{r:coordinationRecord('grant',other.sub)});
  expect((await h(other)).reason).not.toBe('owner_requested');
+ await tool(other,'daily_report',{...report,date:'2027-07-02',project:'beta',requestKey:'beta-narrowed'});
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(2);
  await company.db.query('UPDATE ONLY $r SET projects=["beta","alpha"];',{r:coordinationRecord('grant',other.sub)});
  expect((await h(other)).reason).toBe('owner_requested');
- await tool(other,'daily_report',{...report,project:'beta',requestKey:'beta-fulfil'});
+ await tool(other,'daily_report',{...report,date:'2027-07-03',project:'beta',requestKey:'beta-other-date'});
  expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(0);
  const [auditRows]=await company.db.query<[any[]]>("SELECT kind,action,coordinatorSub,requestId FROM audit WHERE kind='dual_daily_request_event';");
- expect(auditRows.filter(r=>r.action==='requested')).toHaveLength(2);
- expect(auditRows.filter(r=>r.action==='fulfilled')).toHaveLength(3);
+ expect(auditRows.filter(r=>r.action==='requested')).toHaveLength(3);
+ expect(auditRows.filter(r=>r.action==='fulfilled')).toHaveLength(4);
  const [rows]=await company.db.query<[unknown[]]>("SELECT * FROM company_meta WHERE kind='dual_daily_request' OR kind='dual_daily_request_receipt';");
  expect(JSON.stringify([rows,auditRows])).not.toContain('synthetic-private-reminder');
 },30000);
 
-run('真库并发：未发过日报的协调者可定向催报，默认北京今日，写与发布按实际时序满足',async()=>{
+run('真库并发：未发过日报的协调者可定向催报，默认UTC日期键，写与发布按实际时序满足',async()=>{
  const fresh:DualActor={identity:'coordinator',sub:'daily-fresh-coord-sub',sessionId:'daily-fresh-coord-sid',scope,projects:['alpha']};
  await company.db.query('UPDATE ONLY $r SET principals += [$p]; CREATE ONLY $g CONTENT $grant;',{
    r:MCP_PRINCIPALS_RECORD,p:{sub:fresh.sub,label:'尚未发布的协调者',providers:['company-coordinator'],enabled:true,cloudAgent:{identityKey:'fresh-fixture',tenantId:tenant,scope,identity:'coordinator'}},
@@ -338,7 +350,7 @@ run('真库并发：未发过日报的协调者可定向催报，默认北京今
  const initial=await request({coordinatorSub:fresh.sub,requestKey:'owner-default-today'});
  expect(initial.status).toBe(200);
  const date=initial.body.result.date;
- const localParts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(initial.body.result.requestedAt));
+ const localParts=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(initial.body.result.requestedAt));
  expect(date).toBe(['year','month','day'].map(k=>localParts.find(p=>p.type===k)?.value).join('-'));
  const nextBody={date,coordinatorSub:fresh.sub,requestKey:'owner-concurrent-next'};
  const publish={action:'publish',date,title:'并发催报合成日报',reportMarkdown:'真实隔离并发验证',requestKey:'fresh-concurrent-publish'};
@@ -357,4 +369,65 @@ run('真库并发：未发过日报的协调者可定向催报，默认北京今
    expect(latest.version).toBe(2);
  }
  expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(0);
+},30000);
+
+run('真库：可省略日期、精确窗口元数据、默认窗口日期一致、重放幂等、历史无字段兼容',async()=>{
+ const end='2026-03-09T16:00:01.000Z',start='2026-03-08T16:00:01.000Z';
+ const args={action:'publish',project:'alpha',title:'滚动窗口',reportMarkdown:'真实滚动窗口合成文本',requestKey:'window-optional-date',windowStart:start,windowEnd:end};
+ const resultCall=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:args});
+ expect(resultCall.status).toBe(200);expect(resultCall.body.result.isError).not.toBe(true);const result=resultCall.body.result.structuredContent;
+ expect(result).toMatchObject({date:'2026-03-09',version:1,windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
+ expect(await d(coordinator,args)).toEqual(result);
+ const detail=await d(coordinator,{action:'get',reportId:result.reportId});
+ expect(detail.report).toMatchObject({windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
+ expect(detail.revisions[0]).toMatchObject({windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
+ const listed=await d(coordinator,{action:'list',date:result.date,project:'alpha'});
+ expect(listed.reports[0]).toMatchObject({reportId:result.reportId,windowStart:start,windowEnd:end,generatedAt:end,windowHours:24});
+ const late=new Date(Date.now()+360000);await expect(d(coordinator,{...args,requestKey:'future-window',windowStart:new Date(late.getTime()-86400000).toISOString(),windowEnd:late.toISOString()})).rejects.toMatchObject({code:'invalid'});
+ const omitted={action:'publish',title:'默认窗口',reportMarkdown:'无日期无窗口合成报告',requestKey:'window-auto-clock',project:'alpha'};
+ const delayedWrites=new Proxy(company.db,{
+   get(target,prop,receiver){
+     if(prop==='query')return async(sql:string,vars?:Record<string,unknown>)=>{
+       if(sql.includes('LET $window_end='))await Bun.sleep(250);
+       return target.query(sql,vars);
+     };
+     const value=Reflect.get(target,prop,receiver);return typeof value==='function'?value.bind(target):value;
+   },
+ }) as Surreal;
+ const auto=await dailyReport(delayedWrites,coordinator,omitted) as any;
+ expect(auto.updatedAt).toBe(auto.windowEnd);expect(auto.generatedAt).toBe(auto.updatedAt);
+ expect(Date.parse(auto.windowEnd)-Date.parse(auto.windowStart)).toBe(86400000);
+ expect(auto.generatedAt).toBe(auto.windowEnd);expect(await d(coordinator,omitted)).toEqual(auto);
+ // Return the actual transaction clock (including DB nanoseconds) verbatim to
+ // the same report's revision through the real MCP HTTP server, not a mock.
+ const revise=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{...omitted,date:auto.date,requestKey:'window-auto-roundtrip-v2',expectedVersion:1,windowStart:auto.windowStart,windowEnd:auto.windowEnd}});
+ expect(revise.status).toBe(200);expect(revise.body.result.isError).not.toBe(true);
+ expect(revise.body.result.structuredContent).toMatchObject({reportId:auto.reportId,version:2,windowStart:auto.windowStart,windowEnd:auto.windowEnd,generatedAt:auto.generatedAt,windowHours:24});
+ // A single nanosecond over 24 hours must not be rounded to milliseconds.
+ const bad=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{...args,requestKey:'over-window-nanosecond',windowStart:'2026-03-08T16:00:01.123456789Z',windowEnd:'2026-03-09T16:00:01.123456790Z'}});
+ expect(bad.status).toBe(200);expect(bad.body.result.isError).toBe(true);expect(bad.body.result.structuredContent.error.code).toBe('invalid');
+ const nanoCollect=await rpc(coordinator,'tools/call',{name:'daily_report',arguments:{action:'collect',asOf:'2026-03-09T16:00:01.123456789Z'}});
+ expect(nanoCollect.body.result.isError).not.toBe(true);expect(nanoCollect.body.result.structuredContent).toMatchObject({windowStart:'2026-03-08T16:00:01.123456789Z',windowEnd:'2026-03-09T16:00:01.123456789Z',windowHours:24});
+ const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(auto.windowEnd));
+ expect(auto.date).toBe(['year','month','day'].map(k=>parts.find(p=>p.type===k)?.value).join('-'));
+ // Simulate the client UTC date crossing midnight in flight without changing the
+ // real DB clock: only the first transaction's estimated date is one day stale.
+ let rolled=0,rolledBack=false;
+ const crossing=new Proxy(company.db,{
+   get(target,prop,receiver){
+     if(prop==='query')return async(sql:string,vars?:Record<string,unknown>)=>{
+       if(sql.includes('LET $window_end=')&&vars?.deriveDate&&rolled++===0){
+         try{return await target.query(sql,{...vars,date:'1900-01-01'});}
+         catch(e){rolledBack=String(e).includes('daily date rollover');throw e;}
+       }
+       return target.query(sql,vars);
+     };
+     const value=Reflect.get(target,prop,receiver);return typeof value==='function'?value.bind(target):value;
+   },
+ }) as Surreal;
+ const crossed=await dailyReport(crossing,coordinator,{action:'publish',title:'跨零点',reportMarkdown:'迟到事务重算',requestKey:'window-midnight'}) as any;
+ expect(rolledBack).toBe(true);expect(rolled).toBe(2);expect(crossed.windowEnd).toBe(crossed.updatedAt);
+ expect(crossed.date).toBe(crossed.windowEnd.slice(0,10));
+ const legacy=sha256Hex(JSON.stringify(['2027-05-03',coordinator.sub,null]));
+ const old=await d(coordinator,{action:'get',reportId:legacy});expect(old.report.windowStart).toBeUndefined();expect(old.report.windowEnd).toBeUndefined();
 },30000);

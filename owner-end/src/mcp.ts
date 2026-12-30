@@ -871,7 +871,7 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
 const DUAL_COORDINATOR_TOOLS = new Set(['work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
-const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集当日真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
 const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId；合法工具调用顺延当前有效租约至 2 小时，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
@@ -952,7 +952,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   }
   if(ctx.dualActor?.identity==='coordinator'){
     const actor=ctx.dualActor;
-    server.registerTool('daily_report',{description:'仅协调者：collect 当日真实事实包、publish 幂等归档或修订、list/get 回查本人日报；按授权项目与当天时间窗聚合，不代写真实验收。',
+    server.registerTool('daily_report',{description:'仅协调者：collect 滚动前24小时真实事实包、publish 幂等归档或修订、list/get 回查本人日报；按授权项目与滚动24小时时间窗聚合，不代写真实验收。',
       inputSchema:dailyReportInput
     } as never,(async(args:Record<string,unknown>)=>{
       try{return toolSuccess(await dailyReport(ctx.db,actor,args));}catch(error){return toolError(error);}

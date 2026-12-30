@@ -13,6 +13,7 @@ import { readRuntimeDashboard, type HostMetrics, type RuntimeDashboard } from '.
 import { BACKEND_OWNER_COMMANDS } from '../command-routing.ts';
 import { LIVE_TABLES } from '../live-tables.ts';
 import { accessToken, clearConfigCache, currentSession, loadConfig, refreshSession } from './auth.ts';
+import { timeText } from './local-time.ts';
 import { SessionKeeper } from './session-keeper.ts';
 import type { OwnerBoard } from './types.ts';
 
@@ -376,7 +377,7 @@ export async function readDispatchStallData(): Promise<Record<string, unknown>> 
       }).filter(Number.isFinite);
       const latest = times.length ? Math.max(...times) : NaN;
       if (Number.isFinite(latest) && Date.now() - latest > RUNNER_STALE_MS) {
-        return { stalled: true, reason: 'runner_offline', detail: `最近心跳 ${new Date(latest).toISOString()}`,
+        return { stalled: true, reason: 'runner_offline', detail: `最近心跳 ${timeText(latest)}`,
           since: new Date(latest).toISOString(), at: new Date().toISOString() };
       }
       return row ?? { stalled: false };

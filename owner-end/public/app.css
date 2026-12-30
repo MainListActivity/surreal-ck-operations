@@ -1286,3 +1286,6 @@ button:focus-visible, a.button:focus-visible, .filter-tab:focus-visible, .search
 .dr-pending-list p{font-size:13px;color:var(--text-2);margin:4px 0 0;overflow-wrap:anywhere;white-space:pre-wrap}
 .dr-request-form .hint{margin:0}
 @media(max-width:600px){.dr-pending-list time{margin-left:0}}
+
+.dr-window { overflow-wrap:anywhere;line-height:1.5; }
+.dr-revision-list .dr-window {padding:2px 0 9px;}

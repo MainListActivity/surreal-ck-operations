@@ -3,7 +3,10 @@ export const CALLBACK_PATH='/demo-login';
 const key='sck.design.logged-in';
 export async function beginLogin(origin:string){sessionStorage.setItem(key,'yes');return origin+'/?design-login='+crypto.randomUUID()+'#board';}
 export async function completeLogin(){return {ok:true} as const;}
-export async function accessToken(){return sessionStorage.getItem(key)==='yes'?'local-demo-only':undefined;}
+// Preview authentication is deliberately ephemeral and uses only its own marker.
+export function currentSession(){return sessionStorage.getItem(key)==='yes'?{accessToken:'local-demo-only',expiresAt:Number.MAX_SAFE_INTEGER}:undefined;}
+export function needsRefresh(){return false;}
+export async function accessToken(){return currentSession()?.accessToken;}
 export function clearSession(){sessionStorage.removeItem(key);}
 export const signOutLocal=clearSession;
 export function parseMeFromToken(token:string){

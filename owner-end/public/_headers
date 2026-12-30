@@ -1,3 +1,8 @@
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://o.maplayer.top https://data.maplayer.top wss://data.maplayer.top; img-src 'self' https://*.r2.cloudflarestorage.com/sck/reports/v1/; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+
 # Only content-addressed scene images may be cached immutably.
 
 /people/team-atlas.4e778a21bb0b.webp

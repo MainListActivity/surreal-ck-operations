@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { beginLogin, CALLBACK_PATH, completeLogin, openOwnerTabRelay, signOutLocal, LOGIN_LABEL, LOGIN_HINT } from './auth.ts';
+import { beginLogin, CALLBACK_PATH, completeLogin, openOwnerTabRelay, currentSession, needsRefresh, parseMeFromToken, LOGIN_LABEL, LOGIN_HINT } from './auth.ts';
 import { safeReturnHash } from './safe-return-hash.ts';
 import { logout, onUnauthorized, readMe, type Me } from './api.ts';
 import { Dialog, Loading, NoticeLine, useAction } from './common.tsx';
@@ -196,7 +196,16 @@ function CenterState({ children }: { children: preact.ComponentChildren }) {
 export function App() {
   const relayRef = useRef<ReturnType<typeof openOwnerTabRelay> | null>(null);
   const generation = useRef(0);
-  const [session, setSession] = useState<Session>({ kind: 'loading' });
+  const [session, setSession] = useState<Session>(() => {
+    if (location.pathname !== CALLBACK_PATH) {
+      const cached = currentSession();
+      if (cached && !needsRefresh(cached, Date.now())) {
+        const parsed = parseMeFromToken(cached.accessToken);
+        if (parsed.ok) return { kind: 'in', me: parsed.me };
+      }
+    }
+    return { kind: 'loading' };
+  });
   const [hash, setHash] = useState(() => location.hash);
   /** 未保存的消息原文，按 messageId 保存；切换页面或刷新数据后仍保留。退出登录时清空。 */
   const [drafts, setDrafts] = useState<Drafts>({});
@@ -215,9 +224,9 @@ export function App() {
     setDirtyState(value);
   }, []);
 
-  const check = useCallback(async () => {
+  const check = useCallback(async (quiet = false) => {
     const current = ++generation.current;
-    setSession({ kind: 'loading' });
+    if (!quiet) setSession({ kind: 'loading' });
     try {
       const found = await readMe();
       if (generation.current !== current) return;
@@ -237,7 +246,7 @@ export function App() {
       setPalette(false);
       setSession({ kind: 'out', notice });
     };
-    const relay = openOwnerTabRelay(() => { signOutLocal(); clearView(); });
+    const relay = openOwnerTabRelay(() => { clearView(); });
     relayRef.current = relay;
     onUnauthorized(() => {
       relay.cancel();
@@ -275,10 +284,8 @@ export function App() {
           setSession({ kind: 'out', notice: result.message });
           return;
         }
-      } else {
-        await relay.recover();
       }
-      if (generation.current === mountGeneration) await check();
+      if (generation.current === mountGeneration) await check(location.pathname !== CALLBACK_PATH && Boolean(currentSession() && !needsRefresh(currentSession()!, Date.now())));
     })();
     return () => {
       generation.current++;
@@ -315,8 +322,8 @@ export function App() {
 
   async function signOut() {
     generation.current++;
-    relayRef.current?.signout();
-    await logout();
+    if (relayRef.current) relayRef.current.signout();
+    else await logout();
     resetShared();
     setDrafts({});
     setDirty(false);

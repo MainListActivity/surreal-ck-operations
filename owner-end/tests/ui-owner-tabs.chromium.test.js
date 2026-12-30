@@ -8,20 +8,25 @@ import { jwtVerify, SignJWT } from 'jose';
 const live = process.env.SCK_UI_CHROMIUM === '1' ||
   (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux');
 const root = resolve(import.meta.dir, '..');
+const cspFromHeader = (await Bun.file(resolve(root,'public/_headers')).text()).match(/^  Content-Security-Policy: (.*)$/m)?.[1];
+const probeJs = `window.__loginSeen=false;window.__cspViolations=[];
+window.addEventListener('securitypolicyviolation', e=>window.__cspViolations.push(e.effectiveDirective));
+const check=()=>{if([...document.querySelectorAll("button")].some(x=>x.textContent.includes("用 ma_hono 账号登录")))window.__loginSeen=true};
+new MutationObserver(records=>{check();for(const r of records)for(const n of r.addedNodes)if(n.textContent?.includes("用 ma_hono 账号登录"))window.__loginSeen=true}).observe(document.documentElement,{childList:true,subtree:true,characterData:true});`;
 
-(live ? test : test.skip)('真实 Chromium：冷 PKCE 回跳、独立标签直接读取日报/任务、远端核验、全标签退出', async () => {
+(live ? test : test.skip)('真实 Chromium：冷 PKCE 回跳、关旧标签后持久会话直达、双标签无 WebLocks 静默旋转、全标签退出', async () => {
   const driver = Bun.which('chromedriver');
   if (!driver) throw Error('此验收需要 GitHub Linux 镜像中的 chromedriver');
   const build = Bun.spawn([process.execPath, '--no-env-file', 'scripts/build-ui.ts'], { cwd:root, stdout:'ignore', stderr:'inherit' });
   expect(await build.exited).toBe(0);
   const reportId='report-e2e-2026', taskId='task-e2e-2026', secret=randomBytes(32);
-  let origin, authorizations=0, exchanges=0, meChecks=0;
+  let origin, authorizations=0, exchanges=0, meChecks=0, refreshes=0;
   const challenges=new Map(), projected=[];
   const ok=result=>Response.json({ok:true,result});
-  const granted=new Map();
+  const granted=new Map(), refreshGrants=new Set();
   const srv=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
     const {pathname:p,searchParams:q}=new URL(req.url);
-    if(p==='/api/config')return Response.json({issuer:origin,clientId:'e2e-owner',authorizeUrl:origin+'/fixture/authorize',tokenUrl:origin+'/fixture/token',audience:'fixture-owner'});
+    if(p==='/api/config')return Response.json({issuer:origin+'/fixture',clientId:'e2e-owner',authorizeUrl:origin+'/fixture/authorize',tokenUrl:origin+'/fixture/token',audience:'fixture-owner'});
     if(p==='/fixture/authorize'){
       const c=q.get('code_challenge'),state=q.get('state'),red=q.get('redirect_uri');
       if(!c||!state||red!==origin+'/auth/callback'||q.get('code_challenge_method')!=='S256')return new Response('bad fixture request',{status:400});
@@ -30,12 +35,20 @@ const root = resolve(import.meta.dir, '..');
     }
     if(p==='/fixture/token'){
       const form=new URLSearchParams(await req.text()), code=form.get('code'),c=challenges.get(code);challenges.delete(code);
-      if(!c||form.get('grant_type')!=='authorization_code'||form.get('redirect_uri')!==origin+'/auth/callback'||
-        createHash('sha256').update(form.get('code_verifier')??'').digest('base64url')!==c)return new Response('invalid fixture grant',{status:400});
+      if(form.get('grant_type')==='refresh_token'){
+        const r=form.get('refresh_token');
+        if(!refreshGrants.delete(r))return Response.json({error:'invalid_grant'},{status:400});
+        refreshes++;await Bun.sleep(900);
+      }else{
+        if(!c||form.get('grant_type')!=='authorization_code'||form.get('redirect_uri')!==origin+'/auth/callback'||
+          createHash('sha256').update(form.get('code_verifier')??'').digest('base64url')!==c)return new Response('invalid fixture grant',{status:400});
+        exchanges++;
+      }
       const exp=Math.floor(Date.now()/1000)+600,sub='synthetic-local-owner';
       const access=await new SignJWT({sub,ac:'owner',rl:['Owner']}).setProtectedHeader({alg:'HS256'}).setIssuer(origin).setAudience('fixture-owner').setExpirationTime(exp).sign(secret);
-      granted.set(access,{sub,exp,roles:['Owner']}); exchanges++;
-      return Response.json({access_token:access,token_type:'Bearer',expires_in:600,refresh_token:crypto.randomUUID()});
+      granted.set(access,{sub,exp,roles:['Owner']});
+      const refresh_token=crypto.randomUUID();refreshGrants.add(refresh_token);
+      return Response.json({access_token:access,token_type:'Bearer',expires_in:600,refresh_token});
     }
     if(p==='/api/me'||p==='/api/cmd'){
       const access=(req.headers.get('authorization')??'').replace(/^Bearer /,'');
@@ -50,7 +63,14 @@ const root = resolve(import.meta.dir, '..');
       if(command==='mcp.coordination.audit'&&input.taskId===taskId)return ok({events:[]});
       return new Response('unknown fixture projection',{status:404});
     }
-    if(p==='/'||p==='/auth/callback')return new Response(Bun.file(resolve(root,'public/index.html')));
+    if(p==='/fixture/probe.js')return new Response(probeJs,{headers:{'Content-Type':'application/javascript'}});
+    if(p==='/fixture/blank')return new Response('<!doctype html><title>fixture</title>',{headers:{'Content-Type':'text/html'}});
+    if(p==='/'||p==='/auth/callback'){
+      const html=await Bun.file(resolve(root,'public/index.html')).text();
+      if(!cspFromHeader)throw Error('production CSP header missing');
+      const probe='<script src="/fixture/probe.js"></script>';
+      return new Response(html.replace('</head>',probe+'</head>'),{headers:{'Content-Type':'text/html','Content-Security-Policy':cspFromHeader}});
+    }
     if(/^\/(?:app\.(?:js|css)|chunks\/[a-zA-Z0-9_-]+\.js)$/.test(p))return new Response(Bun.file(resolve(root,'public','.'+p)));
     return new Response('not found',{status:404});
   }});
@@ -88,18 +108,56 @@ const root = resolve(import.meta.dir, '..');
       await wd('POST',sid+'/window',{handle}); await nav(origin+'/'+target);
       return handle;
     };
-    const dailyTab=await newTab(daily); await untilText('合成正文独有标记');
+    // Close the only authenticated tab. A truly independent about:blank tab
+    // remains so WebDriver's browser session itself survives.
+    const {handle:blank}=await wd('POST',sid+'/window/new',{type:'tab'});
+    await wd('POST',sid+'/window',{handle:first});
+    await wd('DELETE',sid+'/window');
+    await wd('POST',sid+'/window',{handle:blank});
+    await nav(origin+'/'+daily); const dailyTab=blank; await untilText('合成正文独有标记');
     expect(await script('return location.hash')).toBe(daily);
-    expect(await script('return Boolean(JSON.parse(sessionStorage.getItem("sck.owner.session")).refreshToken)')).toBe(false);
+    expect(await script('return window.__loginSeen')).toBe(false);
+    expect(await script('return window.__cspViolations')).toEqual([]);
+    expect(await script('return Boolean(JSON.parse(localStorage.getItem("sck.owner.session")).refreshToken)')).toBe(true);
     const task='#coordination-tasks/'+taskId, taskTab=await newTab(task);await untilText(taskId);
     expect(await script('return document.querySelector(".ct-task-id code")?.textContent')).toBe(taskId);
     expect(await script('return location.hash')).toBe(task);
-    expect([authorizations,exchanges,meChecks]).toEqual([1,1,2]);
+    expect(await script('return window.__loginSeen')).toBe(false);
+    expect(await script('return window.__cspViolations')).toEqual([]);
+    expect([authorizations,exchanges,meChecks]).toEqual([1,1,0]);
+    // Expired local access metadata must renew silently, without the login card.
+    // Create two independent tabs, disable WebLocks in those tabs before app
+    // boot, and overlap refresh requests. The fixture delays rotation 900ms,
+    // exceeding the previous 250ms unsafe fallback.
+    const expireTabs=[];
+    for(let i=0;i<2;i++){
+      const {handle}=await wd('POST',sid+'/window/new',{type:'tab'});expireTabs.push(handle);
+      await wd('POST',sid+'/window',{handle});
+      await wd('POST',sid+'/goog/cdp/execute',{cmd:'Page.addScriptToEvaluateOnNewDocument',params:{
+        source:'Object.defineProperty(navigator,"locks",{value:undefined, configurable:true});'
+      }});
+    }
+    // Shut down the two previously authenticated pages before introducing expiry.
+    // Serve a same-origin empty fixture page that has no application code.
+    await wd('POST',sid+'/window',{handle:taskTab});await nav(origin+'/fixture/blank');
+    await wd('POST',sid+'/window',{handle:dailyTab});await nav(origin+'/fixture/blank');
+    await script('const s=JSON.parse(localStorage.getItem("sck.owner.session"));s.expiresAt=Date.now()-1;localStorage.setItem("sck.owner.session",JSON.stringify(s));');
+    await wd('POST',sid+'/window',{handle:expireTabs[0]});await nav(origin+'/'+daily);
+    await wd('POST',sid+'/window',{handle:expireTabs[1]});await nav(origin+'/'+daily);
+    for(const handle of expireTabs){
+      await wd('POST',sid+'/window',{handle});
+      expect(await script('return !navigator.locks && Boolean(indexedDB)')).toBe(true);
+      await untilText('合成正文独有标记');
+      expect(await script('return location.hash')).toBe(daily);
+      expect(await script('return window.__loginSeen')).toBe(false);
+    expect(await script('return window.__cspViolations')).toEqual([]);
+    }
+    expect([authorizations,exchanges,meChecks,refreshes]).toEqual([1,1,0,1]);
     expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
     await script('document.querySelector("button.signout").click()');
-    for(const handle of [taskTab,dailyTab,first]){
+    for(const handle of expireTabs){
       await wd('POST',sid+'/window',{handle});await untilText('用 ma_hono 账号登录');
-      expect(await script('return sessionStorage.getItem("sck.owner.session")===null')).toBe(true);
+      expect(await script('return localStorage.getItem("sck.owner.session")===null && sessionStorage.getItem("sck.owner.session")===null')).toBe(true);
     }
     expect(challenges.size).toBe(0);
   }finally{

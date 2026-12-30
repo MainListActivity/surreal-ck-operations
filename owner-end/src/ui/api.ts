@@ -1,9 +1,9 @@
 import type { RuntimeDashboard } from '../../../src/runtime-dashboard.ts';
 /**
- * 页面与 Worker 的接口。每个请求带 `Authorization: Bearer <accessToken>`，令牌见 auth.ts（内存 + sessionStorage）。
- * 不读写 cookie，不使用 localStorage。
+ * 页面与 Worker 的接口。每个请求带 `Authorization: Bearer <accessToken>`，令牌见 auth.ts（内存 + 同源 localStorage）。
+ * 不读写认证 cookie。
  */
-import { accessToken, clearSession, parseMeFromToken, signOutLocal, type Fetcher } from './auth.ts';
+import { accessToken, clearSession, parseMeFromToken, signOutLocal, currentSession, type Fetcher } from './auth.ts';
 import { errorText } from './model.ts';
 import type { OwnerBoard } from './types.ts';
 import {
@@ -63,7 +63,7 @@ function errorFields(body: Body): { code?: string; message?: string; jobId?: str
 }
 
 /** 把一次 HTTP 响应归类成 ok / pending / error。401 会清空令牌并通知壳层。 */
-export async function outcomeOf<T>(res: Response): Promise<Outcome<T>> {
+export async function outcomeOf<T>(res: Response, usedToken?: string): Promise<Outcome<T>> {
   const body = await readBody(res);
   if (res.status === 202) {
     // 网关约定：pending 时 error.message 是任务号（jobId），之后用 ops.job.get 查询。
@@ -77,8 +77,10 @@ export async function outcomeOf<T>(res: Response): Promise<Outcome<T>> {
   const fields = errorFields(body);
   const code = fields.code ?? CODE_BY_STATUS[res.status] ?? 'unknown';
   if (res.status === 401 || code === 'unauthorized') {
-    clearSession();
-    unauthorizedListener?.();
+    if (usedToken === undefined || currentSession()?.accessToken === usedToken) {
+      clearSession();
+      unauthorizedListener?.();
+    }
   }
   return { kind: 'error', status: res.status, code, message: fields.message ?? '', jobId: fields.jobId };
 }
@@ -93,7 +95,8 @@ const unauthorized = (): Outcome<never> => {
 
 /** 带 Bearer 的请求。没有可用令牌时直接返回 unauthorized。 */
 async function call<T>(path: string, method: 'GET' | 'POST', body?: unknown, fetcher: Fetcher = fetch): Promise<Outcome<T>> {
-  const token = await accessToken(fetcher);
+  let token: string | undefined;
+  try { token = await accessToken(fetcher); } catch { return networkError(); }
   if (!token) return unauthorized();
   const headers: Record<string, string> = { Accept: 'application/json', Authorization: `Bearer ${token}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -103,7 +106,7 @@ async function call<T>(path: string, method: 'GET' | 'POST', body?: unknown, fet
   } catch {
     return networkError();
   }
-  return outcomeOf<T>(res);
+  return outcomeOf<T>(res, token);
 }
 
 /** 执行老板命令：能在页面里执行的直连公司库执行，其余经 /api/cmd 由服务端执行。结果与错误形状两条路径一致。 */
@@ -164,7 +167,7 @@ export async function readMe(): Promise<{ me: Me } | undefined> {
   return undefined;
 }
 
-/** 退出：纯前端，清空内存与 sessionStorage，不调用服务端。 */
+/** 退出本浏览器的同源老板端会话：清除持久会话及旧标签缓存，不调用服务端。 */
 export async function logout(): Promise<void> {
   signOutLocal();
 }
