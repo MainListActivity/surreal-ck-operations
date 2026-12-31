@@ -1,3 +1,4 @@
+import { recommendAffinity } from './dual-team-affinity.ts';
 import { teamNoActiveLeaseSql } from './dual-team-lease.ts';
 /** Stage 1 is roster discovery and exclusive seat membership only. Never spin up a
  * session, invoke a message endpoint, or copy a task, credential or conversation body. */
@@ -13,7 +14,7 @@ import type { DualSeat } from './dual-seats.ts';
 type Input=Record<string,unknown>;
 type Status='ready'|'busy'|'needs_attention'|'offline';
 type Row={sessionId:string;kind:'cloud'|'paseo';projects:string[];scopes:McpScenarioScope[];status:Status;
-  online:boolean|null;pendingCount:number|null;observedAt:string|null;title?:string;provider?:string;model?:string;reasoning?:string};
+  online:boolean|null;pendingCount:number|null;observedAt:string|null;dispatchable?:boolean;title?:string;provider?:string;model?:string;reasoning?:string};
 type Member={sessionId:string;coordinatorId:string;coordinatorSub:string};
 type Snapshot={rows:Row[];members:Member[]};
 const notAllowed=():never=>{throw new CompanyError('forbidden','会话不在当前席位可管理范围');};
@@ -45,7 +46,7 @@ const cloudFenceOk=`($f=NONE OR ($f.state='confirmed' AND $f.subject=$p.sub))`;
 async function snapshot(db:Surreal,tenant:string,subject?:string,scopes?:readonly McpScenarioScope[],projects?:readonly string[],ids?:string[]):Promise<Snapshot>{
   // The database itself drops unrelated registrations, wake configuration, authorization
   // attributes, titles of private Paseo sessions and task bodies before returning this projection.
-  type State={cloud:Input[];paseo:Input[];members:Member[];held:string[];now:number};
+  type State={cloud:Input[];paseo:Input[];members:Member[];held:{sub:string;sessionId?:string}[];now:number};
   const raw=await db.query<unknown[]>(`BEGIN;
     LET $entries=((SELECT VALUE principals FROM ONLY $registry) ?? []).filter(|$p| ${enabledCloudFilter}
       AND ($subject=NONE OR $p.cloudAgent.coordinatorSub=NONE OR $p.cloudAgent.coordinatorSub=$subject)
@@ -61,9 +62,9 @@ async function snapshot(db:Surreal,tenant:string,subject?:string,scopes?:readonl
     }).filter(|$r| $r!=NONE);
     LET $subs=$cloud.map(|$r| $r.sub);
     RETURN {cloud:$cloud,
-      held:(SELECT VALUE lease.sub FROM ${tasks} WHERE kind='dual_task' AND tenantId=$tenant AND state='claimed'
+      held:(SELECT lease.sub AS sub,lease.executorSessionId AS sessionId FROM ${tasks} WHERE kind='dual_task' AND tenantId=$tenant AND state='claimed'
         AND lease.sub IN $subs AND lease.expiresAt>time::unix(time::now())),
-      paseo:IF $include_paseo {(SELECT sessionId,status,online,confirmedActive,observedAt,provider,model,reasoning,(ownerTitle ?? title) AS title,pendingCount,
+      paseo:IF $include_paseo {(SELECT sessionId,executorSub,status,online,confirmedActive,observedAt,provider,model,reasoning,(ownerTitle ?? title) AS title,pendingCount,
         IF $projects=NONE {projects} ELSE {array::intersect(projects,$projects)} AS projects,
         IF $scopes=NONE {scopes} ELSE {array::intersect(scopes,$scopes)} AS scopes FROM ${paseoRange}
         WHERE kind='dual_paseo_roster' AND tenantId=$tenant AND enabled=true AND archived=false AND confirmedActive=true AND registrationRevision>=1 AND type::is_string(runnerId) AND type::is_string(observedAt)
@@ -80,13 +81,20 @@ async function snapshot(db:Surreal,tenant:string,subject?:string,scopes?:readonl
     for(const r of arr){
       if(!legalSessionId(r.sessionId)||!r.sessionId.startsWith(kind+':'))continue;
       if(seen.has(r.sessionId)){badIds.add(r.sessionId);continue;}seen.add(r.sessionId);
-      const ps=cleanList(r.projects,project),ss=cleanList(r.scopes,(x:unknown):x is McpScenarioScope=>typeof x==='string'&&isMcpScenarioScope(x));
+      let ps=cleanList(r.projects,project),ss=cleanList(r.scopes,(x:unknown):x is McpScenarioScope=>typeof x==='string'&&isMcpScenarioScope(x));
+      if(kind==='paseo'&&r.executorSub!==undefined&&r.executorSub!==null){
+        const bound=state.cloud.filter(p=>p.sub===r.executorSub);
+        if(bound.length!==1)continue;
+        ps=shared(ps,cleanList(bound[0]!.projects,project));
+        ss=ss.filter(x=>cleanList(bound[0]!.scopes,(v:unknown):v is McpScenarioScope=>typeof v==='string'&&isMcpScenarioScope(v)).includes(x));
+      }
       if(!ps.length||!ss.length)continue;
       const isCloud=kind==='cloud',at=isoDateTimeOf(r.observedAt)||null;
       const elapsed=at?state.now*1000-Date.parse(at):Infinity;
       const live=r.online===true&&elapsed>=-2000&&elapsed<=freshFor;
-      const status:Status=isCloud?(state.held.includes(String(r.sub))?'busy':'ready'):
-        live&&(r.status==='ready'||r.status==='busy'||r.status==='needs_attention')?r.status:'offline';
+      const active=state.held.some(h=>h.sessionId===r.sessionId||(!h.sessionId&&isCloud&&h.sub===r.sub));
+      const status:Status=isCloud?(active?'busy':'ready'):
+        live&&(r.status==='ready'||r.status==='busy'||r.status==='needs_attention')?(active&&r.status==='ready'?'busy':r.status):'offline';
       const fields:Record<string,string>={};for(const k of ['title','provider','model','reasoning']){
         const s=cleanText(r[k]);if(s)fields[k]=s;
       }
@@ -94,7 +102,7 @@ async function snapshot(db:Surreal,tenant:string,subject?:string,scopes?:readonl
       // is connected. Do not manufacture a provider, heartbeat or online timestamp.
       rows.push({kind,sessionId:r.sessionId,projects:ps,scopes:ss,status,
         online:isCloud?null:live&&status!=='offline',observedAt:isCloud?null:at,
-        pendingCount:!isCloud&&Number.isSafeInteger(r.pendingCount)&&Number(r.pendingCount)>=0?Number(r.pendingCount):null,...fields});
+        pendingCount:!isCloud&&Number.isSafeInteger(r.pendingCount)&&Number(r.pendingCount)>=0?Number(r.pendingCount):null,dispatchable:isCloud||typeof r.executorSub==='string',...fields});
     }
   }
   return {rows:rows.filter(r=>!badIds.has(r.sessionId)).sort((a,b)=>a.sessionId.localeCompare(b.sessionId)),members:state.members};
@@ -129,10 +137,11 @@ export async function teamSummaries(db:Surreal,seats:DualSeat[]):Promise<Summary
   }
   return seats.map(s=>out.get(s)!);
 }
-export async function readCoordinationTeam(db:Surreal,s:DualSeat,action:'discover'|'inspect'){
+export async function readCoordinationTeam(db:Surreal,s:DualSeat,action:'discover'|'inspect'|'recommend',args:Record<string,unknown>={}){
   if(s.coordinatorId==='default')return bad();
   const data=await snapshot(db,s.tenantId,s.coordinatorSub,[s.scope],s.projects,[s.coordinatorId]);
-  return {action,coordinatorId:s.coordinatorId,sessions:visible(s,data,action==='inspect')};
+  const rows=visible(s,data,action!=='discover');
+  return {action,coordinatorId:s.coordinatorId,sessions:action==='recommend'?await recommendAffinity(db,s,rows.filter(r=>r.dispatchable===true),args):rows};
 }
 // Invoked from the existing guarded seat close/rebind transaction. An add/remove
 // fences the seat row; rebind moves all members along with tasks, or nothing at all.
@@ -163,10 +172,18 @@ export async function changeCoordinationTeam(db:Surreal,s:DualSeat,op:'add'|'rem
       AND $g.enabled=true AND $g.subject=$p.sub AND array::len(array::intersect($projects,$g.projects))>0 AND ${cloudFenceOk}) {THROW 'team denied'};
     UPDATE ONLY $eg SET dualFence=(dualFence ?? 0)+1 RETURN NONE;
   `:`
-    LET $p=SELECT kind,enabled,archived,confirmedActive,tenantId,sessionId,runnerId,projects,scopes,observedAt,registrationRevision FROM ONLY $native;
+    LET $p=SELECT kind,enabled,archived,confirmedActive,tenantId,sessionId,runnerId,executorSub,projects,scopes,observedAt,registrationRevision FROM ONLY $native;
     IF $p.kind!='dual_paseo_roster' OR $p.tenantId!=$tenant OR $p.sessionId!=$session_id OR $p.enabled!=true
       OR $p.confirmedActive!=true OR $p.archived!=false OR type::is_string($p.runnerId)=false OR type::is_string($p.observedAt)=false OR ($p.registrationRevision ?? 0)<1 OR $scope NOT IN $p.scopes OR array::len(array::intersect($projects,$p.projects))=0 {THROW 'team denied'};
-    LET $executor_sub=NONE; LET $runner_id=$p.runnerId;
+    LET $executor_sub=$p.executorSub; LET $runner_id=$p.runnerId;
+    IF $executor_sub!=NONE {
+      LET $sub_principals=((SELECT VALUE principals FROM ONLY $registration) ?? []).filter(|$q| $q.sub=$executor_sub AND $q.enabled=true AND $q.cloudAgent.identity='executor' AND $q.cloudAgent.tenantId=$tenant AND $scope IN ($q.cloudAgent.allowedScopes ?? [$q.cloudAgent.scope]) AND ($q.cloudAgent.coordinatorSub=NONE OR $q.cloudAgent.coordinatorSub=$subject));
+      LET $eg=type::record('company_meta','coordination:grant:'+$executor_sub);
+      LET $g=SELECT subject,enabled,projects FROM ONLY $eg;
+      LET $f=SELECT state,subject FROM ONLY type::record('company_meta','mcp_agent_revoke:sub:'+$executor_sub);
+      IF array::len($sub_principals)!=1 OR $g.enabled!=true OR $g.subject!=$executor_sub OR array::len(array::intersect(array::intersect($projects,$g.projects),$p.projects))=0 OR ($f!=NONE AND ($f.state!='confirmed' OR $f.subject!=$executor_sub)) {THROW 'team denied'};
+      UPDATE ONLY $eg SET dualFence=(dualFence ?? 0)+1 RETURN NONE;
+    };
     UPDATE ONLY $native SET teamFence=(teamFence ?? 0)+1 RETURN NONE;
   `;
   const sql=`BEGIN; ${guardSql}

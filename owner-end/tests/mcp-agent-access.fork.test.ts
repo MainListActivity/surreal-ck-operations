@@ -1,3 +1,4 @@
+import {legacyOwnerTask} from './fixtures/legacy-owner-task.ts';
 /** Real fork + real HTTP /api/cmd + actual sck owner CLI. IdP is a synthetic protocol fixture, not production. */
 import {afterAll,beforeAll,expect,test} from 'bun:test';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
@@ -246,6 +247,7 @@ run('owner CLI and cloud update live scenes, explicit delegation and executor ma
  expect(await rpcList(aliasAuth,'/api/mcp/product-ops')).not.toContain('repo_access');
  expect((await rpc(managedAuth,'tools/list',{},'/api/mcp/product-ops')).status).toBe(401);
  const task=(await cloud('mcp.coordination.open',{coordinatorSub:dualSub,project:'prod',title:'permission fixture',message:'synthetic owner task',requestKey:'permission-fixture-task-001'})).body.result;
+ await legacyOwnerTask(db.db,task.taskId);
  const dispatched=ok(await rpc(coordAuth,'tools/call',{name:'coordination_dispatch',arguments:{coordinatorId:task.coordinatorId,taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'synthetic permission fixture',requestKey:'permission-fixture-dispatch',executorSub:managedSub,lane:'lane-a'}}));
  // Race a genuine HTTP claim against an owner session revoke. Either
  // order is legal, but after the revoke wins no old lease or session is usable.

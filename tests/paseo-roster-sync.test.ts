@@ -40,7 +40,11 @@ test('真实 inspect 结构投影：只看受信 ID、非归档、已知状态�
     expect(JSON.stringify(observed)).not.toContain('private');
     expect(rosterProjection(id,{...base,PendingPermissions:[]})).toMatchObject({status:'ready',online:true});
     expect(rosterProjection(id,{...base,Status:'running',PendingPermissions:[]})).toMatchObject({status:'busy',online:true});
-    for (const fields of [{Status:'closed'},{Status:'unexpected'},{PendingPermissions:'unknown'}]) {
+    // A nonarchived exact-ID closed session is an existing target, not a new launch.
+    expect(rosterProjection(id,{...base,Status:'closed',PendingPermissions:[]})).toMatchObject({status:'ready',online:true,pendingCount:0});
+    expect(rosterProjection(id,{...base,Status:'closed',PendingPermissions:[{message:'private'}]})).toMatchObject({status:'needs_attention',online:true,pendingCount:1});
+    expect(rosterProjection(id,{...base,Status:'closed',Archived:true})).toEqual({...offline,archived:true});
+    for (const fields of [{Status:'unexpected'},{PendingPermissions:'unknown'}]) {
       expect(rosterProjection(id,{...base,...fields})).toEqual(offline);
     }
     for (const fields of [{Archived:true},{Archived:'false'},{ArchivedAt:new Date().toISOString()},{Id:'someone-else'}]){

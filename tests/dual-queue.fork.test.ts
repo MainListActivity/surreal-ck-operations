@@ -1,4 +1,5 @@
-import { coordinationSeat } from '../src/dual-seats.ts';
+import { ownerSessionRoster, registeredPaseoSessions, observePaseoSession } from '../src/dual-roster.ts';
+import { coordinationSeat,coordinationTeam } from '../src/dual-seats.ts';
 /**
  * Phase one: exercise the actual company SurrealDB fork, including independent connections.
  * Nothing connects to production; all identities, projects, messages and lease proofs are synthetic.
@@ -68,8 +69,19 @@ afterAll(async()=>{
 
 const key=()=>crypto.randomUUID();
 const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,who.identity==='coordinator'?{coordinatorId:'caller-fixture',...args}:args) as Promise<any>;
+// These regression cases exercise tasks already stored by .185. Use actual owner creation then
+// remove only the new marker in the isolated fixture; a separate test below proves new owner
+// tasks cannot dispatch without teams. This does not remove any authorization fences.
+const legacyOwnerOpen:typeof ownerOpen=async(...args)=>{
+ const result=await ownerOpen(...args) as any;
+ const ref=new RecordId('company_meta','dual:task:'+result.taskId);
+ const row=await args[0].select<any>(ref);
+ expect(row).toMatchObject({state:'open',version:1,teamBindingRequired:true});
+ await args[0].query('UPDATE ONLY $ref UNSET teamBindingRequired;',{ref});
+ return result;
+};
 const open=async(who:DualActor, project:string, title:string)=>{
- const result=await ownerOpen(db,{coordinatorSub:who.sub,coordinatorId:'caller-fixture',project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
+ const result=await legacyOwnerOpen(db,{coordinatorSub:who.sub,coordinatorId:'caller-fixture',project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
  expect(result.state).toBe('open');expect(result.version).toBe(1);return result;
 };
 const command=(who:DualActor,taskId:string,version:number,action:string,message:string,extra:Record<string,unknown>={})=>
@@ -189,35 +201,43 @@ run('独立连接模拟真实租约过期后再领取，早先持有者和旧代
  expect(JSON.stringify(await audit({taskId:t.taskId}))).toContain('合成新代次报告');
 },60000);
 
-run('同主体的两个会话独立：单会话回收只释放目标，全主体回收释放剩余会话',async()=>{
+run('同主体两个老板登记逻辑会话独立：默认云会话与 Paseo、单 OAuth 会话回收与全主体回收',async()=>{
+ const tenant='fixture-company',native='paseo:'+crypto.randomUUID(),cloud='cloud:'+a.sub;
+ const owner={kind:'owner',sub:'fixture-owner',tenantId:tenant};
+ await ownerSessionRoster(db,'mcp.session_roster.register',{sessionId:native,runnerId:'fixture-runner',executorSub:a.sub,projects:['alpha'],scopes:[scope],enabled:true},owner,async()=>[]);
+ const [registered]=await registeredPaseoSessions(db,'fixture-runner');
+ expect(registered?.sessionId).toBe(native);
+ await observePaseoSession(db,'fixture-runner',registered!,{status:'ready',online:true,archived:false,pendingCount:0});
+ const team=(action:'add'|'remove',sessionId:string)=>coordinationTeam(db,c1,{action,coordinatorId:'caller-fixture',sessionId});
+ await team('add',cloud);await team('add',native);
  const t1=await open(c1,'alpha','session-target-one');
  const t2=await open(c1,'alpha','session-target-two');
- await command(c1,t1.taskId,t1.version,'dispatch','第一会话待处理',{executorSub:a.sub,lane:'red'});
+ await command(c1,t1.taskId,t1.version,'dispatch','第一会话待处理',{executorSub:a.sub,executorSessionId:cloud,lane:'red'});
  const firstLease=await claim(a,t1.taskId);
- await command(c1,t2.taskId,t2.version,'dispatch','同主体另一个会话待处理',{executorSub:a.sub,lane:'red'});
+ await command(c1,t2.taskId,t2.version,'dispatch','同主体另一个会话待处理',{executorSub:a.sub,executorSessionId:native,lane:'red'});
  const sibling={...a,sessionId:a.sessionId+'-sibling'};
- const siblingLease=await claim(sibling,t2.taskId);
+ const siblingResult=await call(sibling,'work_next',{claim:true,executorSessionId:native});
+ expect(siblingResult.status).toBe('claimed');expect(siblingResult.next.taskId).toBe(t2.taskId);
+ const siblingLease=siblingResult.next;
+ expect(firstLease.executorSessionId).toBe(cloud);expect(siblingLease.executorSessionId).toBe(native);
+ expect((await next(sibling,true)).status).toBe('busy'); // same subject but not another cloud execution slot
  await releaseDualLeases(db,{kind:'session',id:a.sessionId,sub:a.sub});
  await expect(submit(a,firstLease,'合成指定会话已回收，不可交卷')).rejects.toThrow();
- const kept=await next(sibling,true);
- expect(kept.next.taskId).toBe(t2.taskId);
- expect(kept.next.leaseId).toBe(siblingLease.leaseId);
+ const kept=await call(sibling,'work_next',{claim:true,executorSessionId:native});
+ expect(kept.next.taskId).toBe(t2.taskId);expect(kept.next.leaseId).toBe(siblingLease.leaseId);
  await releaseDualLeases(db,{kind:'sub',id:a.sub,sub:a.sub});
  await expect(submit(sibling,siblingLease,'合成全主体回收，其他会话租约不可交卷')).rejects.toThrow();
  const fresh={...a,sessionId:a.sessionId+'-fresh'};
- // Claim order is not an acceptance condition; each actual assignment must get a new lease.
  const claimed=await next(fresh,true);
- const original={[t1.taskId]:firstLease.leaseId,[t2.taskId]:siblingLease.leaseId};
- expect(claimed.status).toBe('claimed');
- expect(claimed.next.leaseId).not.toBe(original[claimed.next.taskId]);
+ expect(claimed.status).toBe('claimed');expect(claimed.next.taskId).toBe(t1.taskId);expect(claimed.next.leaseId).not.toBe(firstLease.leaseId);
  const firstReport=await submit(fresh,claimed.next,'合成回收后激活新会话，完成一条报告。');
  await command(c1,claimed.next.taskId,firstReport.version,'accept','合成一条报告通过',{reportId:firstReport.reportId});
- const remaining=await next(fresh,true);
- expect(remaining.status).toBe('claimed');
- expect(remaining.next.taskId).not.toBe(claimed.next.taskId);
- expect(remaining.next.leaseId).not.toBe(original[remaining.next.taskId]);
+ const remaining=await call(fresh,'work_next',{claim:true,executorSessionId:native});
+ expect(remaining.status).toBe('claimed');expect(remaining.next.taskId).toBe(t2.taskId);expect(remaining.next.leaseId).not.toBe(siblingLease.leaseId);
  const m=await submit(fresh,remaining.next,'合成回收后激活新会话，完成剩余报告。');
  await command(c1,remaining.next.taskId,m.version,'accept','合成剩余报告通过',{reportId:m.reportId});
+ await team('remove',cloud);await team('remove',native);
+ await ownerSessionRoster(db,'mcp.session_roster.register',{sessionId:native,enabled:false},owner,async()=>[]);
 },60000);
 
 run('到期周期回收不依赖后续领取；连续清扫只产生一个过期事件',async()=>{
@@ -279,7 +299,7 @@ run('多场景执行者只认领当前场景；owner open 与定向派工均写�
    await set(expanded);
    await coordinationSeat(db,altCoord,{action:'open',scope:altCoord.scope,projects:altCoord.projects,coordinatorId:'alternate-fixture',requestKey:'second-scene'});
    const beforeOpen=Number((await grant(c3.sub))?.dualFence??0);
-   const t=await ownerOpen(db,{coordinatorSub:c3.sub,coordinatorId:'alternate-fixture',project:'beta',scope:'product.ops',title:'multi scene',message:'isolated scene',requestKey:key()},'fixture-owner') as any;
+   const t=await legacyOwnerOpen(db,{coordinatorSub:c3.sub,coordinatorId:'alternate-fixture',project:'beta',scope:'product.ops',title:'multi scene',message:'isolated scene',requestKey:key()},'fixture-owner') as any;
    expect((await grant(c3.sub))?.dualFence).toBe(beforeOpen+1);
    const beforeTarget=Number((await grant(g.sub))?.dualFence??0);
    await command(altCoord,t.taskId,t.version,'dispatch','fixture-only alt scene',{coordinatorId:'alternate-fixture',executorSub:g.sub,lane:'blue'});
@@ -331,4 +351,41 @@ run('自然续租与会话撤销竞争后必须释放，旧代次永远不能写
   const report=await submit(fresh,newLease,'合成竞态验收报告；撤销后仅新会话有权交卷。');
   await command(c1,t.taskId,report.version,'accept','合成竞态验收通过',{reportId:report.reportId});
  }finally{await db.delete(fence);}
+},60000);
+
+run('Stage2：新老板工单首派强绑定、团队快照团外拒绝、成员迁移不泄露与实际亲和度',async()=>{
+ const A='cloud:'+a.sub,B='cloud:'+b.sub,tenant='fixture-company';
+ const team=(who:DualActor,action:string,sessionId?:string)=>coordinationTeam(db,who,{action,coordinatorId:'caller-fixture',...(sessionId?{sessionId}:{})});
+ const fresh=await ownerOpen(db,{coordinatorSub:c1.sub,coordinatorId:'caller-fixture',project:'alpha',title:'新的老板任务',message:'真实合成派工团队校验',requestKey:key()},'fixture-owner') as any;
+ const ref=new RecordId('company_meta','dual:task:'+fresh.taskId);
+ expect(await db.select<any>(ref)).toMatchObject({teamBindingRequired:true,state:'open',version:1});
+ await expect(command(c1,fresh.taskId,1,'dispatch','默认团队空的任务')).rejects.toMatchObject({code:'forbidden'});
+ await expect(command(c1,fresh.taskId,1,'dispatch','团外目标',{executorSessionId:A})).rejects.toMatchObject({code:'forbidden'});
+ await expect(call(c1,'coordination_create',{project:'alpha',title:'团外不得加入',message:'非成员',participantSessions:[A],requestKey:key()})).rejects.toMatchObject({code:'forbidden'});
+ expect(await db.select<any>(ref)).toMatchObject({state:'open',version:1});
+ await team(c1,'add',A);await team(c1,'add',B);
+ const subset=await call(c1,'coordination_create',{project:'alpha',title:'严格子集任务',message:'共享工作台',participantSessions:[A],requestKey:key()});
+ expect(subset.participantSessions).toEqual([A]);
+ await expect(command(c1,subset.taskId,subset.version,'dispatch','本席成员不在该任务快照',{executorSessionId:B})).rejects.toMatchObject({code:'forbidden'});
+ const set=await command(c1,fresh.taskId,1,'dispatch','排队中的项目任务，不泄露任务正文 canary-185-stage2',{modules:['src/runner'],taskType:'bugfix'});
+ expect(set.participantSessions).toEqual([A,B].sort());
+ await team(c1,'remove',B);await team(c2,'add',B);
+ expect((await next(b,true)).status).toBe('idle');
+ const lease=await claim(a,fresh.taskId);expect(lease.executorSessionId).toBe(A);
+ const report=await call(a,'task_submit',{taskId:lease.taskId,leaseId:lease.leaseId,reportMarkdown:'合成可核验测试报告',touchedModules:['src/runner/native.ts'],requestKey:key()});
+ const reworked=await command(c1,fresh.taskId,report.version,'rework','补一处测试说明',{reportId:report.reportId,modules:['src/runner'],taskType:'bugfix'});
+ expect(reworked.executorSessionId).toBe(A);
+ const retry=await claim(a,fresh.taskId);
+ const final=await submit(a,retry,'合成返工通过报告');
+ await command(c1,fresh.taskId,final.version,'accept','合成任务验收通过',{reportId:final.reportId});
+ const stored=(await db.select<any>(ref))!;expect(stored.affinity).toMatchObject({reworkCount:1,modules:['src/runner'],touchedModules:['src/runner/native.ts']});
+ expect(stored.affinity.startedAt).toBeTruthy();expect(stored.affinity.completedAt).toBeTruthy();
+ expect(JSON.stringify(stored.affinity)).not.toContain('canary-185-stage2');
+ const recommended=await coordinationTeam(db,c1,{action:'recommend',coordinatorId:'caller-fixture',project:'alpha',modules:['src/runner'],taskType:'bugfix'});
+ expect(recommended.sessions).toHaveLength(1);expect((recommended.sessions as any[])[0].sessionId).toBe(A);
+ expect(JSON.stringify(recommended)).not.toContain('canary-185-stage2');
+ const dispatch=await command(c1,subset.taskId,subset.version,'dispatch','严格子集接着验证',{executorSessionId:A});
+ expect(dispatch.executorSessionId).toBe(A);const last=await claim(a,subset.taskId);const submitted=await submit(a,last,'验收子集任务完成');
+ await command(c1,subset.taskId,submitted.version,'accept','子集完成',{reportId:submitted.reportId});
+ await team(c1,'remove',A);await team(c2,'remove',B);
 },60000);

@@ -14,12 +14,12 @@ const DEFAULT_TTL=3600_000,MAX_TTL=86400_000,ROTATION_GRACE_MS=300_000;
 type Obj=Record<string,unknown>;
 type Filter={project:string;lane?:string};
 type EventData={taskId:string;version:number;project:string;eventKind:string;lane?:string;at:string};
-type EventRow={key:string;seq:number;at:string;scope:McpScenarioScope;coordinatorSub:string;recipient?:string;data:EventData};
+type EventRow={key:string;seq:number;at:string;scope:McpScenarioScope;coordinatorSub:string;recipient?:string;recipientSessions?:string[];data:EventData};
 type Journal={seq:number;entries:EventRow[];cursorKey?:string};
 type PendingMessage={seq:number;id:string;cursor:string;attempts:number;firstAt:number;lastAttemptAt?:number};
 type Sub={profile:'final'|'draft';id:string;sub:string;sid:string;tenant:string;scope:McpScenarioScope;filter:Filter;sealed:string;verifiedUntil:number;previous?:{sealed:string;expiresAt:number};expiresAt:number;bornAt:number;revision:string;authority:string;watermark:number;abandoned?:number[];pendingDelivery?:PendingMessage;pendingGap?:PendingMessage;inFlight?:{id:string;until:number}};
 type Subs={rev?:string;items:Sub[]};
-type Live={tenant:string;projects:string[];lanes:string[];coordinatorSub?:string;fenceAt:number;now:number;authority:string};
+type Live={logicalSession:string;tenant:string;projects:string[];lanes:string[];coordinatorSub?:string;fenceAt:number;now:number;authority:string};
 export interface EventHost{
  seal(url:string,secret:string,binding:string):string;
  open(ciphertext:string,binding:string):{url:string;secret:string};
@@ -53,7 +53,7 @@ export const eventAppendSql=`
    LET $event_old=SELECT * FROM ONLY $event_log;
    LET $event_seq=($event_old.seq ?? 0)+1;
    LET $event_row={key:$entry.eventKey,seq:$event_seq,at:<string>time::now(),scope:$entry.scope,
-     coordinatorSub:$entry.coordinatorSub,recipient:$entry.recipientSub,
+     coordinatorSub:$entry.coordinatorSub,recipient:$entry.recipientSub,recipientSessions:$entry.recipientSessions,
      data:{taskId:$entry.taskId,version:$entry.version,project:$entry.project,eventKind:$entry.action,lane:$entry.lane,at:<string>time::now()}};
    LET $event_items=array::append(($event_old.entries ?? []),$event_row);
    LET $event_offset=math::max([0,array::len($event_items)-${EVENT_CAP}]);
@@ -71,7 +71,7 @@ async function live(db:Surreal,a:Pick<DualActor,'sub'|'sessionId'|'scope'|'tenan
     sid||sf&&(sf.state!=='confirmed'||sf.subject!==a.sub||!Number.isFinite(fenceAt)||(bornAt!==undefined&&fenceAt>=bornAt)))return fail('forbidden');
  const authority=sha256Hex(JSON.stringify([p.updated_at??null,String(g.issuedAt??''),g.eventsAuthorityEpoch??null,g.permissionRevision??null,sf?.attempt??null,c.identity,c.coordinatorSub??null,
    [...(c.lanes??[])].sort(),[...cloudAgentScopes(c).allowedScopes].sort(),[...g.projects].sort(),g.enabled]));
- return {tenant:c.tenantId,projects:g.projects as string[],lanes:c.lanes??[],coordinatorSub:c.coordinatorSub,fenceAt,now,authority};
+ return {logicalSession:'cloud:'+c.identityKey,tenant:c.tenantId,projects:g.projects as string[],lanes:c.lanes??[],coordinatorSub:c.coordinatorSub,fenceAt,now,authority};
 }
 async function scoped(db:Surreal,a:DualActor,args:unknown):Promise<{f:Filter;l:Live}>{
  if(a.identity!=='executor')return fail('forbidden');
@@ -83,7 +83,7 @@ async function scoped(db:Surreal,a:DualActor,args:unknown):Promise<{f:Filter;l:L
 function matches(e:EventRow,s:{sub:string;scope:McpScenarioScope;filter:Filter},l:Live){
  return e.scope===s.scope&&e.data.project===s.filter.project&&l.projects.includes(e.data.project)&&
    (!s.filter.lane||e.data.lane===s.filter.lane)&&(!e.data.lane||l.lanes.includes(e.data.lane))&&
-   (!e.recipient||e.recipient===s.sub)&&(!l.coordinatorSub||e.coordinatorSub===l.coordinatorSub);
+   (!e.recipient||e.recipient===s.sub)&&(e.recipientSessions===undefined||e.recipientSessions.includes(l.logicalSession))&&(!l.coordinatorSub||e.coordinatorSub===l.coordinatorSub);
 }
 const cursorContext=(a:{sub:string;scope:McpScenarioScope},tenant:string,f:Filter)=>JSON.stringify([tenant,a.sub,a.scope,f.project,f.lane??null]);
 const b64url=(raw:Uint8Array)=>btoa(String.fromCharCode(...raw)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');

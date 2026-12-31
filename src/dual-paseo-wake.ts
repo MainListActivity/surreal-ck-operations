@@ -1,0 +1,132 @@
+/** Explicit existing-session wake. Only a committed queued task can generate a bounded native job.
+ * No transport configuration, arbitrary prompt, host path, or user-supplied CLI arguments enter this channel. */
+import { RecordId,type Surreal } from 'surrealdb';
+import { coordinationRecord } from './coordination.ts';
+import { dualSeatRecord } from './dual-seats.ts';
+import { paseoRosterRef } from './dual-roster.ts';
+import { mcpAgentSessionAllowed } from './mcp-agent-access.ts';
+import { mcpPrincipalsOf } from './mcp-principals.ts';
+import { cloudAgentScopes,isMcpScenarioScope,type McpScenarioScope } from './mcp-scopes.ts';
+import { sha256Hex } from './sha256.ts';
+export const PASEO_WAKE_JOB='mcp.paseo_wake.run';
+type Row=Record<string,unknown>;
+export type PaseoWakeInput={taskId:string;version:number;project:string;executorSessionId:string;subject:string;sessionId:string;tenantId:string;scope:McpScenarioScope;coordinatorId:string;executorSub:string;tokenExp?:number};
+export type PaseoWakeStatus='sent'|'busy'|'needs_attention'|'archived'|'forbidden'|'offline'|'failed'|'pending';
+export type PaseoWakeResult={status:PaseoWakeStatus;jobId?:string};
+export interface PaseoWakePorts {
+ inspect(id:string):Promise<{status:'ready'|'busy'|'needs_attention'|'offline';online:boolean;archived?:boolean;pendingCount?:number}>;
+ send(id:string,prompt:string):Promise<void>;
+}
+const id=/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,254}$/;
+const paseoid=/^paseo:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const project=/^[a-z][a-z0-9_-]{0,40}$/;
+const is=(x:unknown,re:RegExp):x is string=>typeof x==='string'&&re.test(x);
+const has=(x:unknown,v:string)=>Array.isArray(x)&&x.includes(v);
+const statuses=new Set(['sent','busy','needs_attention','archived','forbidden','offline','failed','pending']);
+const digest=(x:unknown)=>sha256Hex(JSON.stringify(x));
+const ref=(kind:string,k:string)=>new RecordId('company_meta',kind+k);
+const result=(status:PaseoWakeStatus,jobId?:string):PaseoWakeResult=>({status,...(jobId?{jobId}:{})});
+function parse(x:unknown):PaseoWakeInput|undefined{
+ if(!x||typeof x!=='object'||Array.isArray(x))return;
+ const r=x as PaseoWakeInput;
+ if(Object.keys(r).some(k=>!['taskId','version','project','executorSessionId','subject','sessionId','tenantId','scope','coordinatorId','executorSub','tokenExp'].includes(k))||
+  !is(r.taskId,uuid)||!Number.isSafeInteger(r.version)||r.version<1||!is(r.project,project)||!is(r.executorSessionId,paseoid)||
+  ![r.subject,r.sessionId,r.tenantId,r.coordinatorId,r.executorSub].every(v=>is(v,id))||!isMcpScenarioScope(r.scope)||r.coordinatorId==='default'||
+  !Number.isSafeInteger(r.tokenExp)||r.tokenExp!<=0)return;
+ return r;
+}
+const jobIdOf=(r:PaseoWakeInput)=>'paseo-wake-'+digest([r.tenantId,r.taskId,r.version]);
+type Check={runnerId:string;revision:number;remainingMs:number};
+async function check(db:Surreal,r:PaseoWakeInput,created?:number):Promise<Check|undefined>{
+ const time=performance.now();
+ const [roster,member,seat,t,ps,cg,eg,live,cf,ef,[stamp]]=await Promise.all([
+  db.select<Row>(paseoRosterRef(r.tenantId,r.executorSessionId)),
+  db.select<Row>(ref('dual:team:',digest([r.tenantId,r.executorSessionId]))),
+  db.select<Row>(dualSeatRecord(r.tenantId,r.subject,r.coordinatorId)),
+  db.select<Row>(ref('dual:task:',r.taskId)),mcpPrincipalsOf(db),
+  db.select<Row>(coordinationRecord('grant',r.subject)),db.select<Row>(coordinationRecord('grant',r.executorSub)),
+  mcpAgentSessionAllowed(db,r.subject,r.sessionId),
+  db.select<Row>(ref('mcp_agent_revoke:sub:',r.subject)),db.select<Row>(ref('mcp_agent_revoke:sub:',r.executorSub)),
+  db.query<[string]>('RETURN <string>time::now();')
+ ]);
+ const now=Date.parse(stamp),deadline=Math.min(r.tokenExp!*1000,created===undefined?now+20000:created+20000);
+ if(!Number.isFinite(now)||deadline-now<=Math.ceil(performance.now()-time)||!live)return;
+ const c=ps.find(p=>p.sub===r.subject),e=ps.find(p=>p.sub===r.executorSub),ca=c?.cloudAgent,ea=e?.cloudAgent;
+ const blocked=(f:Row|undefined,sub:string)=>!!f&&(f.subject!==sub||f.state!=='confirmed'||(created!==undefined&&(!Number.isFinite(Date.parse(String(f.updatedAt)))||Date.parse(String(f.updatedAt))>=created)));
+ if(blocked(cf,r.subject)||blocked(ef,r.executorSub)||!c?.enabled||!e?.enabled||ca?.identity!=='coordinator'||ea?.identity!=='executor'||
+  ca.tenantId!==r.tenantId||ea.tenantId!==r.tenantId||!cloudAgentScopes(ca).allowedScopes.includes(r.scope)||!cloudAgentScopes(ea).allowedScopes.includes(r.scope)||
+  (ea.coordinatorSub&&ea.coordinatorSub!==r.subject)||(t?.lane&&!has(ea.lanes,String(t.lane)))||
+  cg?.enabled!==true||cg.subject!==r.subject||!has(cg.projects,r.project)||eg?.enabled!==true||eg.subject!==r.executorSub||!has(eg.projects,r.project))return;
+ if(!roster||roster.kind!=='dual_paseo_roster'||roster.tenantId!==r.tenantId||roster.sessionId!==r.executorSessionId||
+  roster.enabled!==true||roster.confirmedActive!==true||roster.archived!==false||roster.executorSub!==r.executorSub||
+  !is(roster.runnerId,/^[A-Za-z0-9_-]{1,100}$/)||!Number.isSafeInteger(roster.registrationRevision)||
+  !has(roster.projects,r.project)||!has(roster.scopes,r.scope)||
+  member?.kind!=='dual_team_member'||member.tenantId!==r.tenantId||member.sessionId!==r.executorSessionId||member.coordinatorSub!==r.subject||member.coordinatorId!==r.coordinatorId||member.executorSub!==r.executorSub||member.runnerId!==roster.runnerId||
+  seat?.kind!=='dual_seat'||seat.state!=='active'||seat.tenantId!==r.tenantId||seat.coordinatorSub!==r.subject||seat.coordinatorId!==r.coordinatorId||seat.scope!==r.scope||!has(seat.projects,r.project)||
+  t?.kind!=='dual_task'||t.tenantId!==r.tenantId||t.scope!==r.scope||t.project!==r.project||t.taskId!==r.taskId||t.version!==r.version||
+  t.state!=='queued'||t.coordinatorSub!==r.subject||t.coordinatorId!==r.coordinatorId||t.target!==r.executorSub||
+  t.executorSessionId!==r.executorSessionId||(t.participantSessions!==undefined&&!has(t.participantSessions,r.executorSessionId))||t.lease!=null)return;
+ return {runnerId:roster.runnerId,revision:Number(roster.registrationRevision),remainingMs:Math.max(0,deadline-now-Math.ceil(performance.now()-time))};
+}
+/** Same business version can enqueue at most one job. No existing wake transport is widened. */
+export async function queuePaseoWake(db:Surreal,raw:PaseoWakeInput,waitMs=6000):Promise<PaseoWakeResult>{
+ const r=parse(raw);if(!r)return result('forbidden');
+ // The business mutation is already committed. Limit optional DB work too, including
+ // a stalled initial authority read; after timeout do not initiate a late CREATE.
+ let stopped=false;let timer:ReturnType<typeof setTimeout>|undefined;
+ try{return await Promise.race([enqueuePaseoWake(db,r,waitMs,()=>stopped),
+   new Promise<PaseoWakeResult>(resolve=>{timer=setTimeout(()=>{stopped=true;resolve(result('pending',jobIdOf(r)));},8000);})]);}
+ finally{stopped=true;clearTimeout(timer);}
+}
+async function enqueuePaseoWake(db:Surreal,r:PaseoWakeInput,waitMs:number,stopped:()=>boolean):Promise<PaseoWakeResult>{
+ const jobId=jobIdOf(r),job=new RecordId('ops_job',jobId);
+ try{
+  const allow=await check(db,r);if(!allow)return result('forbidden',jobId);if(stopped())return result('pending',jobId);
+  const input=JSON.stringify({...r,runnerId:allow.runnerId,registrationRevision:allow.revision});
+  try{await db.query("CREATE ONLY $job CONTENT {command:$command,input:$input,actor_kind:'agent',actor:$actor,state:'queued',created_at:time::now()} RETURN NONE;",{job,command:PASEO_WAKE_JOB,input,actor:r.subject});}catch{
+   const existing=await db.select<Row>(job);if(existing?.command!==PASEO_WAKE_JOB)return result('failed',jobId);
+  }
+  const end=performance.now()+Math.max(0,Math.min(waitMs,6500));
+  do{
+   const row=await db.select<Row>(job);
+   if(row?.state==='done'){try{const s=JSON.parse(String(row.result)).status;return result(statuses.has(s)?s:'failed',jobId);}catch{return result('failed',jobId);}}
+   if(row?.state==='error')return result('failed',jobId);
+   if(stopped()||performance.now()>=end)break;
+   await new Promise(resolve=>setTimeout(resolve,200));
+  }while(true);
+  return result('pending',jobId);
+ }catch{return result('failed',jobId);}
+}
+export function parsePaseoWakeEnvelope(raw:unknown){
+ if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
+ const {runnerId,registrationRevision,...rest}=raw as Row;
+ const r=parse(rest);
+ if(!r||!is(runnerId,/^[A-Za-z0-9_-]{1,100}$/)||!Number.isSafeInteger(registrationRevision)||Number(registrationRevision)<1)return;
+ return {r,runnerId,registrationRevision:Number(registrationRevision)};
+}
+export async function executePaseoWake(db:Surreal,runner:string,raw:unknown,jobId:string,ports:PaseoWakePorts):Promise<PaseoWakeResult>{
+ const e=parsePaseoWakeEnvelope(raw);
+ if(!e||e.runnerId!==runner||jobId!==jobIdOf(e.r))return result('forbidden');
+ const r=e.r,job=new RecordId('ops_job',jobId);
+ try{
+  const row=await db.select<Row>(job);
+  const created=Date.parse(String(row?.created_at));
+  if(!Number.isFinite(created)||row?.command!==PASEO_WAKE_JOB||row?.state!=='running'||row.runner!==runner||row.actor!==r.subject||
+    JSON.stringify(JSON.parse(String(row.input)))!==JSON.stringify(raw))return result('forbidden');
+  const confirm=async()=>{const c=await check(db,r,created);return c?.runnerId===runner&&c.revision===e.registrationRevision&&c.remainingMs>300?c:undefined;};
+  if(!await confirm())return result('forbidden');
+  // One irreversible side effect per job, even after lost writeback. Claim before inspect.
+  try{await db.query("CREATE ONLY $latch CONTENT {kind:'dual_paseo_wake_latch',jobId:$jobId,at:<string>time::now()} RETURN NONE;",{latch:ref('dual:paseo-wake:',jobId),jobId});}
+  catch{return result('forbidden');}
+  const obs=await ports.inspect(r.executorSessionId.slice(6));
+  if(obs.archived===true)return result('archived');
+  if(!obs.online)return result('offline');
+  if(obs.status==='needs_attention'||(obs.pendingCount??0)>0)return result('needs_attention');
+  if(obs.status==='busy')return result('busy');
+  if(obs.status!=='ready'||obs.archived!==false||obs.pendingCount!==0)return result('offline');
+  if(!await confirm())return result('forbidden'); // repeat after native metadata read
+  await ports.send(r.executorSessionId.slice(6),JSON.stringify({taskId:r.taskId,version:r.version,project:r.project,executorSessionId:r.executorSessionId}));
+  return result('sent');
+ }catch{return result('failed');}
+}

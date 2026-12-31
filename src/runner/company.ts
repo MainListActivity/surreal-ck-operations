@@ -415,6 +415,11 @@ export function company(): Promise<Company> {
       opsCall: async job => sidecar.runCloudOps({ employee: await employeeOf(job.actor), taskId: job.task, tool: job.tool, args: job.args }),
       runnerOnly: job => ownerApi({ db, core: core as never, owner, workforce, messages, opsRepo, steward }, { ...job.input, command: job.command }, "runner"),
       // v0.13.153：MCP 绑定作业由 OpsBroker.mcpBoundCall 承接，不伪造员工租约。
+      paseoWake: async (input,jobId) => {
+        const { executePaseoWake } = await import("../dual-paseo-wake.ts");
+        const { paseoWakePorts } = await import("./paseo-wake.ts");
+        return executePaseoWake(db.db,runtimeOptions?.runner?.id??`plugin:${process.pid}`,input,jobId,paseoWakePorts());
+      },
       mcpBound: async job => {
         const { executeMcpBoundJob } = await import("../mcp-bound-exec.ts");
         const runtime=runtimeOptions?.release;

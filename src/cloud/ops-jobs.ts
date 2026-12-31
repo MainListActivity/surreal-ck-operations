@@ -9,6 +9,7 @@ import { redactDiagnosticLog } from './diagnostic-log-redaction.ts';
 import { retryAfterSessionRecovery, type SessionRecovery } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
 import { MCP_EXECUTOR_WAKE_JOB,MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
+import { PASEO_WAKE_JOB,parsePaseoWakeEnvelope } from '../dual-paseo-wake.ts';
 import { resolveComputeAsset } from './compute-assets.ts';
 import { cloudAssetNeedOf } from '../mcp-cloud-diagnose.ts';
 
@@ -34,6 +35,7 @@ export interface OpsJobDeps {
    * v0.13.153：MCP 绑定作业（mcp.verify_auth.issue / mcp.cloud_diagnose.run）。
    * 无员工租约；未注入时此类命令写回 invalid。
    */
+  paseoWake?(input:Record<string,unknown>,jobId:string):Promise<unknown>;
   mcpBound?(job: { command: string; input: Record<string, unknown>; actor: string; jobId?:string }): Promise<unknown>;
   /** 注入的会话失权恢复；未注入（本机模式或旧版）时不做任何恢复，行为与既往一致。 */
   scopeRecovery?: OpsJobScopeRecovery;
@@ -327,6 +329,7 @@ export class OpsJobRunner {
     // Retired jobs may still arrive from a rolling-release peer. Claim only to mark
     // them failed; never invoke a host, browser, or webhook through the runner.
     if(row.command===MCP_EXECUTOR_WAKE_JOB)return true;
+    if(row.command===PASEO_WAKE_JOB){try{const envelope=parsePaseoWakeEnvelope(jobInput(row.input)); if(!envelope)return true; if(envelope.runnerId===this.deps.runner)return true; const [stamp]=await this.deps.db.query<[string]>('RETURN <string>time::now();'); return Date.parse(stamp)>createdAtMs(row.created_at)+20000;}catch{return false;}}
     if(row.command===MCP_CLOUD_ASSET_JOB){
       try{
         const job=parseMcpCloudAssetJobInput(jobInput(row.input));
@@ -393,6 +396,7 @@ export class OpsJobRunner {
     if (!actor || actor.trim() === '') throw invalid('作业缺少 actor');
     const input = jobInput(row.input);
 
+    if(command===PASEO_WAKE_JOB){if(!this.deps.paseoWake)throw invalid('paseo_wake_unavailable');return this.deps.paseoWake(plainObject(input,'input'),idOf(row.id)??'');}
     if (command.startsWith('ops_')) {
       const task = idOf(row.task);
       if (!task || task.trim() === '') throw invalid('ops_* 作业缺少 task');

@@ -1,3 +1,4 @@
+import {legacyOwnerTask} from './fixtures/legacy-owner-task.ts';
 /** Independent QA for protocol roundtrips through actual HTTP + company fork.
  * All principals, grants, signing materials, tasks and endpoints are synthetic. */
 import {afterAll,beforeAll,expect,test} from 'bun:test';
@@ -123,6 +124,7 @@ async function successCall(sub:string,tool:string,args:Record<string,unknown>,pr
 let tasks:string[]=[];
 async function createTask(sub=e1,p=project,lane='red'){
  const t=await ownerOpen(db,{project:p,coordinatorSub:c,coordinatorId:'events_qa_seat',title:'合成 QA 工单',message:'合成老板指令，不能出现在事件',requestKey:nowKey()},'fixture-owner') as any;
+ await legacyOwnerTask(db,t.taskId);
  tasks.push(t.taskId);
  const a={taskId:t.taskId,coordinatorId:'events_qa_seat',expectedVersion:t.version,action:'dispatch',executorSub:sub,lane,message:'UNSAFE-FIXTURE-BODY-7782',requestKey:nowKey()};
  const q=await successCall(c,'coordination_dispatch',a);expect(q.state).toBe('queued');
