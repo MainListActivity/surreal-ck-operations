@@ -50,7 +50,22 @@ const fenceRef = (type:'session'|'sub', id:string) => new RecordId('company_meta
 const receiptRef = (namespace:string, key:string) => new RecordId('company_meta','dual:req:'+sha256Hex(JSON.stringify([namespace,key])));
 const denial = ():never => { throw new CompanyError('forbidden','不在本主体的协同范围'); };
 const invalid = (what:string):never => { throw new CompanyError('invalid',what); };
-const conflict = ():never => { throw new CompanyError('conflict','状态或请求键已变化，请重读后再操作'); };
+type ConflictPhase = 'receipt_digest_mismatch'|'expected_version_mismatch'|'reply_state_mismatch'|'reply_report_mismatch'
+  |'tx_task_cas'|'tx_receipt_cas'|'tx_duplicate_record'|'tx_storage_conflict'|'tx_asset_conflict'|'unknown';
+// Side channel keyed by error identity: nothing is added to the public CompanyError or its details.
+const conflictPhases = new WeakMap<CompanyError,ConflictPhase>();
+const conflict = (phase?:ConflictPhase):never => {
+  const error=new CompanyError('conflict','状态或请求键已变化，请重读后再操作');
+  if(phase)conflictPhases.set(error,phase);
+  throw error;
+};
+const dispatchActions = ['dispatch','supplement','accept','rework','next','reply_owner','nudge'] as const;
+function logDispatchConflict(error:CompanyError, rawAction:unknown, attempts:number){
+  // Return a server constant, never a caller string, ID, error message or SQL.
+  const action=dispatchActions.find(a=>a===rawAction)??'unknown';
+  try { console.warn(JSON.stringify({operation:'coordination_dispatch',action,phase:conflictPhases.get(error)??'unknown',attempts})); }
+  catch { /* A logging failure must not replace the business error. */ }
+}
 const key = (v:unknown, field:string):string => typeof v==='string' && /^[\w.:-]{1,128}$/.test(v) ? v : invalid(field+' 无效');
 const opt = (v:unknown,field:string):string|undefined => v===undefined ? undefined : key(v,field);
 const prose = (v:unknown,field:string,max=20000):string => {
@@ -91,7 +106,7 @@ async function targetOK(db:Surreal,t:Work,target:string,lane?:string){
 }
 async function replay(db:Surreal,receipt:RecordId,signature:string):Promise<Output|undefined>{
   const row=await db.select<Receipt>(receipt);
-  if(row && row.digest!==signature)return conflict();
+  if(row && row.digest!==signature)return conflict('receipt_digest_mismatch');
   return row?.result;
 }
 // $old and $subject are taken from a transaction-fenced task/lease, never caller metadata.
@@ -190,7 +205,9 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
     if(/dual forbidden/.test(m))return denial();
     if(opts.receipt && opts.signature && !a && !opts.ownerCoordinator && !opts.targetExecutor){const prior=await replay(db,opts.receipt,opts.signature);if(prior)return prior;}
     if(/dual lease/.test(m))throw new CompanyError('lease_expired','执行会话或租约已过期');
-    if(/dual race|dual conflict|asset race|report asset conflict|already exists|transaction.*(conflict|retry)|conflict.*transaction|read or write conflict/i.test(m))return conflict();
+    // Same conflict boundary as before; only classify the previously recognised alternatives.
+    const match=/(dual race)|(dual conflict)|(asset race|report asset conflict)|(already exists)|(transaction.*(?:conflict|retry)|conflict.*transaction|read or write conflict)/i.exec(m);
+    if(match)return conflict(match[1]?'tx_task_cas':match[2]?'tx_receipt_cas':match[3]?'tx_asset_conflict':match[4]?'tx_duplicate_record':'tx_storage_conflict');
     throw e;
   }
 }
@@ -277,7 +294,7 @@ async function completeEventWake(db:Surreal,receipt:RecordId,result:Output,a:Who
   }catch{return (await db.select<Receipt>(receipt).catch(()=>undefined))?.result??final;}
 }
 
-async function issue(db:Surreal,a:Who,args:Input,runner?:ExecutorWakeRunner,eventHost?:EventHost):Promise<Output> {
+async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?:ExecutorWakeRunner,eventHost?:EventHost):Promise<Output> {
   const t=owned(a,await get(db,key(args.taskId,'taskId'))), expected=version(args.expectedVersion), action=key(args.action,'action'),
     msg=action==='nudge'?(args.message===undefined?'':prose(args.message,'message',500)):prose(args.message,'message'), rk=key(args.requestKey,'requestKey'), reportId=opt(args.reportId,'reportId'),
     target=opt(args.executorSub,'executorSub'),lane=opt(args.lane,'lane');
@@ -330,13 +347,13 @@ async function issue(db:Surreal,a:Who,args:Input,runner?:ExecutorWakeRunner,even
     return completeWake(db,receipt,out,a.roles,runner);
   };
   const prior=await replay(db,receipt,signature);if(prior)return finish(prior);
-  if(t.version!==expected)return conflict();
+  if(t.version!==expected)return conflict('expected_version_mismatch');
   const wake=(executorSub:string,wakeKind:WakeSpec['wakeKind'],event:WakeSpec['event'],n:number):WakeSpec=>({
     subject:a.sub,sessionId:a.sessionId,tenantId:a.tenantId,scope:a.scope,taskId:t.taskId,project:t.project,
     version:n,executorSub,wakeId:uuid(),wakeKind,event,at:new Date().toISOString(),
   });
   const commit=async(call:()=>Promise<Output>)=>{
-    for(let i=0;;i++){try{return await finish(await call());}catch(error){
+    for(let i=0;;i++){trace.attempts++;try{return await finish(await call());}catch(error){
       if(!(error instanceof CompanyError)||error.code!=='conflict')throw error;
       const seen=await replay(db,receipt,signature);if(seen)return finish(seen);
       if(i>=5||(await get(db,t.taskId))?.version!==expected)throw error;
@@ -363,11 +380,14 @@ async function issue(db:Surreal,a:Who,args:Input,runner?:ExecutorWakeRunner,even
   if(action==='reply_owner'){
     if(target||lane||reportId||args.executorSessionId!==undefined||args.modules!==undefined||args.taskType!==undefined||t.state==='done'||!t.ownerMessageVersion||t.ownerMessageVersion===t.ownerReplyVersion)return conflict();
     const n={...t,version:t.version+1,ownerReplyVersion:t.ownerMessageVersion,lastCoordinatorReply:msg};
+    trace.attempts++;
     return change(db,t,n,{action,actor:a.sub,message:msg},{actor:a,receipt,signature});
   }
   const reply=['accept','rework','next'].includes(action);
-  if(reply ? t.state!=='awaiting_reply'||!t.reportId||t.reportId!==reportId :
-     action==='dispatch' ? t.state!=='open'||reportId!==undefined :
+  if(reply){
+    if(t.state!=='awaiting_reply')return conflict('reply_state_mismatch');
+    if(!t.reportId||t.reportId!==reportId)return conflict('reply_report_mismatch');
+  }else if(action==='dispatch' ? t.state!=='open'||reportId!==undefined :
      action==='supplement' ? t.state!=='blocked'||reportId!==undefined : true)return conflict();
   if(action==='accept'&&(target||lane||args.executorSessionId!==undefined||args.modules!==undefined||args.taskType!==undefined))return invalid('通过不接受下一步派工参数');
   const next={...t,version:t.version+1};
@@ -757,8 +777,14 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   };
   if(tool==='coordination_create')return stillAuthorized(await open(db,args,a.sub,a));
   if(tool==='coordination_dispatch'){
-    const result=await issue(db,a,args,wakeRunner,eventHost);
-    return stillAuthorized(args.action==='accept'?await withDailyHint(result):result);
+    const trace={attempts:0}; // Actual business-write attempts; preflight conflicts have zero.
+    try {
+      const result=await issue(db,a,args,trace,wakeRunner,eventHost);
+      return await stillAuthorized(args.action==='accept'?await withDailyHint(result):result);
+    } catch(error){
+      if(error instanceof CompanyError && error.code==='conflict')logDispatchConflict(error,args.action,trace.attempts);
+      throw error;
+    }
   }
   if(['coordination_progress','coordination_task','work_next'].includes(tool)){
     if(args.claim===true)return denial();
