@@ -8,6 +8,7 @@ import { readServerEnvironment, type ServerEnvironment } from './server-env.ts';
 import { createMcpJobRunners } from './mcp-job-runners.ts';
 import { installMcpRunners } from './mcp-runner-host.ts';
 import { createOAuthIncidentRunner, parseOAuthIncidentGrant } from '../../src/mcp-oauth-incident.ts';
+import { createMcpEventsHost } from './mcp-events-host.ts';
 import { readReportStore } from './r2-report-host.ts';
 import { sessionsOf } from './db.ts';
 import worker from './worker.ts';
@@ -125,9 +126,10 @@ if (import.meta.main) {
     const incidentCredential = process.env.SCK_OAUTH_INCIDENT_IDP_READ_TOKEN ?? '';
     const oauthIncident = incidentGrant && incidentGrant.tenantId === cfg.idp.tenantId && incidentCredential && incidentCredential !== process.env.IDP_ADMIN_TOKEN
       ? createOAuthIncidentRunner(incidentGrant, incidentCredential) : undefined;
+    const eventsHost=createMcpEventsHost(process.env.OWNER_PROXY_KEY??'');
     installMcpRunners({...createMcpJobRunners({
-      db: () => sessionsOf(cfg).gateway(),
-    }), reportStore: readReportStore(), oauthIncident});
+      db: () => sessionsOf(cfg).gateway(), cloudWebhook:eventsHost.staticWebhook,
+    }), eventsHost, reportStore: readReportStore(), oauthIncident});
     const backend = createOwnerServer({
       env,
       publicOrigin: process.env.OWNER_PUBLIC_ORIGIN ?? 'https://company.maplayer.top',

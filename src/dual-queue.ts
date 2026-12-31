@@ -17,6 +17,7 @@ import { ISO_TIME, isoDateTimeOf } from './iso-time.ts';
 import { sha256Hex } from './sha256.ts';
 import {completeWake,reserveWakeSql,safeWakeFact,wakeRef,type WakeSpec} from './dual-wake.ts';
 import type {ExecutorWakeRunner} from './mcp-bound-jobs.ts';
+import {eventAppendSql, deliverEvent, type EventHost} from './dual-events.ts';
 import type { ReportStore } from './r2-report-store.ts';
 import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAssetInput, sweepReportAssets } from './dual-report-assets.ts';
 
@@ -35,7 +36,7 @@ interface Work {
   parentTaskId?:string; stateEnteredAt?:unknown;
 }
 type Output = Record<string,unknown>;
-type Receipt = {digest:string; result:Output};
+type Receipt = {digest:string; result:Output; eventKey?:string; wakeRoute?:'events'|'legacy';eventWake?:boolean};
 type Entry = {action:string; actor:string; recipientSub?:string; title?:string; message?:string; executorSub?:string; reportId?:string; assetIds?:string[]};
 const leaseSeconds = DUAL_LEASE_SECONDS;
 const taskRef = (id:string) => new RecordId('company_meta','dual:task:'+id);
@@ -157,8 +158,9 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
       IF $old=NONE OR $old.state != $next.state { UPDATE ONLY $record SET stateEnteredAt=time::now(); }
       ELSE IF $old.stateEnteredAt != NONE { UPDATE ONLY $record SET stateEnteredAt=$old.stateEnteredAt; };`}
       ${opts.wake?reserveWakeSql:'LET $committed_result=$result;'}
+      ${opts.nudge?'IF $remaining=0 { '+eventAppendSql+' };':eventAppendSql}
       CREATE ONLY $event CONTENT ${opts.nudge?'object::extend($entry,{wake:$fact})':'$entry'};
-      ${opts.receipt ? `CREATE ONLY $receipt CONTENT {kind:"dual_receipt", digest:$signature, result:$committed_result ${opts.wake?',wakeId:$wake_spec.wakeId':''}};` : ''}
+      ${opts.receipt ? `CREATE ONLY $receipt CONTENT {kind:"dual_receipt", digest:$signature, result:$committed_result, eventKey:$entry.eventKey ${opts.wake?',wakeId:$wake_spec.wakeId':''}};` : ''}
       RETURN $committed_result;
       COMMIT;`;
     const arr=await db.query<unknown[]>(sql,{record:taskRef(next.taskId),event:new RecordId('audit','dual:'+eventKey),
@@ -233,12 +235,77 @@ async function open(db:Surreal, input:Input, actor:string, a?:Who, trustedTenant
 }
 export const ownerOpen = (db:Surreal,input:Input,actor:string,trustedTenant?:string) => open(db,input,actor,undefined,trustedTenant);
 
-async function issue(db:Surreal,a:Who,args:Input,runner?:ExecutorWakeRunner):Promise<Output> {
+// Match an active Events subscription before attempting the legacy channel.
+// A fenced journal receipt identifies the wake even when no old runner reservation exists.
+async function completeEventWake(db:Surreal,receipt:RecordId,result:Output,a:Who,sent:number,matched:number,pending=0):Promise<Output>{
+  const fact={at:new Date().toISOString(),kind:'webhook',status:sent>0?'sent':pending>0?'pending':'failed',...(sent>0||pending>0?{}:{reason:'delivery_unconfirmed'})};
+  const wake={attempted:matched>0,channelKind:'webhook',status:fact.status,at:fact.at,...('reason' in fact?{reason:fact.reason}:{})};
+  const final={...result,wake};
+  if(pending>0&&sent===0)return final; // winner will record the eventual bounded outcome.
+  try{
+    const r=await db.select<Receipt & {wakeId?:string;eventWake?:boolean}>(receipt);
+    const t=await get(db,String(result.taskId));
+    if(!r?.eventKey||!t)return final;
+    if(r.eventWake)return r.result;
+    const eventKey=r.eventKey+':mcp-event-wake';
+    await db.query(`BEGIN;
+      LET $prev=SELECT * FROM ONLY $ref;
+      IF ($prev.eventWake ?? false) != true {
+        UPDATE ONLY $ref SET result.wake=$wake,eventWake=true;
+        IF $oldWake!=NONE { UPDATE ONLY $oldWake SET stage='finished',outcome=$fact WHERE stage='reserved'; };
+        LET $current=SELECT * FROM ONLY $task;
+        LET $old_activity=SELECT * FROM ONLY $activity;
+        IF $current.version=$version AND ($wakeId=NONE OR $old_activity.lastWakeId=$wakeId) {
+          UPSERT ONLY $activity MERGE {kind:'dual_activity',taskId:$taskId,project:$project,tenantId:$tenantId,scope:$scope,coordinatorSub:$sub,lastWake:$fact};
+        };
+        CREATE ONLY $audit CONTENT $event;
+      }; COMMIT;`,{ref:receipt,wake,fact,oldWake:r.wakeId?wakeRef(r.wakeId):undefined,wakeId:r.wakeId,
+        activity:new RecordId('company_meta','dual:activity:'+t.taskId),task:taskRef(t.taskId),version:result.version,
+        taskId:t.taskId,project:t.project,tenantId:a.tenantId,scope:a.scope,sub:a.sub,
+        audit:new RecordId('audit','dual:'+eventKey),event:{kind:'dual_event',eventKey,action:'executor_wake',taskId:t.taskId,version:result.version,
+          project:t.project,coordinatorSub:a.sub,scope:a.scope,tenantId:a.tenantId,actor:a.sub,at:fact.at,wake:fact}});
+    return (await db.select<Receipt>(receipt))?.result??final;
+  }catch{return (await db.select<Receipt>(receipt).catch(()=>undefined))?.result??final;}
+}
+
+async function issue(db:Surreal,a:Who,args:Input,runner?:ExecutorWakeRunner,eventHost?:EventHost):Promise<Output> {
   const t=owned(a,await get(db,key(args.taskId,'taskId'))), expected=version(args.expectedVersion), action=key(args.action,'action'),
     msg=action==='nudge'?(args.message===undefined?'':prose(args.message,'message',500)):prose(args.message,'message'), rk=key(args.requestKey,'requestKey'), reportId=opt(args.reportId,'reportId'),
     target=opt(args.executorSub,'executorSub'),lane=opt(args.lane,'lane');
   const receipt=receiptRef(JSON.stringify(a.coordinatorId==='default'?['command',a.sub]:['command',a.tenantId,a.sub,a.coordinatorId]),rk),signature=digest(action,[t.taskId,expected,msg,reportId,target,lane]);
-  const finish=(out:Output)=>completeWake(db,receipt,out,a.roles,runner);
+  // Route fencing is receipt-scoped across concurrent calls and restarts,
+  // before the first network side effect. A changed subscription snapshot
+  // must never turn the same dispatch into both cloud and browser wakeups.
+  const chooseRoute=async(route:'events'|'legacy')=>{
+    for(let attempt=0;attempt<6;attempt++){
+      try{
+        await db.query("UPDATE ONLY $r SET wakeRoute=$route WHERE wakeRoute=NONE RETURN NONE;",{r:receipt,route});
+        const current=await db.select<Receipt>(receipt);
+        if(current?.wakeRoute)return current.wakeRoute;
+      }catch{}
+      await new Promise(resolve=>setTimeout(resolve,10*(attempt+1)));
+    }
+    throw new CompanyError('unavailable','唤醒路线回执未确认');
+  };
+  const finish=async(out:Output)=>{
+    if(eventHost && ['dispatch','supplement','rework','next','nudge'].includes(action)
+        && (out.wake as Output|undefined)?.status!=='cooldown'){
+      const saved=await db.select<Receipt>(receipt);
+      if(saved?.eventWake)return saved.result;
+      if(saved?.wakeRoute==='legacy')return completeWake(db,receipt,out,a.roles,runner);
+      if(saved?.eventKey){
+        const sent=await deliverEvent(db,a.tenantId,saved.eventKey,eventHost,async()=>{
+          if(await chooseRoute('events')!=='events')throw new CompanyError('conflict','唤醒路线已确定');
+        }).catch(()=>undefined);
+        // An inconclusive subscription lookup is not permission to use a second transport.
+        const selected=await chooseRoute(!sent||sent.matched>0?'events':'legacy').catch(()=>undefined);
+        if(selected!=='legacy'){
+          return completeEventWake(db,receipt,out,a,sent?.sent??0,sent?.matched??0,sent?.pending??0);
+        }
+      }
+    }
+    return completeWake(db,receipt,out,a.roles,runner);
+  };
   const prior=await replay(db,receipt,signature);if(prior)return finish(prior);
   if(t.version!==expected)return conflict();
   const wake=(executorSub:string,wakeKind:WakeSpec['wakeKind'],event:WakeSpec['event'],n:number):WakeSpec=>({
@@ -545,7 +612,7 @@ async function desk(db:Surreal,a:Who,tool:string,args:Input,store?:ReportStore):
   return {status:actionable?'actionable':tasks.some(row=>row.state!=='done')?'in_progress':'idle',next:actionable??null,tasks,
     ...(last&&rows.length>limit?{nextCursor:encodeProgressCursor({priority:last.priority,at:last.updatedAtText,taskId:last.taskId,filter})}:{})};
 }
-export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input,store?:ReportStore,wakeRunner?:ExecutorWakeRunner):Promise<Output>{
+export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input,store?:ReportStore,wakeRunner?:ExecutorWakeRunner,eventHost?:EventHost):Promise<Output>{
   const raw=actor;
   const resolveActor=async()=>{
     if(raw.identity!=='coordinator')return raw;
@@ -611,7 +678,7 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   };
   if(tool==='coordination_create')return stillAuthorized(await open(db,args,a.sub,a));
   if(tool==='coordination_dispatch'){
-    const result=await issue(db,a,args,wakeRunner);
+    const result=await issue(db,a,args,wakeRunner,eventHost);
     return stillAuthorized(args.action==='accept'?await withDailyHint(result):result);
   }
   if(['coordination_progress','coordination_task','work_next'].includes(tool)){

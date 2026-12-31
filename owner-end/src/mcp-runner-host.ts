@@ -8,6 +8,7 @@ import type { DeviceVerifyRunner } from '../../src/mcp-device-verify.ts';
 import type { VerifyAuthTicketRunner } from '../../src/mcp-verify-auth-ticket.ts';
 
 export interface InstalledMcpRunners {
+  eventsHost?:import('./mcp-events-host.ts').McpEventsHost;
   executorWake?:import('../../src/mcp-bound-jobs.ts').ExecutorWakeRunner;
   verifyAuthTicket?: VerifyAuthTicketRunner;
   cloudDiagnose?: CloudDiagnoseRunner;
