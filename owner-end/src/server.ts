@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { version } from '../../package.json';
 import { readConfig, type Env } from './env.ts';
 import { readServerEnvironment, type ServerEnvironment } from './server-env.ts';
-import { createMcpJobRunners } from './mcp-job-runners.ts';
+import { createMcpJobRunners, retireQueuedNativeWakes } from './mcp-job-runners.ts';
 import { installMcpRunners } from './mcp-runner-host.ts';
 import { createOAuthIncidentRunner, parseOAuthIncidentGrant } from '../../src/mcp-oauth-incident.ts';
 import { createMcpEventsHost } from './mcp-events-host.ts';
@@ -135,6 +135,12 @@ if (import.meta.main) {
       publicOrigin: process.env.OWNER_PUBLIC_ORIGIN ?? 'https://company.maplayer.top',
       proxyKey: process.env.OWNER_PROXY_KEY ?? '',
     });
+    // Never wait on database cleanup to report readiness. New runners independently
+    // fail closed on retired jobs; this sweep also reduces old queued work during rollout.
+    void (async()=>{
+      const db=await sessionsOf(cfg).gateway();
+      try{await retireQueuedNativeWakes(db);}finally{await db.close().catch(()=>undefined);}
+    })().catch(()=>console.warn('retired native wake cleanup unavailable'));
     const stop = () => {
       // 清理数据库或供应商连接也不能让进程跨越服务管理器的退出窗口。
       const deadline = setTimeout(() => process.exit(1), 6500);

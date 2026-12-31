@@ -2,14 +2,13 @@
 // 本模块不接触任何 secret：员工凭证与租约由注入的 opsCall 解析，主机与发布动作由注入的函数执行。
 // 作业字段形状按 schema 058：command、input、actor、result、error 均为 string（input/result/error 为 option<string>），
 // input 与 result 存 JSON 文本，error 存 `${code}: ${message}` 形式的一句话。
-import { wakeErrorReason } from '../executor-wake-result.ts';
 import { DOT_ROUTE_OPEN_SQL } from '../dot-lane.ts';
 import { RecordId, type Surreal } from 'surrealdb';
 import { redactJson, redactText } from '../ops/redact.ts';
 import { redactDiagnosticLog } from './diagnostic-log-redaction.ts';
 import { retryAfterSessionRecovery, type SessionRecovery } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
-import { MCP_EXECUTOR_WAKE_JOB,parseMcpExecutorWakeJobInput,safeWakeResult,MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
+import { MCP_EXECUTOR_WAKE_JOB,MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
 import { resolveComputeAsset } from './compute-assets.ts';
 import { cloudAssetNeedOf } from '../mcp-cloud-diagnose.ts';
 
@@ -325,14 +324,9 @@ export class OpsJobRunner {
    * 入队超过 HOLDER_WINDOW_MS 仍无人认领时，任何执行端都可认领，由 opsCall 以 no_lease 写回错误，不会一直停在 queued。
    */
   private async mayClaim(row: OpsJobRow): Promise<boolean> {
-    if(row.command===MCP_EXECUTOR_WAKE_JOB){
-      let job;try{job=parseMcpExecutorWakeJobInput(jobInput(row.input));}catch{return true;}
-      // Route by the owner binding even when a node clock appears to be ahead.
-      // The target checks expiry against the DB clock immediately before delivery.
-      const {routedWakeRunner}=await import('../mcp-executor-wake-exec.ts');
-      const expected=await routedWakeRunner(this.deps.db,job);
-      return expected===undefined||expected===this.deps.runner;
-    }
+    // Retired jobs may still arrive from a rolling-release peer. Claim only to mark
+    // them failed; never invoke a host, browser, or webhook through the runner.
+    if(row.command===MCP_EXECUTOR_WAKE_JOB)return true;
     if(row.command===MCP_CLOUD_ASSET_JOB){
       try{
         const job=parseMcpCloudAssetJobInput(jobInput(row.input));
@@ -365,13 +359,13 @@ export class OpsJobRunner {
       const command = typeof row.command === 'string' ? row.command : '';
       outcome = {
         state: 'done',
-        result: command === 'mcp.verify_auth.issue' ? storeMcpVerifyAuthResult(value) : command===MCP_CLOUD_ASSET_JOB?storeCloudAssetResult(value):command===MCP_EXECUTOR_WAKE_JOB?JSON.stringify(safeWakeResult(value)):storeResult(value),
+        result: command === 'mcp.verify_auth.issue' ? storeMcpVerifyAuthResult(value) : command===MCP_CLOUD_ASSET_JOB?storeCloudAssetResult(value):storeResult(value),
       };
     } catch (err) {
       const name=(err as {code?:unknown}|null)?.code;
       const safeCode=typeof name==='string'&&['invalid','forbidden','not_configured','upstream_error'].includes(name)?name:'upstream_error';
       const need=row.command===MCP_CLOUD_ASSET_JOB&&safeCode==='not_configured'?cloudAssetNeedOf(err):undefined;
-      outcome = { state: 'error', error: row.command===MCP_EXECUTOR_WAKE_JOB?safeCode+': '+(wakeErrorReason(err)??'wake_execution_refused'):row.command===MCP_CLOUD_ASSET_JOB?`${safeCode}: asset_execution_refused${need?'\nneed: '+JSON.stringify(need):''}`:failure(err) };
+      outcome = { state: 'error', error: row.command===MCP_EXECUTOR_WAKE_JOB?'forbidden: wake_channel_retired':row.command===MCP_CLOUD_ASSET_JOB?`${safeCode}: asset_execution_refused${need?'\nneed: '+JSON.stringify(need):''}`:failure(err) };
     }
 
     // 写回按原条件重发：`WHERE state = 'running' AND runner = $runner` 保证幂等——
@@ -394,6 +388,7 @@ export class OpsJobRunner {
   private async route(row: OpsJobRow): Promise<unknown> {
     const { command } = row;
     if (typeof command !== 'string') throw invalid('未知命令');
+    if(command===MCP_EXECUTOR_WAKE_JOB)throw invalid('wake_channel_retired');
     const actor = idOf(row.actor);
     if (!actor || actor.trim() === '') throw invalid('作业缺少 actor');
     const input = jobInput(row.input);
@@ -425,13 +420,13 @@ export class OpsJobRunner {
       return this.deps.opsCall({ actor, task, tool: command, args });
     }
     // MCP 绑定作业：无 task/租约；执行器内再次核验主体与 grant。
-    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run' || command === 'mcp.device_verify.run' || command===MCP_CLOUD_ASSET_JOB || command===MCP_EXECUTOR_WAKE_JOB) {
+    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run' || command === 'mcp.device_verify.run' || command===MCP_CLOUD_ASSET_JOB) {
       if (!this.deps.mcpBound) throw invalid('当前执行端未注入 MCP 绑定执行器');
       return this.deps.mcpBound({
         command,
         input: plainObject(input, 'input 必须是对象'),
         actor,
-        ...(command===MCP_CLOUD_ASSET_JOB||command===MCP_EXECUTOR_WAKE_JOB?{jobId:idOf(row.id)}:{}),
+        ...(command===MCP_CLOUD_ASSET_JOB?{jobId:idOf(row.id)}:{}),
       });
     }
     if (this.deps.runnerOnlyCommands.has(command)) {

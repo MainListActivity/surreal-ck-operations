@@ -16,7 +16,6 @@ import {manageAgentPermissions} from '../../src/mcp-agent-permissions.ts';
 import {mcpAgentOwnerCommand} from '../../src/mcp-agent-access.ts';
 import {createMcpJobRunners} from '../src/mcp-job-runners.ts';
 import {MCP_EXECUTOR_WAKE_JOB} from '../../src/mcp-bound-jobs.ts';
-import {routedWakeRunner} from '../../src/mcp-executor-wake-exec.ts';
 import {keyFixture,signToken,testConfig,type KeyFixture} from './_support.ts';
 import {handleCompanyMcp,type McpDeps} from '../src/mcp.ts';
 
@@ -43,7 +42,7 @@ const nowKey=()=>crypto.randomUUID();
 let deps:McpDeps;
 const signingKey=randomBytes(32),fixtureSecret='whsec_'+signingKey.toString('base64');
 const received:{id:string;subscription:string;endpoint:string;body:any;sigOK:boolean}[]=[];
-let oldBridge=0, staticSends=0, resolved=0,posts=0;
+let fallbackCalls=0, staticSends=0, resolved=0,posts=0;
 const syntheticURL=(path:string)=>'https://'+path+'.callback.example.com/'+path+'?w=synthetic-callback-private-981';
 const host=createMcpEventsHost(randomBytes(32).toString('hex'),{
  resolve:async(hostname:string)=>{resolved++;return hostname==='private.fixture.invalid'?[{address:'8.8.8.8',family:4},{address:'10.0.0.1',family:4}]:[{address:'8.8.4.4',family:4}];},
@@ -57,7 +56,7 @@ const host=createMcpEventsHost(randomBytes(32).toString('hex'),{
   return {status:204,body:''};
  }
 } satisfies EventTransportPorts);
-const oldWake={run:async()=>{oldBridge++;return {status:'sent' as const,at:new Date().toISOString()}}};
+const fallbackWakeTrap={run:async()=>{fallbackCalls++;return {status:'sent' as const,at:new Date().toISOString()}}};
 
 async function connect(){
  const db=new Surreal();await db.connect(url);await db.signin({username:'root',password});
@@ -87,7 +86,7 @@ beforeAll(async()=>{
   const request=new Request(input,init),raw=await request.formData(),sid=sessions.get(String(raw.get('token')));
   return Response.json(sid&&!deniedSessions.has(sid)?{active:true,session_id:sid}:{active:false});
  };
- deps={cfg,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch,executorWake:oldWake,
+ deps={cfg,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch,executorWake:fallbackWakeTrap,
    eventsHost:{...host,staticWebhook:async()=>{staticSends++;return {status:'sent' as const,at:new Date().toISOString()};}}} as McpDeps;
  gateway=Bun.serve({hostname:'127.0.0.1',port:0,fetch:(request)=>handleCompanyMcp(request,deps)});
  origin='http://127.0.0.1:'+gateway.port;
@@ -217,9 +216,9 @@ run('actual HTTP subscribe on both profiles, challenge, signing, audience/key is
  expect(new Set([a.id,b.id,openai.id]).size).toBe(3);
  const refreshed=result(await subscribe(e1,syntheticURL('formal-a')));expect(refreshed.id).toBe(a.id);
  expect(Number.isFinite(Date.parse(a.refreshBefore))).toBe(true);
- const old=oldBridge,staticBefore=staticSends;
+ const old=fallbackCalls,staticBefore=staticSends;
  const t=await createTask(),rows=await awaitEvents(t.t.taskId,3);
- expect(oldBridge).toBe(old);expect(staticSends).toBe(staticBefore);
+ expect(fallbackCalls).toBe(old);expect(staticSends).toBe(staticBefore);
  expect(rows.every(r=>r.sigOK)).toBe(true);
  expect(rows.every(r=>Object.keys(r.body.data).every(k=>['taskId','version','project','eventKind','lane','at'].includes(k)))).toBe(true);
  expect(rows.every(r=>!JSON.stringify(r.body).includes('UNSAFE-FIXTURE-BODY-7782'))).toBe(true);
@@ -243,8 +242,14 @@ run('actual HTTP subscribe on both profiles, challenge, signing, audience/key is
  expect(receipts.some(r=>r.wakeRoute==='events')).toBe(true);
  const replayed=await successCall(c,'coordination_dispatch',t.a);
  expect(replayed.version).toBe(t.q.version);expect(replayed.wake?.status).toBe('sent');
- expect(oldBridge).toBe(old);expect(matching(t.t.taskId)).toHaveLength(3);
- const later=await createTask();await Bun.sleep(1200);expect(matching(later.t.taskId)).toHaveLength(0);expect(oldBridge).toBeGreaterThan(old);
+ expect(fallbackCalls).toBe(old);expect(matching(t.t.taskId)).toHaveLength(3);
+ const later=await createTask();await Bun.sleep(1200);expect(matching(later.t.taskId)).toHaveLength(0);
+ // A legacy registration remains authorized for pull and Events, never the retired fallback.
+ expect(fallbackCalls).toBe(old);expect(later.q.wake).toBeUndefined();
+ const nudge=await successCall(c,'coordination_dispatch',{taskId:later.t.taskId,coordinatorId:'events_qa_seat',
+  expectedVersion:later.q.version,action:'nudge',requestKey:nowKey()});
+ expect(nudge.wake).toMatchObject({attempted:false,status:'pull_only',channelKind:'pull_only'});
+ expect(fallbackCalls).toBe(old);
 },90000);
 
 run('TTL, subject fence (confirmed), grant narrowing and session revoke cannot deliver stale subscriptions',async()=>{
@@ -345,12 +350,17 @@ run('static wakeChannel owner-configured, same real queue via VPS-only runner no
  }}).executorWake;
  const original=deps.executorWake;deps.executorWake=runner;
  try{
+ const subscriptionUrl=syntheticURL('static-event');
+ result(await subscribe(sx,subscriptionUrl));
+ const eventTask=await createTask(sx);const matches=await awaitEvents(eventTask.t.taskId,1);
+ expect(matches[0].sigOK).toBe(true);expect(recorded).toHaveLength(0);
+ expect(eventTask.q.wake).toMatchObject({attempted:true,status:'sent'});
+ result(await unsubscribe(sx,subscriptionUrl));
  const {t,q,a}=await createTask(sx);
  expect(recorded).toHaveLength(1);expect(recorded[0]).toMatchObject({taskId:t.taskId,version:q.version,project,kind:'dispatch',safe:true});
  expect(q.wake).toMatchObject({attempted:true,channelKind:'webhook',status:'sent'});
  const rec:any=await db.select(new RecordId('company_meta','dual:wake:'+recorded[0].wakeId));
  expect(rec.runnerClaim).toBe('cloud:webhook');
- expect(await routedWakeRunner(db,{subject:c,projects:[project],roles:['engineering'],expiresAt:String(rec.expiresAt),sessionId:c+'-session',tenantId:tenant,scope,executorSub:sx,taskId:t.taskId,version:q.version,project,wakeKind:'webhook',wakeId:recorded[0].wakeId})).toBeUndefined();
  const [jobs]=await db.query<[any[]]>("SELECT * FROM ops_job WHERE command=$cmd;",{cmd:MCP_EXECUTOR_WAKE_JOB});expect(jobs).toHaveLength(0);
  expect(await successCall(c,'coordination_dispatch',a)).toEqual(q);expect(recorded).toHaveLength(1);
  }finally{deps.executorWake=original;}

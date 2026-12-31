@@ -23,12 +23,13 @@ import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 export const MCP_VERIFY_AUTH_JOB = 'mcp.verify_auth.issue';
 export const MCP_CLOUD_DIAGNOSE_JOB = 'mcp.cloud_diagnose.run';
 export const MCP_CLOUD_ASSET_JOB = 'mcp.cloud_asset.exec';
+// Historic queued command / audit discriminator. Never a callable bound command.
 export const MCP_EXECUTOR_WAKE_JOB = 'mcp.executor_wake.run';
 /** v0.13.157：隔离设备验证（下载/安装/启动/synthetic-登录验证/清理）经既有绑定作业通道交给执行端。 */
 export const MCP_DEVICE_VERIFY_JOB = 'mcp.device_verify.run';
 
 export const MCP_BOUND_JOB_COMMANDS = [
-  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB, MCP_CLOUD_ASSET_JOB, MCP_EXECUTOR_WAKE_JOB,
+  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB, MCP_CLOUD_ASSET_JOB,
 ] as const;
 export type McpBoundJobCommand = (typeof MCP_BOUND_JOB_COMMANDS)[number];
 
@@ -246,12 +247,12 @@ export function parseMcpCloudAssetJobInput(raw:unknown):CloudAssetJobRequest {
   return {...auth,project,sessionId,tenantId,scope,assetId:row.assetId,plan,timeoutSec};
 }
 
-/** Identifiers only. The delivery configuration is ALWAYS re-read by the selected
- * runner, never accepted from the caller, the gateway or an ops_job. */
+/** Identifiers only. The delivery configuration is ALWAYS re-read by the
+ * cloud backend, never accepted from the caller or an ops_job. */
 export interface McpExecutorWakeJobInput extends McpBoundAuth {
   sessionId:string; tenantId:string; scope:McpScenarioScope;
   executorSub:string; taskId:string; version:number; project:string;
-  wakeKind:'webhook'|'runner_web_bridge'; wakeId:string;
+  wakeKind:'webhook'; wakeId:string;
 }
 export const WAKE_JOB_MAX_MS=20_000;
 export interface ExecutorWakeRunner {run(input:McpExecutorWakeJobInput):Promise<WakeResult>}
@@ -270,7 +271,7 @@ export function parseMcpExecutorWakeJobInput(raw:unknown):McpExecutorWakeJobInpu
       typeof subject!=='string'||!AUTH_ID.test(subject)||typeof sessionId!=='string'||!AUTH_ID.test(sessionId)||
       typeof tenantId!=='string'||!AUTH_ID.test(tenantId)||typeof executorSub!=='string'||!AUTH_ID.test(executorSub)||executorSub===subject||
       typeof scope!=='string'||!isMcpScenarioScope(scope)||typeof taskId!=='string'||!UUID.test(taskId)||typeof version!=='number'||!Number.isSafeInteger(version)||version<1||
-      (wakeKind!=='runner_web_bridge'&&wakeKind!=='webhook')||typeof wakeId!=='string'||!UUID.test(wakeId))fail('invalid','wake_job_invalid');
+      wakeKind!=='webhook'||typeof wakeId!=='string'||!UUID.test(wakeId))fail('invalid','wake_job_invalid');
     return {...auth,subject,sessionId,tenantId,scope,executorSub,taskId,version,project,wakeKind,wakeId};
   }catch{fail('invalid','wake_job_invalid');}
 }

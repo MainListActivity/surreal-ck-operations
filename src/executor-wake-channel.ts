@@ -1,25 +1,16 @@
 /** Owner-controlled configuration. Pure Web APIs only: this module is shared with the Worker.
  * DNS checks below are lexical only; the sender must also check, pin and verify its actual peer. */
 import { CompanyError } from './core-errors.ts';
-import { redactText } from './ops/redact.ts';
 
 export type ExecutorWakeChannel =
   | {kind:'pull_only'}
-  | {kind:'webhook';url:string;authHeaderSecretRef?:string}
-  | {kind:'runner_web_bridge';runnerId:string;adapter:'ego_browser';spaceName:string;tabTitleIncludes:string;urlPrefix:string};
+  | {kind:'webhook';url:string;authHeaderSecretRef?:string};
 export type ExecutorWakeChannelView =
   | {kind:'pull_only'}
-  | {kind:'webhook';configured:true;host:string}
-  | (Extract<ExecutorWakeChannel,{kind:'runner_web_bridge'}> & {configured:true});
+  | {kind:'webhook';configured:true;host:string};
 
-const invalid=():never=>{throw new CompanyError('invalid','执行者唤醒渠道配置无效');};
+const invalid=():never=>{throw new CompanyError('invalid','invalid: 执行者唤醒渠道配置无效');};
 const exact=(obj:Record<string,unknown>,keys:string[])=>Object.keys(obj).every(k=>keys.includes(k));
-const label=(v:unknown):string=>{
-  if(typeof v!=='string'||!v.trim()||v.trim()!==v||Array.from(v).length>80||
-     /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(v)||redactText(v)!==v)return invalid();
-  return v;
-};
-
 /** A conservative subset of public, routable addresses. Documentation, shared, transition,
  * loopback, IPv4-mapped and other special space are deliberately unavailable to webhooks. */
 export function isPublicWakeAddress(value:string):boolean {
@@ -44,7 +35,7 @@ export function isPublicWakeAddress(value:string):boolean {
     value==='168.63.129.16');
 }
 
-function publicHttps(raw:unknown,bridge:boolean):string {
+function publicHttps(raw:unknown):string {
   if(typeof raw!=='string'||raw.length>2048||!/^https:\/\//i.test(raw)||
     /[\s\\\p{Cc}\p{Cf}\p{Cs}]/u.test(raw)||raw.includes('#')||/%(?:00|0a|0d)/i.test(raw))return invalid();
   let u:URL;try{u=new URL(raw);}catch{return invalid();}
@@ -55,31 +46,35 @@ function publicHttps(raw:unknown,bridge:boolean):string {
   else if(h.length>253||!h.includes('.')||h.split('.').some(l=>!/^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/.test(l))||
     /(?:^|\.)(?:localhost|local|internal|intranet|lan|corp|home|home\.arpa|localdomain)$/.test(h)||
     /^(?:metadata|instance-data)(?:\.|$)/.test(h))return invalid();
-  // An inspectable browser prefix is never a credential-bearing callback, query or fragment.
-  if(bridge&&(raw.includes('?')||redactText(u.href)!==u.href||/%2f|%5c/i.test(u.pathname)))return invalid();
   return u.href;
 }
 
-export function parseExecutorWakeChannel(raw:unknown):ExecutorWakeChannel {
+/** Recognition only: never parse or expose retired delivery selectors. */
+export function hasRetiredExecutorWakeChannel(raw:unknown):boolean {
+  return raw!==null&&typeof raw==='object'&&!Array.isArray(raw)&&(raw as Record<string,unknown>).kind==='runner_web_bridge';
+}
+
+/** Writes must be explicit. A retired channel is invalid, even if shaped like old stored data. */
+export function parseExecutorWakeChannelInput(raw:unknown):ExecutorWakeChannel {
   if(raw===undefined||raw===null)return {kind:'pull_only'};
   if(typeof raw!=='object'||Array.isArray(raw))return invalid();
   const v=raw as Record<string,unknown>;
   if(v.kind==='pull_only'&&exact(v,['kind']))return {kind:'pull_only'};
   if(v.kind==='webhook'&&exact(v,['kind','url','authHeaderSecretRef'])){
     if(v.authHeaderSecretRef!==undefined&&(typeof v.authHeaderSecretRef!=='string'||!/^[A-Z][A-Z0-9_]{0,63}$/.test(v.authHeaderSecretRef)))return invalid();
-    return {kind:'webhook',url:publicHttps(v.url,false),...(typeof v.authHeaderSecretRef==='string'?{authHeaderSecretRef:v.authHeaderSecretRef}:{})};
-  }
-  if(v.kind==='runner_web_bridge'&&exact(v,['kind','runnerId','adapter','spaceName','tabTitleIncludes','urlPrefix'])&&
-      v.adapter==='ego_browser'&&typeof v.runnerId==='string'&&/^native:[a-z0-9][a-z0-9_-]{0,63}$/.test(v.runnerId)){
-    return {kind:'runner_web_bridge',runnerId:v.runnerId,adapter:'ego_browser',spaceName:label(v.spaceName),
-      tabTitleIncludes:label(v.tabTitleIncludes),urlPrefix:publicHttps(v.urlPrefix,true)};
+    return {kind:'webhook',url:publicHttps(v.url),...(typeof v.authHeaderSecretRef==='string'?{authHeaderSecretRef:v.authHeaderSecretRef}:{})};
   }
   return invalid();
+}
+
+/** Rollout-compatible read parser. Only the known retired kind degrades to pull-only. */
+export function parseExecutorWakeChannel(raw:unknown):ExecutorWakeChannel {
+  if(hasRetiredExecutorWakeChannel(raw))return {kind:'pull_only'};
+  return parseExecutorWakeChannelInput(raw);
 }
 
 export function executorWakeChannelView(raw:unknown):ExecutorWakeChannelView {
   const value=parseExecutorWakeChannel(raw);
   if(value.kind==='pull_only')return value;
-  if(value.kind==='webhook')return {kind:value.kind,configured:true,host:new URL(value.url).host};
-  return {...value,configured:true};
+  return {kind:value.kind,configured:true,host:new URL(value.url).host};
 }

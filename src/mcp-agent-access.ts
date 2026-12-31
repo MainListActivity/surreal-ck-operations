@@ -3,7 +3,7 @@ import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { ROLES } from './contracts.ts';
 import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
-import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
+import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, mcpPrincipalSnapshot, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
 import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
 import { ownerPlaybook } from './dual-playbook.ts';
 import { ownerDualSeat } from './dual-seats.ts';
@@ -11,7 +11,7 @@ import { ownerCoordinationList } from './owner-coordination-list.ts';
 import { ownerDailyReport, requestDailyReport } from './daily-report.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
-import { executorWakeChannelView, parseExecutorWakeChannel } from './executor-wake-channel.ts';
+import { executorWakeChannelView, parseExecutorWakeChannel, hasRetiredExecutorWakeChannel } from './executor-wake-channel.ts';
 import { canonicalJson } from './command-guard.ts';
 import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
 
@@ -200,7 +200,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   const sub = user.id;
   if (typeof sub !== 'string' || !MCP_PRINCIPAL_SUB.test(sub) || user.user_id !== sub || user.tenant_id !== cfg.tenantId ||
       user.kind !== 'agent' || user.status !== 'active' || user.identity_key !== identityKey || provisioned.identity_key !== identityKey) return upstream();
-  const principals = await mcpPrincipalsOf(db);
+  const {raw,principals} = await mcpPrincipalSnapshot(db);
   await validateCoordinator(principals);
   const existing = principals.find(p => p.sub === sub);
   const grantId = coordinationRecord('grant',sub);
@@ -216,7 +216,9 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
         !Array.isArray(beforeGrant.tasks) || beforeGrant.tasks.length !== 0) throw new CompanyError('conflict','已有主体、停用锁或授权不一致；拒绝重新入职覆盖');
     // Existing permission fields must still match exactly. Only the independent owner-controlled
     // wake setting may change on a reissue; use the same CAS + immutable redacted audit as update.
-    if(hasWake && canonicalJson(parseExecutorWakeChannel(known.wakeChannel))!==canonicalJson(dual.wakeChannel)){
+    const rawExisting=obj(raw.find(value=>obj(value).sub===sub));
+    const legacyWake=hasRetiredExecutorWakeChannel(obj(rawExisting.cloudAgent).wakeChannel);
+    if(hasWake && (legacyWake||canonicalJson(parseExecutorWakeChannel(known.wakeChannel))!==canonicalJson(dual.wakeChannel))){
       await manageAgentPermissions(db,{action:'update',sub,wakeChannel:input.wakeChannel,
         requestKey:input.requestKey??('onboard-wake:'+crypto.randomUUID())},{kind:'owner',sub:actor},permissionPorts(cfg));
     }
@@ -239,7 +241,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
         CREATE ONLY $grant CONTENT $coordination;
         UPDATE ONLY $grant SET issuedBy = $issuer, issuedAt = time::now();
         ${hasWake?'CREATE ONLY $wake_event CONTENT $wake_audit;':''}
-        COMMIT;`, {record:MCP_PRINCIPALS_RECORD,before:principals,principals:[...principals,principal],
+        COMMIT;`, {record:MCP_PRINCIPALS_RECORD,before:raw,principals:[...raw,principal],
         grant:grantId,coordination:grant,issuer:actor,...(hasWake?{wake_event:new RecordId('audit','agent_permission:'+eventKey),wake_audit:wakeAudit}:{})});
     } catch { throw new CompanyError('conflict','云 Agent 授权登记失败或并发变化；不签发登录链接'); }
   }

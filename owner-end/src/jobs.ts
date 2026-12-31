@@ -53,9 +53,9 @@ export class PendingJob extends Error {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** 排队一个执行端任务，返回 jobId。 */
-export async function enqueueJob(db: Surreal, job: JobRequest, now: Date = new Date(), reservedWakeId?:string): Promise<string> {
-  if(reservedWakeId!==undefined&&(job.command!=='mcp.executor_wake.run'||!/^([a-f\d]{8}-([a-f\d]{4}-){3}[a-f\d]{12})$/i.test(reservedWakeId))) throw new CompanyError('invalid','wake_job_invalid');
-  const id = reservedWakeId??crypto.randomUUID();
+export async function enqueueJob(db: Surreal, job: JobRequest, now: Date = new Date()): Promise<string> {
+  if(job.command==='mcp.executor_wake.run')throw new CompanyError('forbidden','wake_channel_retired');
+  const id = crypto.randomUUID();
   const content: Record<string, unknown> = {
     command: job.command,
     input: JSON.stringify(job.input),

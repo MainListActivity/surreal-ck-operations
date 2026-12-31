@@ -44,7 +44,7 @@ run('默认模板和稳定预览：全局六条红线；公司三端、自然 dr
   const a=await get(tenant,{scope:'product.iterate',projects:['sck_company','alpha']});
   expect(a.version).toBe(0);expect(a.updatedAt).toBeNull();expect(a.updatedBy).toBeNull();expect(a.current).toEqual(a.defaults);
   expect(a.projectIds).toEqual(['alpha','beta','sck_company']);expect(a.hash).toBe(isoHash(a.preview.playbookMarkdown));
-  for(const x of ['协调者','commit','push','nudge','accept','证据','凭据','24h','VPS','Worker','Mac','confirmed','自然 drain'])expect(a.preview.playbookMarkdown).toContain(x);
+  for(const x of ['协调者','commit','push','nudge','accept','证据','凭据','24h','VPS','Worker','Mac','confirmed','自然 drain','MCP Events','云端 Webhook','游标轮询','pull_only','严禁通过浏览器操作给云端执行者发消息'])expect(a.preview.playbookMarkdown).toContain(x);
   expect(await seatPlaybook(second,{tenantId:tenant,scope:'product.iterate',projects:['alpha','sck_company','alpha']})).toEqual(a.preview);
   const [rows]=await db.query<[unknown[]]>("SELECT id FROM company_meta WHERE kind='dual_playbooks';");expect(rows).toHaveLength(0);
 });

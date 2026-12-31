@@ -8,7 +8,7 @@ import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, parseMcpPrincipalRow, parseDu
   type McpPrincipal, type CloudAgentEnrollment, type DualIdentity } from './mcp-principals.ts';
 import { cloudAgentScopes, isMcpScenarioScope, MCP_SCENARIO_SCOPES, type McpScenarioScope } from './mcp-scopes.ts';
 
-import { parseExecutorWakeChannel, executorWakeChannelView, type ExecutorWakeChannel, type ExecutorWakeChannelView } from './executor-wake-channel.ts';
+import { parseExecutorWakeChannel, parseExecutorWakeChannelInput, hasRetiredExecutorWakeChannel, executorWakeChannelView, type ExecutorWakeChannel, type ExecutorWakeChannelView } from './executor-wake-channel.ts';
 
 const KEY=/^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
 const LANES=/^[A-Za-z0-9_-]{1,128}$/;
@@ -140,7 +140,7 @@ function desiredOf(input:Record<string,unknown>,prior:View|undefined,p:McpPrinci
   const enrolled=p.cloudAgent!;
   const identity=input.identity??prior?.identity??(actor.kind==='coordinator'?'executor':enrolled.identity);
   if(identity!=='coordinator'&&identity!=='executor')return invalid();
-  if(Object.hasOwn(input,'wakeChannel')&&identity!=='executor')return invalid();
+  if(Object.hasOwn(input,'wakeChannel')){if(identity!=='executor')return invalid();parseExecutorWakeChannelInput(input.wakeChannel);}
   if(actor.kind==='coordinator'&&identity!=='executor')return denied();
   if(input.defaultScope!==undefined&&input.scope!==undefined&&input.defaultScope!==input.scope)return invalid();
   const defaultScope=input.defaultScope??input.scope??prior?.defaultScope??enrolled.scope;
@@ -260,7 +260,7 @@ async function readReceipt(db:Surreal,record:RecordId,signature:string):Promise<
   if(found.digest!==signature||!object(found.result)||!object(found.result.permissions))return conflict();
   return found.result;
 }
-const samePermissionView=(current:View,saved:View)=>eq(current,saved.identity==='executor'&&saved.wakeChannel===undefined?
+const samePermissionView=(current:View,saved:View)=>eq(current,saved.identity==='executor'&&(saved.wakeChannel===undefined||hasRetiredExecutorWakeChannel(saved.wakeChannel))?
   {...saved,wakeChannel:executorWakeChannelView(undefined)}:saved);
 const permittedFence=(row:Record<string,unknown>|undefined,sub:string)=>!row||(row.subject===sub&&row.state==='confirmed');
 
@@ -366,7 +366,7 @@ const allowedInput=['action','identityKey','sub','requestKey','expectedRevision'
 /** Owner updates, or coordinator managed executor inspect/onboard/update. Never sends arbitrary IdP requests. */
 export async function manageAgentPermissions(db:Surreal,input:Record<string,unknown>,actor:PermissionActor,ports:PermissionPorts):Promise<unknown>{
   try{
-    if(actor.kind!=='owner'&&Object.hasOwn(input,'wakeChannel'))return denied();
+    if(Object.hasOwn(input,'wakeChannel')){if(actor.kind!=='owner')return denied();parseExecutorWakeChannelInput(input.wakeChannel);}
     exact(input,allowedInput);
     const action=input.action??'update';
     if((action!=='inspect'&&action!=='onboard'&&action!=='update')|| (actor.kind==='owner'&&action==='onboard'))return invalid();
@@ -387,7 +387,7 @@ export async function manageAgentPermissions(db:Surreal,input:Record<string,unkn
     if(replay){
       const c=await currentTarget(db,{sub:replay.permissions.sub},actor,ports);
       if(!samePermissionView(c.view,replay.permissions))return conflict();
-      return {...replay,replayed:true}; // no replay of a one-time link
+      return {...replay,permissions:c.view,replayed:true}; // no replay of a one-time link
     }
     let p=targetOf(snapshot,input,ports.tenantId,actor),beforeGrant:Record<string,unknown>|undefined,previous:View|undefined;
     if(action==='onboard'){
@@ -424,10 +424,11 @@ export async function manageAgentPermissions(db:Surreal,input:Record<string,unkn
     await protectCoordinator(db,previous,next,snapshot);
     const boundGrant=await boundGrantOf(db,snapshot,next,actor),ids=await verifyProjects(db,next);
     const oldWake=parseExecutorWakeChannel(p.cloudAgent?.wakeChannel);
-    const wakeChannel=next.identity==='executor'?(Object.hasOwn(input,'wakeChannel')?parseExecutorWakeChannel(input.wakeChannel):oldWake):parseExecutorWakeChannel(null);
+    const wakeChannel=next.identity==='executor'?(Object.hasOwn(input,'wakeChannel')?parseExecutorWakeChannelInput(input.wakeChannel):oldWake):parseExecutorWakeChannel(null);
     // Two webhook URLs on the same host have identical public views; compare the normalized
     // private config separately. Only the public view enters immutable receipts and audit.
-    const changed=!previous||!eq(previous,next)||!eq(oldWake,wakeChannel);
+    const legacyWake=hasRetiredExecutorWakeChannel(object(object(snapshot.raw.find(value=>object(value)?.sub===p!.sub))?.cloudAgent)?.wakeChannel);
+    const changed=!previous||!eq(previous,next)||!eq(oldWake,wakeChannel)||(legacyWake&&Object.hasOwn(input,'wakeChannel'));
     if(changed)next={...next,revision:(previous?.revision??0)+1};
     const afterGrant=changed?{...(beforeGrant?recordBody(beforeGrant):{}),subject:p.sub,enabled:true,projects:next.projects,
       roles:next.roles,tasks:[],codeProjects:next.codeProjects,permissionRevision:next.revision,
@@ -442,7 +443,7 @@ export async function manageAgentPermissions(db:Surreal,input:Record<string,unkn
     if(committed.eventKey!==result.eventKey){
       const c=await currentTarget(db,{sub:committed.permissions.sub},actor,ports);
       if(!samePermissionView(c.view,committed.permissions))return conflict();
-      return {...committed,replayed:true};
+      return {...committed,permissions:c.view,replayed:true};
     }
     if(input.issueLogin===true||action==='onboard'&&input.issueLogin!==false)return await deliverLink(db,actor,ports,result);
     return result;
