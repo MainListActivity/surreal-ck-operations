@@ -83,6 +83,11 @@
 | 请求协调者更新指定日期日报（命令省略 date 时使用 UTC 日期索引；浏览器表单预填客户端本地日期；不填协调者为全体；仅写催报标记，唯一 requestKey 幂等） | `sck owner mcp.daily_report.request '{"date":"2026-12-30","coordinatorSub":"<协调者sub>","requestKey":"<唯一键>"}'`；`mcp.daily_report.list action=requests` 分页查询待响应标记 |
 | 协调者日报有界分页，读取指定报告及修订版（仅老板只读） | `sck owner mcp.daily_report.list '{"action":"list","dateFrom":"2026-12-01"}'`，`action=get, reportId, version?`；limit 1..50 |
 | 分页浏览双身份协调任务（不含员工工单）：状态、项目/身份、关键词与任务 ID；返回筛选计数和 nextCursor | `sck owner mcp.coordination.list '{"project":"iteration_verify","limit":20}'`；下一页带相同筛选与 after，limit 1..50 |
+| 查本租户持久协调席位（可按协调者过滤） | `sck owner mcp.coordination.seat.list '{}'` |
+| 将未结任务原子交接给同主体新席位，执行者租约保持 | `sck owner mcp.coordination.seat.rebind '{"coordinatorSub":"<sub>","fromCoordinatorId":"conv_old","coordinatorId":"conv_new","requestKey":"handoff-001"}'` |
+| 关闭没有未结任务的席位 | `sck owner mcp.coordination.seat.close '{"coordinatorSub":"<sub>","coordinatorId":"conv_new","requestKey":"close-001"}'` |
+| 查看协调规范的分层原文、默认值、版本与预览 | `sck owner mcp.playbook.get '{}'` |
+| 以当前版本修改指定层，value 为 null 恢复该层默认 | `sck owner mcp.playbook.set '{"layer":"global","value":"本轮须核验真实证据。","expectedVersion":0,"requestKey":"playbook-001"}'` |
 | 完整回放单向指令、阻塞、报告、回复（按协调者/执行者/项目/任务，支持分页） | `sck owner mcp.coordination.audit '{"project":"iteration_verify","taskId":"<任务ID>","limit":20}'` |
 | 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
 | 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
