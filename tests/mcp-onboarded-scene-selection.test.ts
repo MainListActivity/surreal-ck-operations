@@ -51,7 +51,7 @@ test('partial, duplicate, conflicting or legacy-expanded owner bindings fail clo
   ]) expect(()=>selected(all,canonical,invalid)).toThrow();
 });
 
-test('principal read preserves valid multi-scene metadata and disables malformed or coordinator multi-scene',async()=>{
+test('principal read preserves valid multi-scene metadata and rejects malformed records and accepts owner-enrolled multi-scene coordinators',async()=>{
   const {mcpPrincipalsOf}=await import('../src/mcp-principals.ts');
   const principal=(cloudAgent:Record<string,unknown>)=>({sub:'agent_fixture',providers:['cloud-agent'],label:'fixture',enabled:true,cloudAgent:{
     identityKey:'fixture',tenantId:'fixture-tenant',scope:'product.iterate',identity:'executor',...cloudAgent,
@@ -64,7 +64,8 @@ test('principal read preserves valid multi-scene metadata and disables malformed
   const singleton=await read({});
   expect(singleton.enabled).toBe(true);
   expect(singleton.cloudAgent?.defaultScope).toBeUndefined();
-  for(const malformed of [{allowedScopes:['product.iterate']},{...multi,identity:'coordinator'},
+  expect((await read({...multi,identity:'coordinator'})).cloudAgent?.allowedScopes).toEqual(['product.iterate','product.ops','company.self_upgrade']);
+  for(const malformed of [{allowedScopes:['product.iterate']},{...multi,identity:undefined},
     {...multi,defaultScope:'product.ops'},{...multi,allowedScopes:['company.work','product.iterate']}]) {
     expect((await read(malformed)).enabled).toBe(false);
   }

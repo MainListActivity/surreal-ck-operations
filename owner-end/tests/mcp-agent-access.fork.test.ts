@@ -164,7 +164,7 @@ run('real fork owner API and local CLI open coordinator task, append owner dialo
  expect(opened.body.result.loginUrl===link).toBe(true);
  const taskId=opened.body.result.task.taskId;expect(typeof taskId).toBe('string');
  const openedAgain=await cloud('mcp.coordination.open',one);
- expect(openedAgain.body.result.task.taskId).toBe(taskId);
+ expect(openedAgain.body.error).toBeUndefined();expect(openedAgain.status).toBe(200);expect(openedAgain.body.result.task.taskId).toBe(taskId);
  const follow={coordinatorSub:dualSub,project:'prod',taskId,title:'dual fixture',message:'additional synthetic owner dialogue',requestKey:'owner-dual-dialogue-1'};
  const continued=await cli('mcp.coordination.open',follow);
  expect(continued.code).toBe(0);expect(continued.body.taskId).toBe(taskId);
@@ -245,7 +245,7 @@ run('owner CLI and cloud update live scenes, explicit delegation and executor ma
  expect(await rpcList(aliasAuth,'/api/mcp/product-ops')).not.toContain('repo_access');
  expect((await rpc(managedAuth,'tools/list',{},'/api/mcp/product-ops')).status).toBe(401);
  const task=(await cloud('mcp.coordination.open',{coordinatorSub:dualSub,project:'prod',title:'permission fixture',message:'synthetic owner task',requestKey:'permission-fixture-task-001'})).body.result;
- const dispatched=ok(await rpc(coordAuth,'tools/call',{name:'coordination_dispatch',arguments:{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'synthetic permission fixture',requestKey:'permission-fixture-dispatch',executorSub:managedSub,lane:'lane-a'}}));
+ const dispatched=ok(await rpc(coordAuth,'tools/call',{name:'coordination_dispatch',arguments:{coordinatorId:task.coordinatorId,taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'synthetic permission fixture',requestKey:'permission-fixture-dispatch',executorSub:managedSub,lane:'lane-a'}}));
  // Race a genuine HTTP claim against an owner session revoke. Either
  // order is legal, but after the revoke wins no old lease or session is usable.
  const revokedAuth=await token(managedSub,'openid product.iterate',false,'fixture-managed-revoke');

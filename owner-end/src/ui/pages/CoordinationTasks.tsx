@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { runCommand, outcomeText } from '../api.ts';
 import { Dialog, EmptyState, ErrorState, Field, Loading, PageHeader, timeText } from '../common.tsx';
+import { PlaybookPage } from '../PlaybookPage.tsx';
+import { SeatTag } from '../SeatTag.tsx';
 import { CoordinationReport } from '../CoordinationReport.tsx';
 import { presentText } from '../coordination-report.ts';
 import {
@@ -116,6 +118,7 @@ function TaskIndex({ params }: { params:Record<string,string> }) {
     <input value={draft[key]} maxLength={128} placeholder={placeholder} onInput={e=>setDraft({...draft,[key]:e.currentTarget.value})}/></Field>;
   return <div class="page ct-page">
     <PageHeader crumbs={[{label:'老板端',href:hrefOf('today')},{label:'双身份协作'}]} title="协调任务" description="从派发到验收，查看协调者与执行者的指令、报告和回复。" actions={<>
+      <a class="button" href={hrefOf(PAGE,undefined,{...selected,view:'playbook'})}>协调规范</a>
       <button type="button" onClick={()=>void list.refresh()} disabled={list.busy}>{refreshIcon} 刷新列表</button>
       <button type="button" class="primary" onClick={()=>setCreating(true)}><span aria-hidden="true">＋</span> 新建协调任务</button></>}/>
     <section class="panel ct-filters" aria-label="筛选协调任务">
@@ -126,7 +129,7 @@ function TaskIndex({ params }: { params:Record<string,string> }) {
       </div>
       <form class="ct-filter-form" onSubmit={e=>{e.preventDefault();navigate(draft,active);}}>
         {field('project','项目','项目 ID')}{field('coordinatorSub','协调者','名称、账号标识或 sub')}
-        {field('executorSub','执行者','名称、账号标识或 sub')}{field('keyword','关键字 / 任务 ID','搜索标题或任务编号')}
+        {field('coordinatorId','协调席位','完整会话 ID 或 default')}{field('executorSub','执行者','名称、账号标识或 sub')}{field('keyword','关键字 / 任务 ID','搜索标题或任务编号')}
         <div class="button-row"><button type="submit">筛选</button><button type="button" class="ghost" onClick={()=>{setDraft(filtersOf({}));navigate(filtersOf({}),'all');}}>重置</button></div>
       </form>
     </section>
@@ -140,6 +143,7 @@ function TaskIndex({ params }: { params:Record<string,string> }) {
           <StateBadge state={t.state}/></div>
         <h3><a href={hrefOf(PAGE,t.taskId,selected)}>{presentText(t.title)}</a></h3>
         <div class="ct-card-people"><span>协调者 <Who t={t} coordinator/></span><span>执行者 <Who t={t}/></span></div>
+        <div class="ct-seat-line">协调席位 <SeatTag row={t}/></div>
         <p class="ct-latest">{t.latestAction ? <><span>{actionNames[t.latestAction.action] ?? t.latestAction.action}</span>{t.latestAction.message && ' · ' + presentText(t.latestAction.message)}</> : '暂无动作摘要'}</p>
         <div class="ct-card-foot"><time>{t.updatedAt?timeText(t.updatedAt):'更新时间未知'}</time>{t.hasReport && <span class="ct-report-flag">含报告</span>}
           <a href={hrefOf(PAGE,t.taskId,selected)} aria-label={`查看详情：${presentText(t.title)}`}>查看详情 <span aria-hidden="true">→</span></a></div>
@@ -188,7 +192,7 @@ function TaskDetail({id,params}:{id:string;params:Record<string,string>}) {
         <div class="ct-summary-top"><StateBadge state={t.state}/><span class="ct-version">v{t.version}</span>
           <span class="ct-project-tag" title={presentText(t.project)}>{presentText(t.projectLabel || t.project)}</span>{t.hasReport && <span class="ct-report-flag">含报告</span>}</div>
         <dl><div><dt>协调者</dt><dd><Who t={t} coordinator/></dd></div><div><dt>执行者</dt><dd><Who t={t}/></dd></div>
-        <div><dt>最后更新</dt><dd>{t.updatedAt?timeText(t.updatedAt):'时间未知'}</dd></div></dl>
+        <div><dt>协调席位</dt><dd><SeatTag row={t}/></dd></div><div><dt>最后更新</dt><dd>{t.updatedAt?timeText(t.updatedAt):'时间未知'}</dd></div></dl>
         <div class="ct-task-id"><span>任务 ID</span><code>{t.taskId}</code><button type="button" class="ghost tiny" onClick={()=>void copy()}>复制任务 ID</button></div>
       </section>
       <section class="panel ct-timeline" aria-label="状态时间线">
@@ -208,5 +212,6 @@ function TaskDetail({id,params}:{id:string;params:Record<string,string>}) {
 }
 
 export function CoordinationTasksPage({ route }: {route:Route}) {
+  if (!route.id && route.params.view==='playbook') return <PlaybookPage initial={route.params} back={hrefOf(PAGE,undefined,filterArgs(filtersOf(route.params),readState(route.params.state)))}/>;
   return route.id ? <TaskDetail key={route.id} id={route.id} params={route.params}/> : <TaskIndex params={route.params}/>;
 }

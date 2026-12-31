@@ -69,7 +69,7 @@ const rk=()=>crypto.randomUUID();
 const coordinator={...c1,tokenExp:Math.ceil(Date.now()/1000)+3600};
 const open=()=>ownerOpen(db,{coordinatorSub:c1.sub,project:'alpha',title:'合成唤醒工单',message:'独立隔离库；不触及任何真实执行者',requestKey:rk()},'fixture-owner') as Promise<any>;
 type Runner=import('../src/mcp-bound-jobs.ts').ExecutorWakeRunner;
-const issue=(task:any,action:string,more:Record<string,unknown>,runner?:Runner,connection=db)=>dualCall(connection,coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action,requestKey:rk(),...more},undefined,runner) as Promise<any>;
+const issue=(task:any,action:string,more:Record<string,unknown>,runner?:Runner,connection=db)=>dualCall(connection,coordinator,'coordination_dispatch',{coordinatorId:task.coordinatorId,taskId:task.taskId,expectedVersion:task.version,action,requestKey:rk(),...more},undefined,runner) as Promise<any>;
 const existing=(id:string)=>db.select<any>(new RecordId('company_meta','dual:task:'+id));
 const wakeActivity=(id:string)=>db.select<any>(new RecordId('company_meta','dual:activity:'+id));
 const ok:Runner={run:async()=>({status:'sent',at:new Date().toISOString()})};
@@ -104,7 +104,7 @@ run('nudge queued 或 claimed：原子冷却、无版本或租约改变，能够
  const held=(await dualCall(db,a,'work_next',{claim:true,project:'alpha'})).next as any;
  // An older queued task in another test can be the current claim. Select by its actual ID.
  const before=await existing(held.taskId);
- const actual={taskId:held.taskId,version:held.version};
+ const actual={coordinatorId:before!.coordinatorId,taskId:held.taskId,version:held.version};
  const req=rk(),one=await issue(actual,'nudge',{requestKey:req},ok);
  expect(await existing(held.taskId)).toEqual(before);
  expect(await issue(actual,'nudge',{requestKey:req},ok)).toEqual(one);
@@ -126,7 +126,7 @@ run('并发催办与交卷：合法 submit 始终成功，不因活动/催办冲
    const queued=await issue(await open(),'dispatch',{message:'并发合成指令',executorSub:a.sub,lane:'red'},ok);
    const held=(await dualCall(db,a,'work_next',{claim:true,project:'alpha',lane:'red'})).next as any;
    expect(held.taskId).toBe(queued.taskId);
-   const t={taskId:held.taskId,version:held.version};
+   const t={coordinatorId:queued.coordinatorId,taskId:held.taskId,version:held.version};
    const [notice,report]=await Promise.allSettled([issue(t,'nudge',{message:'并发催办'},ok,second),
      dualCall(db,a,'task_submit',{taskId:t.taskId,leaseId:held.leaseId,reportMarkdown:'并发测试实测。',requestKey:rk()})]);
    expect(report.status).toBe('fulfilled');
@@ -166,9 +166,13 @@ run('补充、退回、下步均只通知原执行者一次；通过不投递，
 
 run('短会话截止限制悬挂通知，无回调也保留原工单并落库失败回执',async()=>{
  const t=await open(),actor={...c1,tokenExp:Math.ceil(Date.now()/1000)+2};
- const args={taskId:t.taskId,action:'dispatch',executorSub:a.sub,message:'隔离截止测试',expectedVersion:t.version,requestKey:rk()};
+ const args={coordinatorId:t.coordinatorId,taskId:t.taskId,action:'dispatch',executorSub:a.sub,message:'隔离截止测试',expectedVersion:t.version,requestKey:rk()};
  const since=Date.now();let attempts=0;
- const r=await dualCall(db,actor,'coordination_dispatch',args,undefined,{run:async()=>{attempts++;return new Promise(()=>{});}}) as any;
+ // Original authorization may expire while its committed notification is in flight.
+ const pending=dualCall(db,actor,'coordination_dispatch',args,undefined,{run:async()=>{attempts++;return new Promise(()=>{});}});
+ const r=await pending.catch(async(e:any)=>{if(e.code!=='forbidden')throw e;
+   // The expired call cannot read the outcome; a fresh, otherwise identical authenticated call can replay it.
+   return dualCall(db,{...actor,tokenExp:Math.ceil(Date.now()/1000)+60},'coordination_dispatch',args,undefined,{run:async()=>{throw Error('already dispatched');}});}) as any;
  expect(Date.now()-since).toBeLessThan(7500);expect(attempts).toBe(1);
  expect(r.wake).toMatchObject({attempted:true,status:'failed',reason:'wake_timeout'});
  expect((await existing(t.taskId))?.state).toBe('queued');expect((await wakeActivity(t.taskId))?.lastWake.reason).toBe('wake_timeout');

@@ -42,7 +42,7 @@ type DailyStatKey=typeof dailyStatLabels[number][0];
 export type DailyStats=Partial<Record<DailyStatKey,number>>;
 export interface DailyWindow { generatedAt?:string;windowStart?:string;windowEnd?:string;windowHours?:number }
 export interface DailyRow extends DailyWindow {
-  reportId:string;date:string;project?:string;coordinatorSub:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;
+  reportId:string;date:string;project?:string;coordinatorId?:string;clientKind?:string;coordinatorSub:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;
   title:string;version:number;stats?:DailyStats;updatedAt:string;taskCount:number;
 }
 export interface DailyRevision extends DailyWindow {version:number;title:string;updatedAt:string}
@@ -80,7 +80,7 @@ export const DAILY_REPORT_REQUEST_NOTE_MAX=200;
 export interface DailyCoordinatorOption {sub:string;label?:string;identityKey?:string}
 export interface DailyPendingRequest {
   requestId:string;date:string;requestedAt:string;state:'pending'|'fulfilled';
-  coordinatorSub:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;note?:string;
+  coordinatorSub:string;coordinatorId?:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;note?:string;
 }
 export interface DailyRequestPage {
   pendingRequests:DailyPendingRequest[];pendingCount:number;coordinators:DailyCoordinatorOption[];nextCursor?:string;
@@ -106,7 +106,7 @@ export function dailyRequestListArgs():Record<string,unknown>{return {action:'re
 export function pendingRequestsOf(pages:readonly DailyRequestPage[]):DailyPendingRequest[]{
   const map=new Map<string,DailyPendingRequest>();
   for(const page of pages)for(const row of page.pendingRequests??[]){
-    const key=JSON.stringify([row.requestId,row.coordinatorSub]);
+    const key=JSON.stringify([row.requestId,row.coordinatorSub,row.coordinatorId??'default']);
     if(!map.has(key))map.set(key,row);
   }
   return [...map.values()].filter(row=>row.state==='pending');

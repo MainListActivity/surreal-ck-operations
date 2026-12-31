@@ -10,7 +10,7 @@ import { sha256Hex } from './sha256.ts';
 const states = ['blocked','awaiting_reply','claimed','queued','open','done'] as const;
 type State = typeof states[number];
 type Task = {taskId:string; title:string; state:State; version:number; project:string; scope:string;
-  coordinatorSub:string; executorSub?:string; updatedAtText:string; reportId?:string};
+  coordinatorId?:string; clientKind?:string; coordinatorSub:string; executorSub?:string; updatedAtText:string; reportId?:string};
 type Latest = {taskId:string; action:string; chars:number; at?:string};
 type Profile = {sub:string; label?:string; identityKey?:string};
 const id = /^[\w.:-]{1,128}$/;
@@ -34,7 +34,7 @@ function decodeCursor(value:string):string {
   return raw;
 }
 
-export async function ownerCoordinationList(db:Surreal,input:Record<string,unknown>) {
+export async function ownerCoordinationList(db:Surreal,input:Record<string,unknown>,trustedTenant?:string) {
   const limit=input.limit??20;
   if(typeof limit!=='number'||!Number.isInteger(limit)||limit<1||limit>50) return invalid('limit 范围 1..50');
   const state=option('state',input.state), project=option('project',input.project), taskId=option('taskId',input.taskId),
@@ -43,7 +43,9 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
   if(state && !states.includes(state as State)) return invalid('state');
   if(project && !id.test(project)) return invalid('project');
   if(taskId && !id.test(taskId)) return invalid('taskId');
-  const fingerprint=sha256Hex(JSON.stringify([state??'',project??'',taskId??'',coordinator??'',executor??'',keyword??''])).slice(0,16);
+  const seat=input.coordinatorId;
+  if(seat!==undefined&&(typeof seat!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/.test(seat)))return invalid('coordinatorId');
+  const fingerprint=sha256Hex(JSON.stringify([trustedTenant??'',seat??'',state??'',project??'',taskId??'',coordinator??'',executor??'',keyword??''])).slice(0,16);
   let at:string|undefined, cursorId:string|undefined;
   if(after) {
     const parts=decodeCursor(after).split('|');
@@ -53,13 +55,15 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
   // One snapshot for the counts and the page. Filter expressions are server constants;
   // all input values are typed bindings. Grouping produces at most six rows.
   const where=["kind = 'dual_task' AND state IN $states"];
+  if(trustedTenant!==undefined)where.push('tenantId = $owner_tenant');
+  if(seat)where.push("(coordinatorId ?? 'default') = $seat_id");
   if(project)where.push('project = $project_id');
   if(coordinator)where.push('(coordinatorSub = $coordinator OR coordinatorSub IN $coord_subs)');
   if(executor)where.push('($executor IN (participants ?? []) OR target = $executor OR lease.sub = $executor OR lastExecutor = $executor OR target IN $exec_subs OR lease.sub IN $exec_subs OR lastExecutor IN $exec_subs OR array::len(array::intersect(participants ?? [], $exec_subs)) > 0)');
   if(keyword)where.push('(string::contains(string::lowercase(title), $keyword) OR string::contains(string::lowercase(taskId), $keyword))');
   const predicate=where.join(' AND ');
   const identities=(name:'coordinator'|'executor',names:'coord_subs'|'exec_subs') =>
-    'LET $'+names+' = $directory.filter(|$p| $p.cloudAgent.identity = "'+name+'" AND ($p.label = $'+name+' OR $p.cloudAgent.identityKey = $'+name+')).map(|$p| $p.sub);';
+    'LET $'+names+' = $directory.filter(|$p| $p.cloudAgent.identity = "'+name+'" AND ($owner_tenant = NONE OR $p.cloudAgent.tenantId=$owner_tenant) AND ($p.label = $'+name+' OR $p.cloudAgent.identityKey = $'+name+')).map(|$p| $p.sub);';
   const pageWhere=predicate+(state?' AND state = $state':'')+(after?' AND (updatedAt < <datetime>$cursor_at OR (updatedAt = <datetime>$cursor_at AND taskId > $cursor_id))':'');
   const results=await db.query<unknown[]>(`
     BEGIN;
@@ -68,11 +72,11 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
     ${executor?identities('executor','exec_subs'):''}
     RETURN {
       counts:(SELECT state,count() AS n FROM $tasks WHERE ${predicate} GROUP BY state),
-      tasks:(SELECT taskId,title,state,version,project,scope,coordinatorSub,(lease.sub ?? target ?? lastExecutor) AS executorSub,reportId,
+      tasks:(SELECT taskId,title,state,version,project,scope,coordinatorSub,coordinatorId,clientKind,(lease.sub ?? target ?? lastExecutor) AS executorSub,reportId,
         updatedAt,<string>updatedAt AS updatedAtText FROM $tasks WHERE ${pageWhere} ORDER BY updatedAt DESC,taskId ASC LIMIT $page_limit)
     };
     COMMIT;`,{tasks:taskId?new RecordId('company_meta','dual:task:'+taskId):taskRange,states:[...states],project_id:project,
-      directory_record:MCP_PRINCIPALS_RECORD,coordinator,executor,keyword:keyword?.toLowerCase(),state,cursor_at:at,cursor_id:cursorId,page_limit:limit+1});
+      directory_record:MCP_PRINCIPALS_RECORD,owner_tenant:trustedTenant,seat_id:seat,coordinator,executor,keyword:keyword?.toLowerCase(),state,cursor_at:at,cursor_id:cursorId,page_limit:limit+1});
   const snapshot=results.find(r=>!!r && typeof r==='object' && 'counts' in r && 'tasks' in r) as {counts:{state:State;n:number}[];tasks:Task[]}|undefined;
   if(!snapshot || !Array.isArray(snapshot.tasks)||!Array.isArray(snapshot.counts))throw new CompanyError('unavailable','无法读取协调任务概览');
   const counts={all:0,blocked:0,awaiting_reply:0,claimed:0,queued:0,open:0,done:0};
@@ -85,11 +89,11 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
   const noCurrent=page.filter(r=>!r.reportId);
   const lookups=await db.query<unknown[]>(`
     SELECT taskId,action,string::len(message ?? '') AS chars,at FROM $latest WHERE kind='dual_event';
-    RETURN ((SELECT VALUE principals FROM ONLY $directory_record) ?? []).filter(|$p| $p.sub IN $subjects)
+    RETURN ((SELECT VALUE principals FROM ONLY $directory_record) ?? []).filter(|$p| $p.sub IN $subjects AND ($owner_tenant=NONE OR $p.cloudAgent.tenantId=$owner_tenant))
       .map(|$p| {sub:$p.sub,label:$p.label,identityKey:$p.cloudAgent.identityKey});
     SELECT id,name FROM $projects;
     ${noCurrent.map((_,i)=>`SELECT VALUE taskId FROM $history${i} WHERE kind='dual_event' AND action='report' LIMIT 1;`).join('\n')}
-  `,{latest:page.map(r=>new RecordId('audit','dual:'+r.taskId+':'+String(r.version).padStart(10,'0'))),directory_record:MCP_PRINCIPALS_RECORD,subjects,
+  `,{latest:page.map(r=>new RecordId('audit','dual:'+r.taskId+':'+String(r.version).padStart(10,'0'))),directory_record:MCP_PRINCIPALS_RECORD,subjects,owner_tenant:trustedTenant,
       projects:[...new Set(page.map(r=>r.project))].map(p=>new RecordId('project',p)),...Object.fromEntries(noCurrent.map((r,i)=>['history'+i,reportRange(r.taskId)]))});
   const latest=new Map((lookups[0] as Latest[]).map(e=>[e.taskId,e]));
   const people=new Map((lookups[1] as Profile[]).map(p=>[p.sub,p]));
@@ -99,7 +103,7 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
   const tasks=page.map(r=>{
     const c=people.get(r.coordinatorSub),e=r.executorSub?people.get(r.executorSub):undefined,last=latest.get(r.taskId);
     return {taskId:r.taskId,title:dualDisplayText(r.title),state:r.state,version:r.version,project:r.project,projectLabel:label(projects.get(r.project)),
-      scope:r.scope,coordinatorSub:r.coordinatorSub,coordinatorLabel:label(c?.label),coordinatorIdentityKey:label(c?.identityKey),
+      scope:r.scope,coordinatorId:r.coordinatorId??'default',...(r.clientKind?{clientKind:r.clientKind}:{}),coordinatorSub:r.coordinatorSub,coordinatorLabel:label(c?.label),coordinatorIdentityKey:label(c?.identityKey),
       executorSub:r.executorSub,executorLabel:label(e?.label),executorIdentityKey:label(e?.identityKey),updatedAt:r.updatedAtText,
       latestAction:last?{action:last.action,...(last.at?{at:last.at}:{}),
         ...(last.chars?{message:(last.action==='report'?'已交测试报告':'已记录正文')+' · '+last.chars+' 字，点击查看详情'}:{})}:null,

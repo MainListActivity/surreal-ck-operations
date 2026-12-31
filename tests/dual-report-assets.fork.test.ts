@@ -1,3 +1,4 @@
+import { coordinationSeat } from '../src/dual-seats.ts';
 /**
  * Phase one: exercise the actual company SurrealDB fork, including independent connections.
  * Nothing connects to production; all identities, projects, messages and lease proofs are synthetic.
@@ -57,6 +58,7 @@ beforeAll(async()=>{
    ...(x.coordinatorSub?{coordinatorSub:x.coordinatorSub}:{}),...(x.lanes?{lanes:x.lanes}:{})}
  }))});
  for(const x of actors)await db.query('CREATE ONLY $row CONTENT $grant;',{row:coordinationRecord('grant',x.sub),grant:{subject:x.sub,enabled:true,projects:x.projects,tasks:[],roles:['engineering','qa'],codeProjects:[]}});
+ for(const user of [c1,c2,c3])await coordinationSeat(db,user,{action:'open',scope:user.scope,projects:user.projects,coordinatorId:'caller-fixture',requestKey:'first-seat'});
  second=new Surreal();await second.connect(url);await second.signin({username:'root',password:rootPass});
  await second.use({namespace:NS,database:'main'});
 },90000);
@@ -67,9 +69,9 @@ afterAll(async()=>{
 });
 
 const key=()=>crypto.randomUUID();
-const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,args) as Promise<any>;
+const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,who.identity==='coordinator'?{coordinatorId:'caller-fixture',...args}:args) as Promise<any>;
 const open=async(who:DualActor, project:string, title:string)=>{
- const result=await ownerOpen(db,{coordinatorSub:who.sub,project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
+ const result=await ownerOpen(db,{coordinatorSub:who.sub,coordinatorId:'caller-fixture',project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
  expect(result.state).toBe('open');expect(result.version).toBe(1);return result;
 };
 const command=(who:DualActor,taskId:string,version:number,action:string,message:string,extra:Record<string,unknown>={})=>

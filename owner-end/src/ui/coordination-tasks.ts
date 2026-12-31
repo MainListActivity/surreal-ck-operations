@@ -14,7 +14,7 @@ export const actionNames: Record<string, string> = {
 
 export interface TaskRow {
   taskId: string; title: string; state: TaskState; version: number; project: string; projectLabel?: string; scope: string;
-  coordinatorSub: string; coordinatorLabel?: string; coordinatorIdentityKey?: string;
+  coordinatorId?: string; clientKind?: string; coordinatorSub: string; coordinatorLabel?: string; coordinatorIdentityKey?: string;
   executorSub?: string; executorLabel?: string; executorIdentityKey?: string;
   updatedAt?: string; latestAction?: { action: string; message?: string; at?: string } | null; hasReport: boolean;
 }
@@ -24,9 +24,9 @@ export interface AuditEvent {
   message?: string; reportMarkdown?: string; assets?: ReportAsset[];
 }
 export interface AuditList { events: AuditEvent[]; nextCursor?: string }
-export interface TaskFilters { project: string; coordinatorSub: string; executorSub: string; keyword: string }
+export interface TaskFilters { project: string; coordinatorId: string; coordinatorSub: string; executorSub: string; keyword: string }
 export function filtersOf(params: Record<string,string>): TaskFilters {
-  return { project: params.project ?? '', coordinatorSub: params.coordinatorSub ?? '', executorSub: params.executorSub ?? '', keyword: params.keyword ?? '' };
+  return { project: params.project ?? '', coordinatorId: params.coordinatorId ?? '', coordinatorSub: params.coordinatorSub ?? '', executorSub: params.executorSub ?? '', keyword: params.keyword ?? '' };
 }
 export function filterArgs(filters: TaskFilters, state: StatusFilter): Record<string,string> {
   const args: Record<string,string> = {};

@@ -149,7 +149,7 @@ function desiredOf(input:Record<string,unknown>,prior:View|undefined,p:McpPrinci
   if(!Array.isArray(allowedRaw)||allowedRaw.length===0||allowedRaw.length>3||
     allowedRaw.some(x=>typeof x!=='string'||!isMcpScenarioScope(x)))return invalid();
   const allowedScopes=[...new Set(allowedRaw as McpScenarioScope[])].sort();
-  if(!allowedScopes.includes(defaultScope)||(identity==='coordinator'&&allowedScopes.length!==1))return invalid();
+  if(!allowedScopes.includes(defaultScope))return invalid();
   const fields=grantFields(p.sub,input.projects??prior?.projects,input.roles??prior?.roles,input.codeProjects??prior?.codeProjects??[]);
   if(!allowedScopes.some(s=>s!=='product.ops')&&fields.codeProjects.length)return invalid();
   let coordinatorSub:unknown,lanes:unknown;
@@ -207,7 +207,7 @@ async function leasePlans(db:Surreal,next:View):Promise<LeasePlan[]>{
     return [{record:new RecordId('company_meta','dual:task:'+row.taskId),event:new RecordId('audit','dual:'+key),
       beforeVersion:Number(row.version),leaseId:lease.id,next:{...task,version,state:'queued'},
       entry:{kind:'dual_event',eventKey:key,taskId:row.taskId,version,project:row.project,tenantId:row.tenantId,
-        scope:row.scope,coordinatorSub:row.coordinatorSub,state:'queued',action:'lease_revoked',actor:'system',
+        scope:row.scope,coordinatorSub:row.coordinatorSub,...(row.coordinatorId?{coordinatorId:row.coordinatorId}:{}),state:'queued',action:'lease_revoked',actor:'system',
         executorSub:next.sub,at:new Date().toISOString(),...(row.lane?{lane:row.lane}:{})}}];
   });
 }
