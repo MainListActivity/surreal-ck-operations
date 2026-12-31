@@ -32,7 +32,7 @@ import { planMessage, readMessageChains } from './message-chain.ts';
 import type { AgentAction, AgentActivity } from './agent-activity.ts';
 import { redactSecrets } from './ops/redact.ts';
 import { deploymentLandscape, legacyLandscapeView } from './landscape.ts';
-import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal } from './mcp-principals.ts';
+import { mcpPrincipalUpsert, mcpPrincipalsOf, parseMcpPrincipal, displayMcpPrincipal } from './mcp-principals.ts';
 import { mcpAgentOwnerCommand, type McpAgentAdminConfig } from './mcp-agent-access.ts';
 import { mcpBudgetSet, mcpPendingPrincipals } from './mcp-ops.ts';
 import { verifyAuthConfigOf, verifyAuthConfigSet } from './mcp-verify-auth-ticket.ts';
@@ -403,12 +403,12 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
 
     // ---- 公司 MCP 主体登记 ----
     // 哪些授权主体可以用公司 MCP 工具、各自允许的员工 provider；默认拒绝。仅老板（HARD_OWNER_ONLY）。
-    case 'mcp.principal.list': return { principals: await mcpPrincipalsOf(db) };
+    case 'mcp.principal.list': return { principals: (await mcpPrincipalsOf(db)).map(displayMcpPrincipal) };
     case 'mcp.principal.set': {
       const scope = input.coordination;
       if (scope !== undefined && (!scope || typeof scope !== 'object' || Array.isArray(scope))) throw new CompanyError('invalid', 'coordination 必须为对象');
       const grant = scope === undefined ? undefined : parseCoordinationGrant({ ...(scope as Record<string, unknown>), subject: input.sub, enabled: input.enabled });
-      return { principals: await mcpPrincipalUpsert(db, parseMcpPrincipal(input), grant, a) };
+      return { principals: (await mcpPrincipalUpsert(db, parseMcpPrincipal(input), grant, a)).map(displayMcpPrincipal) };
     }
     case 'mcp.principal.pending': return { pending: await mcpPendingPrincipals(db) };
     case 'mcp.coordination.open':

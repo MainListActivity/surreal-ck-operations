@@ -1,3 +1,5 @@
+import {safeWakeResult,type WakeResult} from './executor-wake-result.ts';
+export {safeWakeResult,WAKE_OUTCOMES,type WakeResult,type WakeStatus} from './executor-wake-result.ts';
 /**
  * MCP verify_auth_ticket / cloud_diagnose 的执行端作业契约（v0.13.153）。
  *
@@ -15,17 +17,18 @@ import {
 import { mcpTicketDeliverySealOf, type McpTicketDeliverySeal } from './mcp-ticket-seal.ts';
 import { SYNTHETIC_ALIAS_PREFIX, verifyAuthTicketAuditSafe } from './mcp-verify-auth-ticket.ts';
 import { ROLES, type Role } from './contracts.ts';
-import { isMcpScenarioScope } from './mcp-scopes.ts';
+import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
 /** 执行端认领的固定命令名（非 ops_*，不要求员工任务租约）。 */
 export const MCP_VERIFY_AUTH_JOB = 'mcp.verify_auth.issue';
 export const MCP_CLOUD_DIAGNOSE_JOB = 'mcp.cloud_diagnose.run';
 export const MCP_CLOUD_ASSET_JOB = 'mcp.cloud_asset.exec';
+export const MCP_EXECUTOR_WAKE_JOB = 'mcp.executor_wake.run';
 /** v0.13.157：隔离设备验证（下载/安装/启动/synthetic-登录验证/清理）经既有绑定作业通道交给执行端。 */
 export const MCP_DEVICE_VERIFY_JOB = 'mcp.device_verify.run';
 
 export const MCP_BOUND_JOB_COMMANDS = [
-  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB, MCP_CLOUD_ASSET_JOB,
+  MCP_VERIFY_AUTH_JOB, MCP_CLOUD_DIAGNOSE_JOB, MCP_DEVICE_VERIFY_JOB, MCP_CLOUD_ASSET_JOB, MCP_EXECUTOR_WAKE_JOB,
 ] as const;
 export type McpBoundJobCommand = (typeof MCP_BOUND_JOB_COMMANDS)[number];
 
@@ -217,6 +220,7 @@ export function mcpBoundAuthAlive(auth: McpBoundAuth, now = Date.now()): boolean
 
 /** 作业结果落库前剥除票据/秘密；verify_auth 成功回执在 VPS 侧同步读取后立即覆写为此形态。 */
 export function mcpBoundJobResultAuditSafe(command: string, value: unknown): unknown {
+  if (command === MCP_EXECUTOR_WAKE_JOB) return safeWakeResult(value);
   if (command === MCP_VERIFY_AUTH_JOB) return verifyAuthTicketAuditSafe(value);
   if (command === MCP_CLOUD_DIAGNOSE_JOB) return cloudDiagnoseAuditSafe(value);
   if (command === MCP_DEVICE_VERIFY_JOB) return deviceVerifyAuditSafe(value);
@@ -240,4 +244,33 @@ export function parseMcpCloudAssetJobInput(raw:unknown):CloudAssetJobRequest {
   const timeoutSec=boundedCloudAssetTimeout(row.timeoutSec);
   const plan=cloudAssetJobPlan(project,row.assetId,scope,row.plan);
   return {...auth,project,sessionId,tenantId,scope,assetId:row.assetId,plan,timeoutSec};
+}
+
+/** Identifiers only. The delivery configuration is ALWAYS re-read by the selected
+ * runner, never accepted from the caller, the gateway or an ops_job. */
+export interface McpExecutorWakeJobInput extends McpBoundAuth {
+  sessionId:string; tenantId:string; scope:McpScenarioScope;
+  executorSub:string; taskId:string; version:number; project:string;
+  wakeKind:'webhook'|'runner_web_bridge'; wakeId:string;
+}
+export const WAKE_JOB_MAX_MS=20_000;
+export interface ExecutorWakeRunner {run(input:McpExecutorWakeJobInput):Promise<WakeResult>}
+const UUID=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const AUTH_ID=/^[A-Za-z0-9][A-Za-z0-9_.:-]{1,127}$/;
+export function parseMcpExecutorWakeJobInput(raw:unknown):McpExecutorWakeJobInput {
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))fail('invalid','wake_job_invalid');
+  const row=raw as Record<string,unknown>;
+  const keys=['subject','projects','roles','expiresAt','sessionId','tenantId','scope','executorSub','taskId','version','project','wakeKind','wakeId'];
+  if(Object.keys(row).length!==keys.length||Object.keys(row).some(k=>!keys.includes(k)))fail('invalid','wake_job_invalid');
+  // Do not echo roles/fields supplied by a malformed job into an error.
+  try{
+    const auth=boundAuthOf(row),project=projectIdOf(row.project);
+    const {subject,sessionId,tenantId,scope,executorSub,taskId,version,wakeKind,wakeId}=row;
+    if(auth.projects.length!==1||auth.projects[0]!==project||
+      typeof subject!=='string'||!AUTH_ID.test(subject)||typeof sessionId!=='string'||!AUTH_ID.test(sessionId)||
+      typeof tenantId!=='string'||!AUTH_ID.test(tenantId)||typeof executorSub!=='string'||!AUTH_ID.test(executorSub)||executorSub===subject||
+      typeof scope!=='string'||!isMcpScenarioScope(scope)||typeof taskId!=='string'||!UUID.test(taskId)||typeof version!=='number'||!Number.isSafeInteger(version)||version<1||
+      (wakeKind!=='runner_web_bridge'&&wakeKind!=='webhook')||typeof wakeId!=='string'||!UUID.test(wakeId))fail('invalid','wake_job_invalid');
+    return {...auth,subject,sessionId,tenantId,scope,executorSub,taskId,version,project,wakeKind,wakeId};
+  }catch{fail('invalid','wake_job_invalid');}
 }

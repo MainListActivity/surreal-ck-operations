@@ -10,7 +10,7 @@ import { RecordId,type Surreal } from 'surrealdb';
 import { CompanyError } from '../../src/core-errors.ts';
 import {
   MCP_CLOUD_DIAGNOSE_JOB,
-  MCP_CLOUD_ASSET_JOB,
+  MCP_CLOUD_ASSET_JOB, MCP_EXECUTOR_WAKE_JOB,WAKE_JOB_MAX_MS,parseMcpExecutorWakeJobInput,safeWakeResult,type ExecutorWakeRunner,
   MCP_DEVICE_VERIFY_JOB,
   MCP_VERIFY_AUTH_JOB,
   mcpBoundJobResultAuditSafe,
@@ -43,23 +43,24 @@ async function runBoundJob(
   subject: string,
 ): Promise<{ jobId: string; result: unknown }> {
   const clock=()=>(deps.now?.()??new Date()).getTime();
-  const assetDeadline=command===MCP_CLOUD_ASSET_JOB?Date.parse(String(input.expiresAt)):undefined;
+  const assetDeadline=(command===MCP_CLOUD_ASSET_JOB||command===MCP_EXECUTOR_WAKE_JOB)?Date.parse(String(input.expiresAt)):undefined;
   const db = await deps.db();
   try{
-    if(assetDeadline!==undefined&&(!Number.isFinite(assetDeadline)||assetDeadline<=clock()+CLOUD_ASSET_MIN_REMAINING_MS))
+    if(assetDeadline!==undefined&&(!Number.isFinite(assetDeadline)||assetDeadline<=clock()+(command===MCP_EXECUTOR_WAKE_JOB?0:CLOUD_ASSET_MIN_REMAINING_MS)))
       throw new CompanyError('forbidden','asset_authorization_expires');
     const jobId = await enqueueJob(db, {
       command,
       input,
       actorKind: 'agent',
       actor: `mcp:${subject}`.slice(0, 200),
-    }, deps.now?.());
+    }, deps.now?.(),command===MCP_EXECUTOR_WAKE_JOB?String(input.wakeId):undefined);
     // Include actual queue and DB connection/enqueue time, not a fresh
     // timeout window counted from a successful enqueue.
     const waitMs=assetDeadline===undefined?(deps.waitMs??JOB_WAIT_MS):
       Math.max(0,Math.min(deps.waitMs??Infinity,assetDeadline-clock()));
     const outcome = await waitForJob(db, jobId, waitMs, assetDeadline!==undefined);
     if (outcome.state === 'pending' || (assetDeadline!==undefined && clock()>=assetDeadline)) {
+      if(command===MCP_EXECUTOR_WAKE_JOB)await db.query("UPDATE $job SET state='error', error='temporarily_unavailable: wake_wait_timeout',finished_at=time::now() WHERE state='queued';",{job:new RecordId('ops_job',jobId)}).catch(()=>undefined);
       if(command===MCP_CLOUD_ASSET_JOB)await db.query("UPDATE ONLY $job SET state='error', error='temporarily_unavailable: asset_wait_timeout',finished_at=time::now() WHERE state='queued';",{job:new RecordId('ops_job',jobId)}).catch(()=>undefined);
       throw new CompanyError('temporarily_unavailable', '执行端未在时限内完成 MCP 绑定作业', true, {
         need: ['native-runner', command], jobId,
@@ -67,17 +68,24 @@ async function runBoundJob(
     }
     if (outcome.state === 'error') throw jobFailure(outcome);
     return { jobId, result: outcome.result };
-  }finally{if(command===MCP_CLOUD_ASSET_JOB)await db.close().catch(()=>undefined);}
+  }finally{if(command===MCP_CLOUD_ASSET_JOB||command===MCP_EXECUTOR_WAKE_JOB)await db.close().catch(()=>undefined);}
 }
 
 /** 构造可注入 McpDeps 的真实执行器（verify_auth / cloud_diagnose / device_verify）。 */
 export function createMcpJobRunners(deps: McpJobRunnerDeps): {
   verifyAuthTicket: VerifyAuthTicketRunner;
   cloudDiagnose: CloudDiagnoseRunner;
+  executorWake: ExecutorWakeRunner;
   cloudAssetExec: CloudAssetExecRunner;
   deviceVerify: DeviceVerifyRunner;
 } {
   return {
+    executorWake:{async run(input){
+      const job=parseMcpExecutorWakeJobInput(input),now=(deps.now?.()??new Date()).getTime(),deadline=Date.parse(job.expiresAt);
+      if(deadline<=now||deadline>now+WAKE_JOB_MAX_MS)throw new CompanyError('forbidden','wake_deadline');
+      const {result}=await runBoundJob(deps,MCP_EXECUTOR_WAKE_JOB,job as unknown as Record<string,unknown>,job.subject);
+      return safeWakeResult(result);
+    }},
     verifyAuthTicket: {
       async issue(input) {
         // expiresAt：短效作业授权窗（默认 2 分钟），执行端交付前再核 grant。
