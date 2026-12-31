@@ -22,6 +22,21 @@ async function fixture(scope:string,path:string,opts:{revoked?:boolean;inactive?
     cloudAgent:{identityKey:'fixture',tenantId:tenant,scope,identity:'executor'}};
   const grant={subject:sub,enabled:true,projects:['iteration_verify'],tasks:[],roles:['qa'],codeProjects:[]};
   const {db}=fakeDb(sql=>sql.includes('FROM $record')&&sql.includes('principals')?[{principals:[principal]}]:[]);
+  // Stage2's logical default session is resolved from the enrolled executor,
+  // not the client's claimed identity or OAuth sid. The test database must
+  // answer these actual RETURN-object projections just like SurrealDB does.
+  const previousQuery=(db as unknown as {query:(sql:string,vars?:Record<string,unknown>)=>Promise<unknown[]>}).query.bind(db);
+  (db as unknown as {query:(sql:string,vars?:Record<string,unknown>)=>Promise<unknown[]>}).query=async(sql,vars={})=>{
+    if(sql.includes('rows:((SELECT VALUE principals FROM ONLY $registry)')){
+      expect(vars.sub).toBe(sub);expect(vars.tenant).toBe(tenant);
+      return [{rows:[{sub,enabled:principal.enabled,...principal.cloudAgent}]}];
+    }
+    if(sql.includes('RETURN {grant:(SELECT subject,enabled,projects FROM ONLY $grant)')){
+      expect(String(vars.grant)).toBe(String(coordinationRecord('grant',sub)));
+      return [{grant:opts.noGrant?undefined:grant,fence:opts.revoked?{state:'pending',subject:sub}:undefined}];
+    }
+    return previousQuery(sql,vars);
+  };
   (db as {select?:unknown}).select=async(id:RecordId)=>String(id)===String(coordinationRecord('grant',sub))
     ?opts.noGrant?undefined:grant:opts.revoked&&String(id).includes('mcp_agent_revoke')?{state:'pending',subject:sub}:undefined;
   const deps:McpDeps={cfg,sessions:fakeSessions(db),keys:k.keys,
