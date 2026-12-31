@@ -6,6 +6,8 @@
  *
  * v0.13.154：verify_auth 经 ECDH 短效密封交付——私钥只留本进程内存，作业库无明文 ticket。
  */
+import { executeCloudWake } from '../../src/mcp-executor-wake-exec.ts';
+import type { McpEventsHost } from './mcp-events-host.ts';
 import { RecordId,type Surreal } from 'surrealdb';
 import { isoDateTimeOf } from '../../src/iso-time.ts';
 import { CompanyError } from '../../src/core-errors.ts';
@@ -26,6 +28,7 @@ import { enqueueJob, scrubJobResult, waitForJob, jobFailure, JOB_WAIT_MS } from 
 export interface McpJobRunnerDeps {
   /** 每次调用取网关库会话（与 MCP 请求同源）。 */
   db: () => Promise<Surreal>;
+  cloudWebhook?:McpEventsHost['staticWebhook'];
   waitMs?: number;
   now?: () => Date;
 }
@@ -93,6 +96,12 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
   return {
     executorWake:{async run(input){
       const job=parseMcpExecutorWakeJobInput(input);
+      if(job.wakeKind==='webhook'){
+        if(!deps.cloudWebhook)throw new CompanyError('not_configured','webhook_unavailable');
+        const db=await deps.db();
+        try{return await executeCloudWake(job,db,(channel,delivery)=>deps.cloudWebhook!(channel,delivery,delivery.expiresAt));}
+        finally{await db.close().catch(()=>undefined);}
+      }
       const {result}=await runBoundJob(deps,MCP_EXECUTOR_WAKE_JOB,job as unknown as Record<string,unknown>,job.subject);
       return safeWakeResult(result);
     }},

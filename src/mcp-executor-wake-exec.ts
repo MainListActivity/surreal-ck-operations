@@ -32,14 +32,24 @@ export async function routedWakeRunner(db:Surreal,job:McpExecutorWakeJobInput):P
   if(!p?.enabled||p.cloudAgent?.identity!=='executor')return undefined;
   const channel=parseExecutorWakeChannel(p.cloudAgent.wakeChannel);
   if(channel.kind!==job.wakeKind)return undefined;
-  // Webhook signing uses an owner-provisioned, dedicated host namespace, never a caller-selected host.
-  return channel.kind==='webhook'?'native:mac-native':channel.runnerId;
+  // Static HTTPS wakeups are delivered only by the cloud backend. Old queued webhooks fail closed.
+  return channel.kind==='runner_web_bridge'?channel.runnerId:undefined;
 }
 
+// Dedicated server-only call site. No queued argument chooses this mode.
+export async function executeCloudWake(raw:unknown,db:Surreal,deliver:(channel:Extract<ExecutorWakeChannel,{kind:'webhook'}>,delivery:WakeDelivery)=>Promise<WakeResult>):Promise<WakeResult>{
+  const job=parseMcpExecutorWakeJobInput(raw);
+  if(job.wakeKind!=='webhook')return deny();
+  return executeWake(raw,db,{runnerId:'cloud:webhook',actor:'mcp:'+job.subject,jobId:job.wakeId,
+    deliver:(channel,delivery)=>channel.kind==='webhook'?deliver(channel,delivery):deny()},Date.now,true);
+}
 export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecutionHost|undefined,clock:()=>number=Date.now):Promise<WakeResult>{
+  return executeWake(raw,db,host,clock,false);
+}
+async function executeWake(raw:unknown,db:Surreal,host:WakeExecutionHost|undefined,clock:()=>number,cloud:boolean):Promise<WakeResult>{
   let job:McpExecutorWakeJobInput;
   try{job=parseMcpExecutorWakeJobInput(raw);}catch{throw new CompanyError('invalid','wake_job_invalid');}
-  if(!host||!validRunner(host.runnerId)||host.jobId!==job.wakeId||host.actor!=='mcp:'+job.subject)return deny();
+  if(!host||(cloud ? host.runnerId!=='cloud:webhook'||job.wakeKind!=='webhook' : !validRunner(host.runnerId)||job.wakeKind!=='runner_web_bridge')||host.jobId!==job.wakeId||host.actor!=='mcp:'+job.subject)return deny();
   const claimHost=host;
   const reservation=meta('dual:wake:',job.wakeId);
   const reject=():never=>deny();
@@ -51,7 +61,7 @@ export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecution
       mcpAgentSessionAllowed(db,job.subject,job.sessionId),
       db.select<Row>(meta('mcp_agent_revoke:sub:',job.subject)),db.select<Row>(meta('mcp_agent_revoke:sub:',job.executorSub)),
       db.select<Row>(meta('dual:task:',job.taskId)),db.select<Row>(reservation),
-      db.select<Row>(new RecordId('ops_job',job.wakeId)),db.query<[string]>('RETURN <string>time::now();'),
+      cloud?Promise.resolve(undefined):db.select<Row>(new RecordId('ops_job',job.wakeId)),db.query<[string]>('RETURN <string>time::now();'),
     ]);
     const dbNow=Date.parse(isoDateTimeOf(stamp));
     if(!Number.isFinite(dbNow))throw new CompanyError('forbidden','wake_deadline');
@@ -91,10 +101,10 @@ export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecution
     const blocks=(f:Row|undefined,sub:string)=>!!f&&(f.subject!==sub||f.state!=='confirmed'||
       !isoDateTimeOf(f.updatedAt)||Date.parse(isoDateTimeOf(f.updatedAt))>=opened);
     if(blocks(csf,job.subject)||blocks(esf,job.executorSub))return reject();
-    if(!op||op.command!==MCP_EXECUTOR_WAKE_JOB||op.actor_kind!=='agent'||op.actor!==claimHost.actor||op.state!=='running'||op.runner!==claimHost.runnerId)return reject();
+    if(!cloud&&(!op||op.command!==MCP_EXECUTOR_WAKE_JOB||op.actor_kind!=='agent'||op.actor!==claimHost.actor||op.state!=='running'||op.runner!==claimHost.runnerId))return reject();
     const channel=parseExecutorWakeChannel(ta.wakeChannel);
     if(channel.kind==='pull_only'||channel.kind!==job.wakeKind||
-      (channel.kind==='runner_web_bridge'?channel.runnerId:'native:mac-native')!==claimHost.runnerId)return reject();
+      (channel.kind==='runner_web_bridge'?channel.runnerId:'cloud:webhook')!==claimHost.runnerId)return reject();
     return {channel,delivery:{event:String(r.event),taskId:job.taskId,version:job.version,
       project:job.project,wakeId:job.wakeId,at,expiresAt:new Date(clock()+remainingMs).toISOString()}};
   }

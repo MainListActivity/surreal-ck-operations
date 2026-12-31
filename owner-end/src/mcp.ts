@@ -12,6 +12,9 @@ import { isDualActivityTool } from '../../src/dual-progress.ts';
 import { dualCall, renewDualLease, heldDualToolLease, type DualActor } from '../../src/dual-queue.ts';
 import { coordinationSeat, resolveDualSeat } from '../../src/dual-seats.ts';
 import { dailyReport, dailyReportInput } from '../../src/daily-report.ts';
+import { McpServer as ModernMcpServer, createMcpHandler } from '@modelcontextprotocol/server';
+import {appendDraftDiscovery, checkEventsRouting, eventProfile, isEventMethod, isModernMcp, legacyEvents, modernEventsExtension, type EventProfile} from './mcp-events.ts';
+import type {EventHost} from '../../src/dual-events.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose';
@@ -144,6 +147,7 @@ export interface McpDeps {
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   deviceVerify?: DeviceVerifyRunner;
+  eventsHost?:EventHost;
   executorWake?: import('../../src/mcp-bound-jobs.ts').ExecutorWakeRunner;
   reportStore?: import('../../src/r2-report-store.ts').ReportStore;
 }
@@ -940,14 +944,17 @@ const executorManageInput=z.object({
   lanes:z.array(executorPermissionKey).max(100).optional(),label:z.string().max(80).optional(),issueLogin:z.boolean().optional()
 }).strict();
 
-function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
-  const server = new McpServer(
+function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:EventProfile='draft'): McpServer {
+  const Server=modern?ModernMcpServer:McpServer;
+  const server = new Server(
     { name: 'sck-company', version: '1.0.0' },
     {
       capabilities: { tools: { listChanged: false } },
+      ...(modern?{logger:{}}:{}),
+      ...(modern&&ctx.dualActor?.identity==='executor'&&ctx.deps.eventsHost?{extensions:[modernEventsExtension(ctx.db,ctx.dualActor,ctx.deps.eventsHost,profile)]}:{}),
       instructions: ctx.dualActor ? (ctx.dualActor.identity === 'coordinator' ? DUAL_COORDINATOR_INSTRUCTIONS : DUAL_EXECUTOR_INSTRUCTIONS) : '读用 task_current / task_context / company_landscape / company_job；交卷用 task_submit（执行阶段）、task_review（复核阶段）、task_block（受阻）；只读运维用 company_ops。需要任务的工具要求任务派给你（员工 provider 在你主体的 providers 内）且租约未过期。',
     },
-  );
+  ) as unknown as McpServer;
 
   // #2355 领域工具；正式身份签发与范围授权由 #2357 的公司工具配置。
   // 不复用老板会话，不扩充普通员工的 owner-api 权限。
@@ -970,7 +977,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
             // Domain transaction records immutable successful events; do not duplicate report bodies
             // or unvalidated/unowned request contents into generic ops audit.
             if(tool.name==='coordination_seat')return toolSuccess(await coordinationSeat(ctx.db,actor,args));
-            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args,ctx.deps.reportStore,ctx.deps.executorWake));
+            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args,ctx.deps.reportStore,ctx.deps.executorWake,ctx.deps.eventsHost));
           } catch (error) { return toolError(error); }
         }) as never);
     }
@@ -1610,9 +1617,10 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
     const executorManager=dualActor?.identity==='coordinator'&&deps.cfg.admin?.tenantId===deps.cfg.idp.tenantId&&
       !deps.cfg.ownerSubjects.includes(token.sub)&&await executorManagerEnabled(db,
       {kind:'coordinator',sub:dualActor.sub,sessionId:dualActor.sessionId,scope:dualActor.scope},deps.cfg.idp.tenantId);
+    let rpcValue:Record<string,unknown>={};
     if(body!==null){
       // Persist a safe denied management attempt, never arbitrary RPC or credential contents.
-      let rpc:unknown;try{rpc=JSON.parse(new TextDecoder().decode(body));}catch{}
+      let rpc:unknown;try{rpc=JSON.parse(new TextDecoder().decode(body));if(isRecord(rpc))rpcValue=rpc;}catch{}
       if(request.method==='POST'&&isRecord(rpc)&&rpc.jsonrpc==='2.0'&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='daily_report'
         &&(typeof rpc.id==='string'||typeof rpc.id==='number')&&dualActor?.identity!=='coordinator'){
         // Keep the tool completely unlisted for other identities while explicitly
@@ -1649,21 +1657,31 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
         'allow':'POST, OPTIONS','cache-control':'no-store',
       }});
     }
-    const server = buildServer({ db, deps, token, nowSeconds, access, dualActor, executorManager }, access);
-    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    await server.connect(transport);
-    try {
-      const result = await transport.handleRequest(request);
-      // Results may contain revocable documents. Do not buffer SSE or let an HTTP cache
-      // replay an earlier result after a withdrawal, even for a repeated RPC request ID.
-      const headers = new Headers(result.headers);
-      headers.set('cache-control', 'no-store');
-      headers.delete('etag');
-      headers.delete('last-modified');
-      return new Response(result.body, { status: result.status, statusText: result.statusText, headers });
-    } finally {
-      await server.close();
+    const modern=isModernMcp(request,rpcValue),profile=eventProfile(modern,rpcValue);
+    const eventsActive=dualActor?.identity==='executor'&&!!deps.eventsHost;
+    if(request.method==='POST'&&isEventMethod(rpcValue.method)){
+      const bad=checkEventsRouting(request,rpcValue,modern);if(bad)return bad;
+      if(!modern)return await legacyEvents(request,rpcValue,db,dualActor,deps.eventsHost);
     }
+    const context={db,deps,token,nowSeconds,access,dualActor,executorManager};
+    const finishResponse=async(response:Response)=>{
+      const result=await appendDraftDiscovery(response,rpcValue,eventsActive);
+      // Results may contain revocable documents; don't let any cache replay a prior result.
+      const headers=new Headers(result.headers);
+      headers.set('cache-control','no-store');
+      headers.delete('etag');headers.delete('last-modified');
+      return new Response(result.body,{status:result.status,statusText:result.statusText,headers});
+    };
+    if(modern){
+      const handler=createMcpHandler(()=>buildServer(context,access,true,profile) as unknown as ModernMcpServer,
+        {legacy:'reject',responseMode:'json',maxRequestBodySize:MAX_BODY_BYTES,logger:{},onerror:()=>{}});
+      try{return await finishResponse(await handler.fetch(request));}finally{await handler.close();}
+    }
+    const server=buildServer(context,access);
+    const transport=new WebStandardStreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
+    await server.connect(transport);
+    try{return await finishResponse(await transport.handleRequest(request));}finally{await server.close();}
+
   } finally {
     await db.close().catch(() => undefined);
   }
