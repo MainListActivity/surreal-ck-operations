@@ -5,7 +5,7 @@ import { coordinationSeat,coordinationTeam } from '../src/dual-seats.ts';
  * Nothing connects to production; all identities, projects, messages and lease proofs are synthetic.
  * RUN_COORDINATION_FORK_TESTS=1 SCK_TEST_SURREAL_BIN=<fork> bun test tests/dual-queue.fork.test.ts
  */
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
@@ -95,6 +95,48 @@ const claim=async(who:DualActor,taskId:string)=>{
 const submit=(who:DualActor,lease:any,reportMarkdown:string,requestKey=key())=>call(who,'task_submit',{taskId:lease.taskId,leaseId:lease.leaseId,reportMarkdown,requestKey});
 const block=(who:DualActor,lease:any)=>call(who,'task_block',{taskId:lease.taskId,leaseId:lease.leaseId,reason:'合成阻塞：缺少隔离测试前置物料。',requestKey:key()});
 const audit=async(filter:Record<string,unknown>)=>(await ownerAudit(db,filter) as any).events as any[];
+
+
+run('最终冲突诊断只含四个安全字段；真事务回滚、六次重试、幂等和权限保持不变',async()=>{
+ const t=await open(c1,'alpha','diagnostic-fixture');
+ const message='fixture-private-report-body', requestKey=key(), unexpectedAction='private-action-canary';
+ const warn=spyOn(console,'warn').mockImplementation(()=>{});
+ const line=(action:string,phase:string,attempts:number)=>[JSON.stringify({operation:'coordination_dispatch',action,phase,attempts})];
+ const generic={code:'conflict',message:'状态或请求键已变化，请重读后再操作',details:undefined};
+ try{
+   await expect(command(c2,t.taskId,1,'accept',message)).rejects.toMatchObject({code:'forbidden'});
+   expect(warn.mock.calls).toEqual([]);
+   await expect(command(c1,t.taskId,9,'accept',message)).rejects.toMatchObject(generic);
+   await expect(command(c1,t.taskId,1,'accept',message)).rejects.toMatchObject(generic);
+   await expect(command(c1,t.taskId,1,unexpectedAction,message)).rejects.toMatchObject(generic);
+   expect(warn.mock.calls).toEqual([line('accept','expected_version_mismatch',0),line('accept','reply_state_mismatch',0),line('unknown','unknown',0)]);
+   warn.mockClear();
+   const sent=await command(c1,t.taskId,1,'dispatch',message,{executorSub:a.sub,requestKey});
+   expect(await command(c1,t.taskId,1,'dispatch',message,{executorSub:a.sub,requestKey})).toEqual(sent);
+   expect(warn.mock.calls).toEqual([]);
+   await expect(command(c1,t.taskId,1,'dispatch','different body',{executorSub:a.sub,requestKey})).rejects.toMatchObject(generic);
+   const lease=await claim(a,t.taskId), report=await submit(a,lease,message);
+   await expect(command(c1,t.taskId,report.version,'rework',message,{reportId:key()})).rejects.toMatchObject(generic);
+   expect(warn.mock.calls).toEqual([line('dispatch','receipt_digest_mismatch',0),line('rework','reply_report_mismatch',0)]);
+   warn.mockClear();
+   // A synthetic unrelated occupant at the next audit key causes genuine fork transaction rollbacks.
+   const ref=new RecordId('audit','dual:'+t.taskId+':'+String(report.version+1).padStart(10,'0'));
+   await second.query("CREATE ONLY $ref SET kind='fixture_non_dispatch', detail=$secret;",{ref,secret:'fixture-private-storage-body'});
+   const task=new RecordId('company_meta','dual:task:'+t.taskId), before=await db.select(task), history=await audit({taskId:t.taskId});
+   const acceptKey=key(), accept=()=>command(c1,t.taskId,report.version,'accept',message,{reportId:report.reportId,requestKey:acceptKey});
+   await expect(accept()).rejects.toMatchObject(generic);
+   // Equality of the complete output excludes IDs, error/SQL, credentials, payloads and extra arguments.
+   expect(warn.mock.calls).toEqual([line('accept','tx_duplicate_record',6)]);
+   expect(await db.select(task)).toEqual(before);
+   expect(await audit({taskId:t.taskId})).toEqual(history);
+   await second.delete(ref);
+   warn.mockClear();
+   const done=await accept();
+   expect(done.state).toBe('done');expect(done.version).toBe(report.version+1);
+   expect(await accept()).toMatchObject({taskId:t.taskId,state:'done',version:done.version});
+   expect(warn.mock.calls).toEqual([]);
+ }finally{warn.mockRestore();}
+},60000);
 
 run('原子 claim 并发恰好一方取得指令；专属泳道、项目、未领取及第三方写入隔离',async()=>{
  const task=await open(c1,'alpha','race');
