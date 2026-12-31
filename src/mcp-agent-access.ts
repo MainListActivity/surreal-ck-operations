@@ -6,6 +6,8 @@ import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, mcpPrincipalSnapshot, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
 import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
 import { ownerPlaybook } from './dual-playbook.ts';
+import { ownerSessionRoster } from './dual-roster.ts';
+import { ownerCloudRoster } from './dual-team.ts';
 import { ownerDualSeat } from './dual-seats.ts';
 import { ownerCoordinationList } from './owner-coordination-list.ts';
 import { ownerDailyReport, requestDailyReport } from './daily-report.ts';
@@ -15,7 +17,7 @@ import { executorWakeChannelView, parseExecutorWakeChannel, hasRetiredExecutorWa
 import { canonicalJson } from './command-guard.ts';
 import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request']);
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.session_roster.list', 'mcp.session_roster.register', 'mcp.session_roster.force_release', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
@@ -265,6 +267,10 @@ function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string
 
 export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string, reportStore?: import('./r2-report-store.ts').ReportStore, trustedTenant=config?.tenantId): Promise<unknown> {
   const {command:_command,idempotencyKey:_idempotencyKey,...agentInput}=input;
+  if(command.startsWith('mcp.session_roster.')){
+    if(!trustedTenant)throw new CompanyError('not_configured','老板端未配置公司租户');
+    return ownerSessionRoster(db,command,agentInput,{kind:'owner',sub:actor,tenantId:trustedTenant},ownerCloudRoster);
+  }
   if (command === 'mcp.playbook.get' || command === 'mcp.playbook.set' || command.startsWith('mcp.coordination.seat.')) {
     // Tenant is the configured company, never an operator-supplied field.
     const tenantId=trustedTenant;

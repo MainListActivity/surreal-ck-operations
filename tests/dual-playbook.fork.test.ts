@@ -5,7 +5,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {RecordId,Surreal} from 'surrealdb';
-import {ownerPlaybook,seatPlaybook,type OwnerPlaybookView} from '../src/dual-playbook.ts';
+import {TEAM_OPERATING_RULES, ownerPlaybook,seatPlaybook,type OwnerPlaybookView} from '../src/dual-playbook.ts';
 
 const enabled=process.env.RUN_COORDINATION_FORK_TESTS==='1',run=test.skipIf(!enabled);
 let proc:ReturnType<typeof Bun.spawn>,dir='',db:Surreal,second:Surreal;
@@ -55,7 +55,7 @@ run('三层拼装精确去重排序保留空白；更新仅影响相关席位，
   await put(t,2,'scene','product.ops','不应出现在迭代席位的运维规范');
   await put(t,3,'project','alpha','A 项目');
   await put(t,4,'project','beta','B 项目');
-  const expected='# 总则\n  保留 Markdown 缩进。\n\n迭代规范\n\nA 项目\n\nB 项目';
+  const expected='# 总则\n  保留 Markdown 缩进。\n\n'+TEAM_OPERATING_RULES+'\n\n迭代规范\n\nA 项目\n\nB 项目';
   const v=await get(t,{scope:'product.iterate',projects:['beta','alpha','beta']});
   expect(v.preview).toEqual({playbookMarkdown:expected,playbookHash:isoHash(expected),playbookVersion:5});
   expect(v.hash).toBe(isoHash(expected));expect(v.updatedBy).toBe(subject);expect(Number.isFinite(Date.parse(v.updatedAt!))).toBe(true);

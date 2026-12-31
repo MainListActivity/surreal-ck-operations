@@ -10,7 +10,7 @@
  */
 import { isDualActivityTool } from '../../src/dual-progress.ts';
 import { dualCall, renewDualLease, heldDualToolLease, type DualActor } from '../../src/dual-queue.ts';
-import { coordinationSeat, resolveDualSeat } from '../../src/dual-seats.ts';
+import { coordinationSeat, coordinationTeam, resolveDualSeat } from '../../src/dual-seats.ts';
 import { dailyReport, dailyReportInput } from '../../src/daily-report.ts';
 import { McpServer as ModernMcpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import {appendDraftDiscovery, checkEventsRouting, eventProfile, isEventMethod, isModernMcp, legacyEvents, modernEventsExtension, type EventProfile} from './mcp-events.ts';
@@ -890,9 +890,9 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
  * Non-collaboration utilities keep their original scenario and project grants.
  */
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
-const DUAL_COORDINATOR_TOOLS = new Set(['coordination_seat','work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
+const DUAL_COORDINATOR_TOOLS = new Set(['coordination_seat','coordination_team','work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
-const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：新会话先用 coordination_seat(action=open,scope,projects,requestKey) 打开无租期席位，优先提供自己的 Antigravity/Codex/Claude Code 会话 ID（不可见则省略，由服务端分配）；保存 coordinatorId，遵循返回的 playbookMarkdown。其余协调工具和日报必须传同一 coordinatorId；只在实时获准场景及项目内派工，规范不是权限。压缩后或 playbook.hash 变化时用 get 重读全文。default 仅用于无席位字段的存量任务与日报。通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。催办调用 coordination_dispatch(action=nudge,expectedVersion,requestKey)，通知失败不会撤回指令；仅老板可设渠道，查 lastWake 及最近工具活动。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：新会话先用 coordination_seat(action=open,scope,projects,requestKey) 打开无租期席位，优先提供自己的 Antigravity/Codex/Claude Code 会话 ID（不可见则省略，由服务端分配）；保存 coordinatorId，遵循返回的 playbookMarkdown。项目经理先用 coordination_team discover/add 拉团、inspect 核对再派单；Session 仅老板可建，不能占用其他席位。其余协调工具和日报必须传同一 coordinatorId；只在实时获准场景及项目内派工，规范不是权限。压缩后或 playbook.hash 变化时用 get 重读全文。default 仅用于无席位字段的存量任务与日报。通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。催办调用 coordination_dispatch(action=nudge,expectedVersion,requestKey)，通知失败不会撤回指令；仅老板可设渠道，查 lastWake 及最近工具活动。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
 const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId；收到自动提醒仍以 work_next 为准，提醒本身不授予租约。工具活动只记录时间与工具名。合法工具调用顺延当前有效租约至 2 小时，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
@@ -905,6 +905,9 @@ function dualToolDefinitions(identity: DualActor['identity']) {
       scope:z.enum(MCP_SCENARIO_SCOPES).optional(),projects:z.array(id).min(1).max(100).optional(),
       clientKind:z.enum(['antigravity','claude_code','codex','other']).optional(),label:z.string().max(100).optional(),
       requestKey:id.optional(),expectedRevision:z.number().int().positive().optional(),includeClosed:z.boolean().optional(),limit:z.number().int().min(1).max(100).optional(),cursor:z.string().max(500).optional(),
+    }).strict()},
+    {name:'coordination_team',description:'在本人活跃席位和实时场景/项目范围内发现或查看执行者名册、独占拉团或移出；只读已有会话，不新建、不启动；移出须无有效租约。',input:z.object({
+      action:z.enum(['discover','add','remove','inspect']),coordinatorId,sessionId:z.string().min(7).max(135).optional().describe('add/remove 必填：discover 返回的 cloud:<identityKey> 或 paseo:<完整已登记 UUID>'),
     }).strict()},
     workNext,
     { name:'coordination_create', description:'在本席位授权项目内创建协调任务（不进入旧员工队列），使用唯一 requestKey。', input:z.object({coordinatorId,project:id,title:z.string().min(3).max(200),message:z.string().min(1).max(20000),requestKey:id,parentTaskId:id.optional()}).strict() },
@@ -976,6 +979,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
             if (!allowed.has(tool.name)) throw forbidden('身份不允许该工具');
             // Domain transaction records immutable successful events; do not duplicate report bodies
             // or unvalidated/unowned request contents into generic ops audit.
+            if(tool.name==='coordination_team')return toolSuccess(await coordinationTeam(ctx.db,actor,args));
             if(tool.name==='coordination_seat')return toolSuccess(await coordinationSeat(ctx.db,actor,args));
             return toolSuccess(await dualCall(ctx.db,actor,tool.name,args,ctx.deps.reportStore,ctx.deps.executorWake,ctx.deps.eventsHost));
           } catch (error) { return toolError(error); }

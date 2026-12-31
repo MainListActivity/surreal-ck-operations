@@ -6,7 +6,7 @@ import {homedir,tmpdir} from 'node:os';
 import {RecordId,Surreal} from 'surrealdb';
 import {coordinationRecord} from '../src/coordination.ts';
 import {MCP_PRINCIPALS_RECORD} from '../src/mcp-principals.ts';
-import {coordinationSeat,dualCoordinatorId,dualSeatRecord,ownerDualSeat,ownerResolveTaskSeat,resolveDualSeat,type SeatPrincipal} from '../src/dual-seats.ts';
+import {coordinationSeat,coordinationTeam,dualCoordinatorId,dualSeatRecord,ownerDualSeat,ownerResolveTaskSeat,resolveDualSeat,type SeatPrincipal} from '../src/dual-seats.ts';
 
 const enabled=process.env.RUN_COORDINATION_FORK_TESTS==='1',run=test.skipIf(!enabled);
 const tenant='seat-company-fixture',owner={actor:'fixture-owner',tenantId:tenant};
@@ -40,7 +40,7 @@ beforeAll(async()=>{
   const conn=async()=>{const c=new Surreal();await c.connect('ws://127.0.0.1:'+port+'/rpc');await c.signin({username:'root',password});return c;};
   db=await conn();db2=await conn();await db.query('DEFINE NAMESPACE seat3a;');await db.use({namespace:'seat3a'});
   await db.query('DEFINE DATABASE fixture;');await db.use({namespace:'seat3a',database:'fixture'});await db2.use({namespace:'seat3a',database:'fixture'});
-  await db.query('DEFINE TABLE company_meta SCHEMALESS; DEFINE TABLE audit SCHEMALESS; DEFINE TABLE project SCHEMALESS;');
+  await db.query('DEFINE TABLE company_meta SCHEMALESS; DEFINE TABLE audit SCHEMALESS; DEFINE TABLE project SCHEMALESS; DEFINE TABLE task SCHEMALESS; DEFINE TABLE employee SCHEMALESS;');
   const principals=[a,b,e,otherTenant].map(p=>({sub:p.sub,enabled:true,label:p.sub,providers:['company-coordinator'],
     cloudAgent:{identityKey:p.sub,identity:p.identity,scope:p.scope,defaultScope:p.scope,allowedScopes:p.seatScopes,tenantId:p.tenantId}}));
   await db.query('CREATE ONLY $r SET principals=$principals;',{r:MCP_PRINCIPALS_RECORD,principals});
@@ -156,4 +156,74 @@ run('会话撤销仅封禁该 OAuth session，不销毁席位；并发旧会话�
     const kept=await resolveDualSeat(db2,replacement,{coordinatorId:id});
     expect(kept.state).toBe('active');expect(kept.revision).toBe(1);expect(kept.createdAt).toBe(first.seat.createdAt);
   }finally{await db2.delete(sf);}
+});
+
+run('团队真实 fork：跨席争用、active lease、rebind + close、权限与原子回执',async()=>{
+ const exec={...e,sub:'stage1-free-fixture-exec',sessionId:'stage1-synthetic-oauth'};
+ const ent={sub:exec.sub,enabled:true,label:'合成团队执行者',providers:['company-coordinator'],cloudAgent:{
+   identityKey:exec.sub,identity:'executor',scope:exec.scope,defaultScope:exec.scope,allowedScopes:exec.seatScopes,tenantId:tenant}};
+ await db.query('UPDATE ONLY $r SET principals=array::append(principals,$e);',{r:MCP_PRINCIPALS_RECORD,e:ent});
+ await db.query('CREATE ONLY $r SET subject=$sub,enabled=true,projects=$projects;',{r:grant(exec),sub:exec.sub,projects:exec.projects});
+ const one='stage1_team_one',two='stage1_team_two',three='stage1_team_three',sid='cloud:'+exec.sub;
+ await start(one,a);await start(two,b);
+ const use=(id:string,actor:SeatPrincipal,action:string,s?:string,c=db)=>coordinationTeam(c,actor,
+   {coordinatorId:id,action,...(s?{sessionId:s}:{})}) as Promise<any>;
+ expect((await use(one,a,'discover')).sessions.map((r:any)=>r.sessionId)).toContain(sid);
+ await expect(use(one,e,'discover')).rejects.toMatchObject({code:'forbidden'});
+ await expect(use(one,b,'inspect')).rejects.toMatchObject({code:'forbidden'});
+ const results=await Promise.allSettled([use(one,a,'add',sid,db),use(two,b,'add',sid,db2)]);
+ expect(results.filter(x=>x.status==='fulfilled')).toHaveLength(1);
+ const err=(results.find(x=>x.status==='rejected') as PromiseRejectedResult).reason;
+ expect(err.code).toBe('conflict');expect(String(err.message)).not.toContain(one);expect(String(err.message)).not.toContain(two);
+ const winner=results[0]!.status==='fulfilled'?a:b,loser=winner===a?b:a;
+ const id=winner===a?one:two,other=winner===a?two:one;
+ expect((await use(id,winner,'add',sid)).member).toBe(true);expect((await use(id,winner,'inspect')).sessions).toHaveLength(1);
+ expect((await use(other,loser,'inspect')).sessions).toHaveLength(0);
+ expect((await call(winner,{action:'get',coordinatorId:id})).seat.teamSummary.count).toBe(1);
+ expect((await call(winner,{action:'list',limit:100})).seats.find((x:any)=>x.coordinatorId===id).teamSummary.cloud).toBe(1);
+ await call(winner,{action:'rebind',fromCoordinatorId:id,coordinatorId:three,requestKey:reqKey()});
+ expect((await use(three,winner,'inspect')).sessions[0].sessionId).toBe(sid);
+ await expect(use(other,loser,'add',sid)).rejects.toMatchObject({code:'conflict'});
+ const held=reqKey();await db.query('CREATE ONLY $r CONTENT $row;',{r:task(held),row:{kind:'dual_task',taskId:held,tenantId:tenant,
+   coordinatorSub:winner.sub,coordinatorId:three,scope:winner.scope,project:'alpha',version:1,state:'claimed',
+   lease:{sub:exec.sub,sid:exec.sessionId,id:reqKey(),expiresAt:Math.floor(Date.now()/1000)+120}}});
+ try {
+   expect((await use(three,winner,'inspect')).sessions[0].status).toBe('busy');
+   await expect(use(three,winner,'remove',sid)).rejects.toMatchObject({code:'conflict'});
+   await expect(call(winner,{action:'close',coordinatorId:three,requestKey:reqKey()})).rejects.toMatchObject({code:'conflict'});
+   expect((await use(three,winner,'inspect')).sessions).toHaveLength(1);
+ }finally{await db.delete(task(held));}
+ expect((await use(three,winner,'remove',sid)).member).toBe(false);
+ await use(three,winner,'add',sid);await call(winner,{action:'close',coordinatorId:three,requestKey:reqKey()});
+ expect((await use(other,loser,'add',sid)).member).toBe(true);
+ await call(loser,{action:'close',coordinatorId:other,requestKey:reqKey()});
+ // actor-supplied projects, session creation, arbitrary/private session IDs are never operations.
+ await expect(use(three,winner,'start',sid)).rejects.toBeTruthy();
+ await expect(coordinationTeam(db,a,{action:'discover',coordinatorId:'default',projects:['beta']})).rejects.toBeTruthy();
+});
+
+run('私有 Paseo 不可枚举；仅成功确认的注册 ID 得到脱敏元数据，归档后连摘要都不再返回',async()=>{
+ const id='stage1_native_view';await start(id,a);
+ const real='paseo:3b07fc18-84e0-4dbe-945d-7fc5a880f218',privateId='paseo:4b07fc18-84e0-4dbe-945d-7fc5a880f218';
+ const {paseoRosterRef}=await import('../src/dual-roster.ts');
+ for(const [s,ok] of [[real,true],[privateId,false]] as const)await db.query('CREATE ONLY $r CONTENT $row;',{
+   r:paseoRosterRef(tenant,s),row:{kind:'dual_paseo_roster',sessionId:s,runnerId:'native-test',tenantId:tenant,projects:['alpha','beta'],
+     scopes:[a.scope],confirmedActive:ok,enabled:ok,archived:false,registrationRevision:1,status:'ready',online:true,observedAt:new Date().toISOString(),
+     provider:'example',model:'flash',reasoning:'medium',title:ok?'测试会话':'私人聊天样本',pendingCount:0,privateDir:'/example/private',transcript:'PRIVATE_CANARY'}});
+ const run=(action:string,s?:string)=>coordinationTeam(db,a,{action,coordinatorId:id,...(s?{sessionId:s}:{})}) as Promise<any>;
+ let result=await run('discover');
+ expect(result.sessions.find((x:any)=>x.sessionId===real)).toMatchObject({projects:['alpha'],provider:'example',model:'flash',reasoning:'medium',status:'ready',online:true});
+ expect(JSON.stringify(result)).not.toContain(privateId);expect(JSON.stringify(result)).not.toContain('PRIVATE_CANARY');
+ await expect(run('add',privateId)).rejects.toMatchObject({code:'forbidden'});
+ await run('add',real);expect((await run('inspect')).sessions).toHaveLength(1);
+ await db.query('UPDATE ONLY $r SET archived=true,confirmedActive=false;',{r:paseoRosterRef(tenant,real)});
+ result=await run('inspect');expect(result.sessions).toHaveLength(0);
+ expect((await call(a,{action:'get',coordinatorId:id})).seat.teamSummary.count).toBe(0);
+ await call(a,{action:'close',coordinatorId:id,requestKey:reqKey()});
+});
+
+run('协调规范：不读代码、先拉团、生产自验、证据不足返工、拒浏览器唤醒',async()=>{
+ const r=await start('stage1_team_playbook',a);
+ for(const word of ['绝不读取业务代码','派工前不读','验收时也不读','coordination_team','仅老板可建','独占','生产环境确认生效','审报告真伪','rework','浏览器'])expect(r.playbookMarkdown).toContain(word);
+ expect(r.playbookHash).toMatch(/^[a-f0-9]{16}$/);
 });

@@ -17,6 +17,9 @@ import { writeAgentActivity } from './activity-store.ts';
 import { awaitingConfirmation, bootIsCurrent, confirmSwitch, pendingUpdateRequiresDrain, preparedUpdateRequiresDrain, readBootRelease, settlePending, updateClaimGate, type SettleDeps } from '../node-updater.ts';
 import { nodeCloud } from '../node-update-sources.ts';
 import { startSelfUpdate } from './self-update.ts';
+import { paseoRosterInspector, startPaseoRosterSync } from './paseo-roster-sync.ts';
+import { registeredPaseoSessions, observePaseoSession } from '../dual-roster.ts';
+import { retryAfterSessionRecovery } from '../db-session-error.ts';
 import { startPreviewHost, type PreviewHost } from './preview-host.ts';
 import { createOwnerHttp } from './owner-http.ts';
 import { createCoordHttp } from './coord-http.ts';
@@ -192,6 +195,7 @@ function reportDrain(): void {
     .finally(() => { drainProjection = undefined; });
 }
 let stopSelfUpdate: (() => void) | undefined;
+let stopPaseoRoster: (() => Promise<void>) | undefined;
 let preview: PreviewHost | undefined;
 const runtimeIdle = async () => {
   if (claims.inFlight() > 0) return false;
@@ -247,6 +251,20 @@ try {
     }
   }
   stop = startDispatch(bus);
+  if (process.platform === 'darwin') {
+    const connection = ctx.db;
+    stopPaseoRoster = startPaseoRosterSync({
+      registrations: async () => {
+        const read = () => registeredPaseoSessions(connection.db, hostId);
+        return read().catch(error => retryAfterSessionRecovery(read, connection.runnerScopeRecovery?.(), error));
+      },
+      inspect: paseoRosterInspector(),
+      observe: async (grant, observation) => {
+        const write = () => observePaseoSession(connection.db, hostId, grant, observation);
+        await write().catch(error => retryAfterSessionRecovery(write, connection.writeScopeRecovery?.(), error));
+      },
+    });
+  }
   if (installed && process.env.SCK_SELF_UPDATE !== '0') {
     const db = ctx.db, nodeId = ctx.nodeId;
     stopSelfUpdate = startSelfUpdate({ home: serviceHome(), nodeId, db, bootRelease: release, idle: runtimeIdle,
@@ -264,6 +282,7 @@ try {
   await serviceEnded;
 } finally {
   stopSelfUpdate?.();
+  await stopPaseoRoster?.();
   await preview?.stop();
   stop?.();
   await stop?.done;

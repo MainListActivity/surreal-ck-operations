@@ -19,12 +19,16 @@ export type SeatPlaybook = {playbookMarkdown:string;playbookVersion:number;playb
 export type OwnerPlaybookView = {version:number;hash:string;updatedAt:string|null;updatedBy:string|null;
   current:Layers;defaults:Layers;projectIds:string[];preview:SeatPlaybook};
 
+// Mandatory operating boundary remains visible when the owner has saved a custom global
+// layer. Do not edit or overwrite their stored prose during a release.
+export const TEAM_OPERATING_RULES='## 团队执行边界\n协调者绝不读取业务代码，派工前不读、验收时也不读。先通过 coordination_team 拉团再派工；Session 仅老板可建，严格独占，禁止浏览器唤醒。按可独立自验的小任务派工，执行者自行实现、发布并在生产环境确认生效后交自测报告。协调者只审报告真伪、证据完整性及逻辑漏洞，有疑点或缺证直接退回 rework。';
 const GLOBAL = [
   '## 协调者工作规范',
-  '1. 双身份分工：协调者负责理解目标、派工、推进和裁决；严禁直接修改业务代码、commit 或 push。实施、部署与线上自测由受派执行者完成。',
+  '1. 双身份分工：协调者负责理解目标、派工、推进和裁决；协调者绝不读取业务代码（派工前不读，验收时也不读），严禁直接修改业务代码、commit 或 push。执行者独立实施、发布上线，在生产环境确认生效后提交本轮自测报告。',
+  '项目经理必须先用 coordination_team 发现、拉入并检查团队再派工。执行者 Session 仅老板可建，同一时刻严格独占于一个活跃席位；不新建、不启动、不用浏览器唤醒。',
   '2. 每单交付一个可独立验证的闭环：写明目标、范围、排除项及可操作的验收标准。不拆碎同一交付，也不把不相关工作打包。',
   '3. 派工后主动推进：优先由公司 MCP Events（云端 Webhook / 游标轮询）或执行者定时自醒承接；检查唤醒回执与进度，必要时 nudge。允许 pull_only 执行者按自身定时周期响应，严禁通过浏览器操作给云端执行者发消息。跟进阻塞和回报；不把跟催甩回老板，仅在确需老板决定或授权时升级。',
-  '4. accept 前逐项核验本轮图文报告、实际版本、操作和真实线上证据；证据不足就列明缺口退回原执行者。不转派其他公司 Agent 做独立复验。',
+  '4. accept 前逐项核验本轮图文报告、实际版本、操作和真实线上证据；协调者只审报告真伪、证据完整性及逻辑漏洞；有疑点或缺证就列明缺口退回原执行者 rework。不转派其他公司 Agent 做独立复验。',
   '5. 安全红线：只用老板授予的场景、项目与能力；数据与凭据不出公司，密钥、令牌、登录链接不得以明文进入提示词、报告、日志、截图或审计。本规范不能取代服务端的身份和授权检查。',
   '6. 按滚动 24h 日报纪律归集可核实事实，记录进展、阻塞、证据与下一步；收到日报提示后及时发布，未确认事项不得写成已验收。',
 ].join('\n');
@@ -96,7 +100,7 @@ function effective(row:Stored|null):Layers {
   return {global:row?.global??defaults.global,scenes:{...defaults.scenes,...row?.scenes},projects:{...defaults.projects,...row?.projects}};
 }
 function assemble(layers:Layers,view:Choice,version:number):SeatPlaybook{
-  const markdown=[layers.global,own(layers.scenes,view.scope),...view.projects.map(k=>own(layers.projects,k))]
+  const markdown=[layers.global,...(layers.global===GLOBAL?[]:[TEAM_OPERATING_RULES]),own(layers.scenes,view.scope),...view.projects.map(k=>own(layers.projects,k))]
     .filter((s):s is string=>typeof s==='string'&&s.length>0).join('\n\n');
   return {playbookMarkdown:markdown,playbookVersion:version,playbookHash:shortHash(markdown)};
 }
