@@ -75,6 +75,7 @@ try {
     // #2356 协调席自测裁决：隔离库验证放行、退回、去重、自审与证据边界。
     'tests/query-paging.integration.test.ts', 'tests/acceptance-gate.fork.test.ts', 'tests/coordinator-adjudication.fork.test.ts',
     'tests/deployment-source.fork.test.ts',
+    'tests/dual-seats.fork.test.ts', 'tests/dual-roster.fork.test.ts', 'tests/paseo-roster-sync.test.ts',
     'tests/input-bounds.integration.test.ts',
     'tests/null-absent.fork.test.ts',
     // SYS04：故障分类与持久预算、真实 TLS 传输的回归。

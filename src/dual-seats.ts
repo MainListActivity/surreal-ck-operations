@@ -5,6 +5,7 @@
 import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
+import { readCoordinationTeam, changeCoordinationTeam, teamSeatTransitionSql, teamSummaries } from './dual-team.ts';
 import { dailySafeProse } from './dual-display-text.ts';
 import { seatPlaybook } from './dual-playbook.ts';
 import type { DualActor } from './dual-queue.ts';
@@ -159,6 +160,7 @@ async function commit(db:Surreal,sql:string,vars:Input):Promise<Ack>{
       if(e instanceof CompanyError)throw e;
       const message=e instanceof Error?e.message:'';
       if(message.includes('seat forbidden'))return denied();
+      if(message.includes('team busy'))throw new CompanyError('conflict','团队会话仍有有效租约，不能关闭席位');
       if(message.includes('seat conflict'))return conflict();
       // One of two identical concurrent calls may lose a physical storage race. Retry the entire guarded
       // statement: it will return the winner's receipt, or an actual incompatible logical state.
@@ -231,6 +233,7 @@ async function mutate(db:Surreal,a:Authority,input:Input):Promise<Ack>{
       AND coordinatorId=$from AND state!='done' LIMIT 1))!=0 {THROW 'seat conflict'};
     LET $ack={coordinatorId:$from,revision:$old.revision+1,state:'closed'};
     `}
+    ${teamSeatTransitionSql(rebind)}
     UPDATE ONLY $source SET revision=$old.revision+1,state='closed',updatedAt=$at RETURN NONE;
     CREATE ONLY $audit CONTENT object::extend($ack,{kind:'dual_seat_event',action:$action,tenantId:$tenant,coordinatorSub:$subject,
       actor:$actor,asOwner:$as_owner,scope:$scope,projects:$projects,sourceRevision:$old.revision+1,at:$at});
@@ -284,9 +287,10 @@ async function list(db:Surreal,tenant:string,input:Input,a?:Authority,sub=a?.sub
 }
 async function withPlaybook(db:Surreal,req:RequestActor,seat:DualSeat,active:boolean){
   const playbook=await seatPlaybook(db,{tenantId:seat.tenantId,scope:seat.scope,projects:seat.projects});
+  const [teamSummary]=await teamSummaries(db,[seat]);
   const fresh=await resolve(db,await authority(db,req),seat.coordinatorId,active);
   if(fresh.tenantId!==seat.tenantId||fresh.scope!==seat.scope||!subset(seat.projects,fresh.projects))return denied();
-  return {coordinatorId:fresh.coordinatorId,seat:fresh,effectivePermissions:{scope:fresh.scope,projects:fresh.state==='active'?fresh.projects:[]},...playbook};
+  return {coordinatorId:fresh.coordinatorId,seat:{...fresh,teamSummary},teamSummary,effectivePermissions:{scope:fresh.scope,projects:fresh.state==='active'?fresh.projects:[]},...playbook};
 }
 /** Coordinator-only. Never pass a service/owner session here to simulate another principal. */
 export async function coordinationSeat(db:Surreal,principal:SeatPrincipal,input:Input):Promise<Input>{
@@ -301,11 +305,12 @@ export async function coordinationSeat(db:Surreal,principal:SeatPrincipal,input:
   }
   if(input.action==='list'){
     const result=await list(db,a.tenantId,input,a);
+    const teams=await teamSummaries(db,result.seats);
     // The subject could have been deauthorized or a project removed while the page was counted.
     const fresh=await authority(db,req);
     if(fresh.tenantId!==a.tenantId)return denied();
     for(const seat of result.seats)allowed(fresh,seat,false);
-    return result;
+    return {...result,seats:result.seats.map((s,i)=>({...s,teamSummary:teams[i]}))};
   }
   if(input.action==='close'||input.action==='rebind'){
     const ack=await mutate(db,a,input);
@@ -315,6 +320,24 @@ export async function coordinationSeat(db:Surreal,principal:SeatPrincipal,input:
     await resolve(db,current,ack.coordinatorId,false);return {...ack};
   }
   return invalid('action');
+}
+// Uses the same trusted issuer, live grant/session fences, seat identity and scenario
+// ceiling as the pre-existing coordination_seat path; caller cannot supply any of them.
+export async function coordinationTeam(db:Surreal,p:SeatPrincipal,input:Input):Promise<Input>{
+  const req:RequestActor={kind:'coordinator',p},a=await authority(db,req);
+  const op=input.action,id=newId(input.coordinatorId);
+  const s=await resolve(db,a,id,true);
+  if(op==='discover'||op==='inspect'){
+    only(input,['action','coordinatorId']);
+    const result=await readCoordinationTeam(db,s,op);
+    await resolve(db,await authority(db,req),id,true);
+    return result;
+  }
+  if(op!=='add'&&op!=='remove')return invalid('action');
+  only(input,['action','coordinatorId','sessionId']);
+  // Set membership is intrinsically idempotent. The transaction writes an event only on a state change.
+  const vars=writeVars(a,s.scope,s.projects,'team-'+id,op,[input.sessionId]);
+  return changeCoordinationTeam(db,s,op,input.sessionId,guardSql,{...vars,seat:dualSeatRecord(a.tenantId,a.sub,id)});
 }
 /** Only the verified owner command dispatcher calls this, with the configured tenant (not request data). */
 export async function ownerDualSeat(db:Surreal,owner:Owner,input:Input):Promise<Input>{

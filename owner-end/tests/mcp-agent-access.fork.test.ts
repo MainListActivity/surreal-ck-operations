@@ -10,6 +10,7 @@ import {installNodeHost} from '../../src/host-node.ts';
 import {createOwnerHttp} from '../../src/runner/owner-http.ts';
 import {mcpPrincipalsOf,MCP_PRINCIPALS_RECORD} from '../../src/mcp-principals.ts';
 import {coordinationRecord} from '../../src/coordination.ts';
+import {registeredPaseoSessions,observePaseoSession} from '../../src/dual-roster.ts';
 import worker from '../src/worker.ts';
 import type {Env} from '../src/env.ts';
 
@@ -401,4 +402,33 @@ run('owner wake channel: real fork + cloud /api/cmd + sck owner + dedicated coor
  const all=JSON.stringify([opened.body,view.body,result.body,audit]);
  expect(all).not.toContain(marker);expect(all).not.toContain(alias);
  expect(all).not.toContain('binding=synthetic-only');
+},60000);
+
+run('名册三命令真实 HTTP 和 sck owner CLI 双端互通，未确认/撤登后均不暴露，非老板确实 403',async()=>{
+ const sessionId='paseo:'+crypto.randomUUID(),runnerId='mac-synthetic-roster';
+ const args={sessionId,runnerId,enabled:true,projects:['prod'],scopes:['product.iterate'],title:'隔离测试会话'};
+ try {
+   for(const name of ['list','register','force_release']){
+     const denied=await cloud('mcp.session_roster.'+name,name==='register'?args:name==='list'?{}:{sessionId},'not-owner');
+     expect(denied.status).toBe(403);
+   }
+   const put=await cli('mcp.session_roster.register',args);
+   expect(put.code).toBe(0);expect(put.body).toMatchObject({sessionId,registrationRevision:1,enabled:true});
+   expect((await cloud('mcp.session_roster.register',args)).body.result).toMatchObject({registrationRevision:1,changed:false});
+   const initial=await cloud('mcp.session_roster.list',{});
+   expect(initial.status).toBe(200);expect(initial.body.result.sessions.some((s:any)=>s.sessionId===sessionId)).toBe(false);
+   const registered=(await registeredPaseoSessions(db.db,runnerId)).find(r=>r.sessionId===sessionId);
+   expect(registered).toBeDefined();
+   await observePaseoSession(db.db,runnerId,registered!,{archived:false,online:true,status:'ready',provider:'synthetic',pendingCount:0});
+   const cliList=await cli('mcp.session_roster.list',{});
+   expect(cliList.code).toBe(0);
+   expect(cliList.body.sessions.find((s:any)=>s.sessionId===sessionId)).toMatchObject({kind:'paseo',status:'ready',online:true});
+   expect((await cloud('mcp.session_roster.force_release',{sessionId})).body.result.released).toBe(false);
+   const free=await cli('mcp.session_roster.force_release',{sessionId});expect(free.code).toBe(0);expect(free.body.released).toBe(false);
+ } finally {
+   const off=await cloud('mcp.session_roster.register',{sessionId,enabled:false});expect(off.status).toBe(200);
+ }
+ expect((await registeredPaseoSessions(db.db,runnerId)).length).toBe(0);
+ const after=await cloud('mcp.session_roster.list',{});
+ expect(after.body.result.sessions.some((r:any)=>r.sessionId===sessionId)).toBe(false);
 },60000);
