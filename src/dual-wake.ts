@@ -12,7 +12,7 @@ export type WakeKind='pull_only'|'webhook'|'runner_web_bridge';
 const states=['sent','busy_generating','busy_user_control','space_not_found','tab_not_found','bridge_unavailable','failed','cooldown','pull_only','pending'] as const;
 export type WakeState=typeof states[number];
 export interface WakeFact {at:string;kind:WakeKind;status:WakeState;reason?:string}
-const internalReasons=new Set(['wake_timeout','bridge_unavailable','binding_unavailable','delivery_unconfirmed','delivery_refused','webhook_unavailable','target_changed','session_revoked','permission_denied','release_unconfirmed','already_in_flight']);
+const internalReasons=new Set(['wake_channel_retired','wake_timeout','bridge_unavailable','binding_unavailable','delivery_unconfirmed','delivery_refused','webhook_unavailable','target_changed','session_revoked','permission_denied','release_unconfirmed','already_in_flight']);
 const publicReason=(value:unknown):string|undefined=> typeof value==='string'&&internalReasons.has(value)?value:safeWakeResult({reason:value}).reason;
 /** Allowlist before publishing observations, even when reading an old/malformed record. */
 export function safeWakeFact(value:unknown):WakeFact|undefined{
@@ -23,7 +23,7 @@ export function safeWakeFact(value:unknown):WakeFact|undefined{
 }
 export type WakeSpec={
  wakeId:string;subject:string;sessionId:string;scope:McpScenarioScope;tenantId:string;executorSub:string;taskId:string;version:number;project:string;
- wakeKind:WakeKind;event:'dispatch'|'supplement'|'rework'|'next'|'nudge';at:string;
+ wakeKind:Exclude<WakeKind,'runner_web_bridge'>;event:'dispatch'|'supplement'|'rework'|'next'|'nudge';at:string;
 };
 export const wakeRef=(id:string)=>new RecordId('company_meta','dual:wake:'+id);
 const ack=(fact:WakeFact)=>({attempted:fact.kind!=='pull_only'&&fact.status!=='cooldown',channelKind:fact.kind,status:fact.status,at:fact.at,...(fact.reason?{reason:fact.reason}:{})});
@@ -48,7 +48,7 @@ export const reserveWakeSql=`
  LET $committed_result=object::extend($result,{wake:$wake_ack});
 `;
 type Output=Record<string,unknown>;
-type Stored=WakeSpec&{kind:'dual_wake';expiresAt:string;stage:'reserved'|'finished';deliveryStartedAt?:string};
+type Stored=Omit<WakeSpec,'wakeKind'>&{wakeKind:WakeKind;kind:'dual_wake';expiresAt:string;stage:'reserved'|'finished';deliveryStartedAt?:string};
 function resultWakeStatus(r:Output){const w=r.wake;return w&&typeof w==='object'?(w as Output).status:undefined;}
 const safeOutcome=(res:unknown):WakeState=>{
  const s=res&&typeof res==='object'?(res as Output).status:undefined;
@@ -83,6 +83,11 @@ async function finishStoredWake(db:Surreal,receipt:RecordId,result:Output,roles:
    const [updated]=await cas(()=>db.query<[Stored[]]>(`UPDATE $ref SET deliveryStartedAt=<string>time::now() WHERE kind='dual_wake' AND stage='reserved' AND deliveryStartedAt=NONE RETURN AFTER;`,{ref}));
    const r=updated[0]??await db.select<Stored>(ref);
    if(!r||r.kind!=='dual_wake'||r.wakeKind==='pull_only')return failedView(result,'binding_unavailable');
+   // Rolling upgrades can encounter a pre-retirement reserved browser wake. Close it
+   // without a transport call; previously latched delivery is unknown, not proof of delivery.
+   if(r.wakeKind==='runner_web_bridge')return await storeOutcome(db,receipt,result,ref,r,
+     {at:new Date().toISOString(),kind:r.wakeKind,status:'bridge_unavailable',reason:'wake_channel_retired'},!updated[0]);
+   if(r.wakeKind!=='webhook')return failedView(result,'binding_unavailable');
    // Preserve the absolute DB deadline in the descriptor; only local waits use a
    // monotonic duration. Charge the full time spent obtaining the DB sample.
    const sampleStart=performance.now();
@@ -103,19 +108,30 @@ async function finishStoredWake(db:Surreal,receipt:RecordId,result:Output,roles:
    let status:WakeState='failed',reason:string|undefined;
    if(!updated[0])reason='delivery_unconfirmed';
    else if(!(stop>performance.now()))reason='wake_deadline';
-   else if(!runner){status=r.wakeKind==='runner_web_bridge'?'bridge_unavailable':'failed';reason='bridge_unavailable';}
+   else if(!runner){reason='webhook_unavailable';}
    else{
      const job:McpExecutorWakeJobInput={subject:r.subject,projects:[r.project],roles:[...roles],expiresAt:new Date(dbDeadline).toISOString(),
        sessionId:r.sessionId,tenantId:r.tenantId,scope:r.scope,executorSub:r.executorSub,taskId:r.taskId,version:r.version,
        project:r.project,wakeKind:r.wakeKind,wakeId:r.wakeId};
      let timer:ReturnType<typeof setTimeout>|undefined;
+     const waitTimeout=Symbol('wake_timeout');
      try {
-       const returned=await Promise.race([runner.run(job),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('wake budget')),Math.max(1,stop-performance.now()));})]);
+       // setTimeout may fire a fraction before the monotonic deadline. Preserve
+       // its identity instead of mistaking a real wait timeout for a refusal.
+       const returned=await Promise.race([runner.run(job),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(waitTimeout),Math.max(1,stop-performance.now()));})]);
        status=safeOutcome(returned);
        reason=publicReason(returned?.reason)??(status==='failed'?'delivery_refused':undefined);
-     }catch(e){reason=wakeErrorReason(e)??(performance.now()>=stop?'wake_timeout':'delivery_refused');}finally{clearTimeout(timer);}
+     }catch(e){reason=e===waitTimeout?'wake_timeout':wakeErrorReason(e)??(performance.now()>=stop?'wake_timeout':'delivery_refused');}finally{clearTimeout(timer);}
    }
-   const fact:WakeFact={at:new Date().toISOString(),kind:r.wakeKind,status,...(reason?{reason}:{})},wake=ack(fact);
+   return await storeOutcome(db,receipt,result,ref,r,{at:new Date().toISOString(),kind:r.wakeKind,status,...(reason?{reason}:{})});
+ }catch{
+   // The QUEUED receipt is durable. Never fail a successful dispatch solely because its optional notification failed.
+   return failedView(result,'delivery_unconfirmed');
+ }
+}
+
+async function storeOutcome(db:Surreal,receipt:RecordId,result:Output,ref:RecordId,r:Stored,fact:WakeFact,attempted?:boolean):Promise<Output>{
+   const wake=attempted===undefined?ack(fact):{...ack(fact),attempted};
    const final={...result,wake};
    // Separate immutable audit item: it does not occupy a task business version.
    const eventKey=r.taskId+':'+String(r.version).padStart(10,'0')+':w:'+r.wakeId;
@@ -130,8 +146,4 @@ async function finishStoredWake(db:Surreal,receipt:RecordId,result:Output,roles:
       event:{kind:'dual_event',eventKey,action:'executor_wake',taskId:r.taskId,version:r.version,project:r.project,coordinatorSub:r.subject,
         scope:r.scope,tenantId:r.tenantId,actor:r.subject,executorSub:r.executorSub,at:fact.at,wake:fact}}));
    return (await db.select<{result:Output}>(receipt))?.result??final;
- }catch{
-   // The QUEUED receipt is durable. Never fail a successful dispatch solely because its optional notification failed.
-   return failedView(result,'delivery_unconfirmed');
- }
 }

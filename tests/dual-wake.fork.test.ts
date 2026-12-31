@@ -177,3 +177,35 @@ run('短会话截止限制悬挂通知，无回调也保留原工单并落库失
  expect(r.wake).toMatchObject({attempted:true,status:'failed',reason:'wake_timeout'});
  expect((await existing(t.taskId))?.state).toBe('queued');expect((await wakeActivity(t.taskId))?.lastWake.reason).toBe('wake_timeout');
 },10000);
+
+run('滚动升级：历史未投递浏览器唤醒回执安全收口，原指令仍在队列，静态发送器不被调用',async()=>{
+ const first=await open(),requestKey=rk(),args={message:'合成历史回执',requestKey};
+ const q=await issue(first,'dispatch',{message:'合成历史回执',executorSub:b.sub});
+ const nudge=await issue(q,'nudge',args);
+ expect(nudge.wake).toMatchObject({attempted:false,status:'pull_only',channelKind:'pull_only'});
+ const [receipts]=await db.query<[any[]]>('SELECT id,wakeId FROM company_meta WHERE result.taskId=$id AND wakeId!=NONE;',{id:q.taskId});
+ expect(receipts).toHaveLength(1);
+ const rec=receipts[0],wakeId=rec.wakeId;
+ const ref=new RecordId('company_meta','dual:wake:'+wakeId);
+ const now=new Date().toISOString(),fact={kind:'runner_web_bridge',status:'pending',at:now};
+ // Simulate a legacy queued receipt restored from the previous release in this isolated fork.
+ // No legacy transport or browser executable exists in the candidate.
+ await db.query(`BEGIN;
+   CREATE ONLY $ref CONTENT {kind:'dual_wake',stage:'reserved',wakeId:$wakeId,wakeKind:'runner_web_bridge',
+      subject:$subject,sessionId:$sessionId,scope:$scope,tenantId:'fixture-company',project:'alpha',executorSub:$executor,
+      taskId:$taskId,version:$version,event:'nudge',at:<string>time::now(),expiresAt:<string>(time::now()+18s)};
+   UPDATE ONLY $receipt SET result.wake={attempted:true,status:'pending',channelKind:'runner_web_bridge',at:$at}, wakeRoute='legacy';
+   UPDATE ONLY $activity SET lastWake=$fact,lastWakeId=$wakeId; COMMIT;`,
+   {ref,wakeId,subject:c1.sub,sessionId:c1.sessionId,scope,executor:b.sub,taskId:q.taskId,version:q.version,
+    receipt:rec.id,activity:new RecordId('company_meta','dual:activity:'+q.taskId),at:now,fact});
+ let sends=0;
+ const trap:Runner={run:async()=>{sends++;throw Error('retired channel must not run');}};
+ const replay=await issue(q,'nudge',args,trap);
+ expect(replay).toMatchObject({taskId:q.taskId,state:'queued',version:q.version,wake:{
+    attempted:false,status:'bridge_unavailable',channelKind:'runner_web_bridge',reason:'wake_channel_retired'}});
+ expect(sends).toBe(0);
+ expect(await issue(q,'nudge',args,trap)).toEqual(replay);
+ expect((await db.select<any>(ref))?.stage).toBe('finished');
+ expect((await existing(q.taskId))?.state).toBe('queued');
+ expect((await ownerAudit(db,{taskId:q.taskId})).events.filter(x=>x.action==='executor_wake')).toHaveLength(1);
+},30000);

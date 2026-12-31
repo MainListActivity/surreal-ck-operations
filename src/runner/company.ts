@@ -418,12 +418,7 @@ export function company(): Promise<Company> {
       mcpBound: async job => {
         const { executeMcpBoundJob } = await import("../mcp-bound-exec.ts");
         const runtime=runtimeOptions?.release;
-        return executeMcpBoundJob(job.command, job.input, { db: db.db, ops,executorWake:{
-          actor:job.actor,jobId:job.jobId,runnerId:runtimeOptions?.runner?.id??'',
-          deliver:async(channel,delivery)=>channel.kind==='webhook'
-            ?(await import('./executor-webhook.ts')).sendExecutorWebhook(channel,delivery,delivery.expiresAt)
-            :(await import('./executor-wake.ts')).sendEgoExecutorWake(channel,delivery),
-        },assetExec:{
+        return executeMcpBoundJob(job.command, job.input, { db: db.db, ops,assetExec:{
           runnerId:runtimeOptions?.runner?.id??`plugin:${process.pid}`,actor:job.actor,jobId:job.jobId,
           execute:async(asset,policy,plan,timeoutSec)=>{
             const {executeControlledCommand}=await import('../cloud/controlled-host-exec.ts');

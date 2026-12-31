@@ -10,7 +10,6 @@ import { ROLES, type OpsScope, type Principal, type Role } from './contracts.ts'
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
 import {
-  MCP_EXECUTOR_WAKE_JOB,
   MCP_CLOUD_DIAGNOSE_JOB,
   MCP_CLOUD_ASSET_JOB,
   parseMcpCloudAssetJobInput,
@@ -43,10 +42,8 @@ import { controlledPolicyOf, cloudAssetJobPlan, cloudAssetNeedOf, CLOUD_ASSET_MA
 import type { ControlledCommandPolicy,ControlledPlan } from './cloud/controlled-command.ts';
 
 
-import { executeBoundWake,type WakeExecutionHost } from './mcp-executor-wake-exec.ts';
 
 export interface McpBoundExecDeps {
-  executorWake?:WakeExecutionHost;
   db: Surreal;
   ops: Pick<OpsBroker, 'mcpBoundCall'>;
   /**
@@ -197,7 +194,6 @@ export async function executeMcpBoundJob(
 ): Promise<unknown> {
   const now = deps.now?.() ?? Date.now();
   if(command===MCP_CLOUD_ASSET_JOB)return executeMcpAssetJob(input,deps);
-  if(command===MCP_EXECUTOR_WAKE_JOB)return executeBoundWake(input,deps.db,deps.executorWake,deps.now);
   if (command === MCP_VERIFY_AUTH_JOB) {
     const job = parseMcpVerifyAuthJobInput(input);
     const { role } = await assertMcpBoundStillAuthorized(deps.db, job, job.project, now);

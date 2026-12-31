@@ -46,6 +46,7 @@ test('incomplete or expired secret resolution, failed response, exhausted deadli
 test('immutable MCP job includes only its binding; secret-bearing/unsafe names never make it into stored result',()=>{
   const job={subject:'agent_coord',sessionId:'fixture-session',tenantId:'fixture-company',scope:'product.iterate',executorSub:'agent_exec',taskId:event.taskId,version:3,project:event.project,projects:[event.project],roles:['qa'],expiresAt:fresh(),wakeKind:'webhook',wakeId:event.wakeId};
   expect(parseMcpExecutorWakeJobInput(job).wakeKind).toBe('webhook');
+  expect(()=>parseMcpExecutorWakeJobInput({...job,wakeKind:'runner_web_bridge'})).toThrow();
   for(const extra of ['command','script','url','instruction','headers','runnerId','channel'])expect(()=>parseMcpExecutorWakeJobInput({...job,[extra]:'private-fixture'})).toThrow();
   expect(()=>parseMcpExecutorWakeJobInput({...job,projects:['other']})).toThrow();
   expect(()=>parseMcpExecutorWakeJobInput({...job,taskId:'not-an-id'})).toThrow();

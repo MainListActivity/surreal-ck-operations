@@ -1,5 +1,5 @@
 import {describe,expect,test} from 'bun:test';
-import {parseExecutorWakeChannel as parse, executorWakeChannelView as view,isPublicWakeAddress} from '../src/executor-wake-channel.ts';
+import {parseExecutorWakeChannel as parse, parseExecutorWakeChannelInput as write, executorWakeChannelView as view,isPublicWakeAddress} from '../src/executor-wake-channel.ts';
 import {parseDualIdentityFields, parseMcpPrincipalRow,displayMcpPrincipal} from '../src/mcp-principals.ts';
 
 describe('owner wake-channel immutable configuration',()=>{
@@ -8,7 +8,7 @@ describe('owner wake-channel immutable configuration',()=>{
  test('configuration retains exact protected destination, but all views expose only host, and old omitted is pull-only',()=>{
   expect(parse(hook)).toEqual(hook);expect(view(hook)).toEqual({kind:'webhook',configured:true,host:'wake.example.org'});
   expect(parse(null)).toEqual({kind:'pull_only'}); expect(view(undefined)).toEqual({kind:'pull_only'});
-  expect(view(bridge)).toEqual({...bridge,configured:true});
+  expect(view(bridge)).toEqual({kind:'pull_only'});expect(write(hook)).toEqual(hook);
   const p=parseMcpPrincipalRow({sub:'exec1',enabled:true,providers:['cloud-agent'],cloudAgent:{scope:'product.ops',tenantId:'t1',identityKey:'test1',identity:'executor',wakeChannel:hook}});
   expect(p?.cloudAgent?.wakeChannel).toEqual(hook);
   expect(JSON.stringify(displayMcpPrincipal(p!))).not.toContain('dedicated-route');
@@ -30,10 +30,15 @@ describe('owner wake-channel immutable configuration',()=>{
    expect(isPublicWakeAddress('1.1.1.1')).toBe(true);
    expect(isPublicWakeAddress('2606:4700:4700::1111')).toBe(true);
  });
- test('runner public selectors and strict variant keys; no userinfo/query/fragment/script/free command or secret value',()=>{
+ test('retired bridge is read-only pull downgrade, and every attempt to write it is invalid',()=>{
+   expect(parse(bridge)).toEqual({kind:'pull_only'});expect(()=>write(bridge)).toThrow();
+   expect(()=>parseDualIdentityFields({identity:'executor',wakeChannel:bridge})).toThrow();
+   const old=parseMcpPrincipalRow({sub:'old',enabled:true,providers:['cloud-agent'],cloudAgent:{scope:'product.iterate',tenantId:'t',identityKey:'k',identity:'executor',wakeChannel:bridge}});
+   expect(old?.enabled).toBe(true);expect(old?.cloudAgent?.wakeChannel).toEqual({kind:'pull_only'});
+   expect(displayMcpPrincipal(old!).cloudAgent?.wakeChannel).toEqual({kind:'pull_only'});
    for(const extra of [{spaceName:'a\ncontrol'},{tabTitleIncludes:''},{spaceName:'a'.repeat(81)},{runnerId:'native:../x'},
       {adapter:'shell'},{shell:'example'},{urlPrefix:'https://example.org/r?challenge=sample'},{urlPrefix:'https://u:p@example.org/'},
-      {urlPrefix:'javascript:void(0)'},{urlPrefix:'https://192.168.1.1/'}])expect(()=>parse({...bridge,...extra})).toThrow();
-   for(const extra of [{authHeaderSecretRef:'/private/path'},{authHeaderSecretRef:'value with spaces'},{authorization:'example'}])expect(()=>parse({...hook,...extra})).toThrow();
+      {urlPrefix:'javascript:void(0)'},{urlPrefix:'https://192.168.1.1/'}]){expect(parse({...bridge,...extra})).toEqual({kind:'pull_only'});expect(()=>write({...bridge,...extra})).toThrow();}
+   for(const extra of [{authHeaderSecretRef:'/private/path'},{authHeaderSecretRef:'value with spaces'},{authorization:'example'}])expect(()=>write({...hook,...extra})).toThrow();
  });
 });

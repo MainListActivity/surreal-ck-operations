@@ -275,7 +275,8 @@ async function issue(db:Surreal,a:Who,args:Input,runner?:ExecutorWakeRunner,even
   const receipt=receiptRef(JSON.stringify(a.coordinatorId==='default'?['command',a.sub]:['command',a.tenantId,a.sub,a.coordinatorId]),rk),signature=digest(action,[t.taskId,expected,msg,reportId,target,lane]);
   // Route fencing is receipt-scoped across concurrent calls and restarts,
   // before the first network side effect. A changed subscription snapshot
-  // must never turn the same dispatch into both cloud and browser wakeups.
+  // must never turn the same dispatch into both MCP Events and a static webhook.
+  // 'legacy' is the historical receipt discriminator; it now means static/pull only.
   const chooseRoute=async(route:'events'|'legacy')=>{
     for(let attempt=0;attempt<6;attempt++){
       try{

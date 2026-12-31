@@ -19,7 +19,7 @@ const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cl
 const dualKey='cloud-agent-dual-fixture',dualSub='cloud-agent-dual-fixture-sub';
 const freshKey='fresh-omitted-fixture',freshSub='fresh-omitted-fixture-sub';
 const managedKey='managed-executor-fixture',managedSub='managed-executor-fixture-sub';
-const wakeExec='stage3b-wake-executor-fixture',wakeCoord='stage3b-wake-coordinator-fixture';
+const wakeExec='stage3b-wake-executor-fixture',wakeCoord='stage3b-wake-coordinator-fixture',wakeOther='post-retirement-other-fixture';
 const slowKey='slow-executor-fixture',slowSub='slow-executor-fixture-sub';
 let delayedProvision:{entered:()=>void;wait:Promise<void>}|undefined;
 let failManagedProvision=false;
@@ -42,10 +42,10 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
   const identityKey=(await req.json() as {identity_key:string}).identity_key;
   if(identityKey===slowKey&&delayedProvision){delayedProvision.entered();await delayedProvision.wait;}
   if(failManagedProvision&&identityKey===managedKey)return Response.json({error:'fixture-upstream'},{status:503});
-  const userSub=[wakeExec,wakeCoord].includes(identityKey)?identityKey:identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
+  const userSub=[wakeExec,wakeCoord,wakeOther].includes(identityKey)?identityKey:identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
   return Response.json({identity_key:identityKey,user:{id:userSub,user_id:userSub,identity_key:identityKey,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
  }
- if(url.pathname.endsWith('/login-links')){minted++;const userSub=[wakeExec,wakeCoord].find(k=>url.pathname.includes('/'+k+'/'))??(url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub);return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
+ if(url.pathname.endsWith('/login-links')){minted++;const userSub=[wakeExec,wakeCoord,wakeOther].find(k=>url.pathname.includes('/'+k+'/'))??(url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub);return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
  const view=(sid:string)=>({session_id:sid,user_id:sid.startsWith('fixture-coord-')?dualSub:sid.startsWith('fixture-managed-')?managedSub:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
  if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
  for(const sid of [session,sibling,'fixture-coord-active','fixture-coord-sibling','fixture-managed-active','fixture-managed-revoke']) {
@@ -328,7 +328,7 @@ run('owner wake channel: real fork + cloud /api/cmd + sck owner + dedicated coor
  const marker='credential-like-fixture-private-path',alias='SYNTH_WAKE_FIXTURE';
  const hook={kind:'webhook',url:'https://wake.example.org/'+marker+'?binding=synthetic-only',authHeaderSecretRef:alias} as const;
  const safe={kind:'webhook',configured:true,host:'wake.example.org'};
- const pull={kind:'pull_only'};
+ const pull={kind:'pull_only'} as const;
  const bridge={kind:'runner_web_bridge',adapter:'ego_browser',runnerId:'native:mac-native',spaceName:'test room',tabTitleIncludes:'test tab',urlPrefix:'https://example.org/isolated/'} as const;
  const coord={...ownerInput,identity:'coordinator',identityKey:wakeCoord};
  const executor={...ownerInput,identity:'executor',identityKey:wakeExec,coordinatorSub:wakeCoord};
@@ -360,11 +360,43 @@ run('owner wake channel: real fork + cloud /api/cmd + sck owner + dedicated coor
  expect(result.status).toBe(200);expect(result.body.result.permissions.wakeChannel).toEqual(safe);
  expect(result.body.result.status).toBe('updated');expect((await live())?.wakeChannel).toEqual(one.wakeChannel);
  expect((await cloud('mcp.agent.update',one)).body.result.replayed).toBe(true);
- const b=await cli('mcp.agent.update',{sub:wakeExec,requestKey:'use-approved-space',wakeChannel:bridge});
- expect(b.code).toBe(0);expect(b.body.permissions.wakeChannel).toEqual({...bridge,configured:true});
+ // Neither the owner CLI nor the cloud management endpoint can write the retired type.
+ const b=await cli('mcp.agent.update',{sub:wakeExec,requestKey:'retired-bridge-denied',wakeChannel:bridge});
+ expect(b.code).toBe(1);expect(b.body.error).toContain('invalid');
+ expect((await cloud('mcp.agent.update',{sub:wakeExec,requestKey:'retired-bridge-cloud',wakeChannel:bridge})).status).toBe(400);
+ const mintBefore=minted;
+ expect((await cloud('mcp.agent.onboard',{...executor,wakeChannel:bridge})).status).toBe(400);
+ const rejectOnboard=await cli('mcp.agent.onboard',{...executor,wakeChannel:bridge});
+ expect(rejectOnboard.code).toBe(1);expect(rejectOnboard.body.error).toContain('invalid');
+ expect(minted).toBe(mintBefore);expect((await live())?.wakeChannel).toEqual(one.wakeChannel);
+ // Only fixture DB writes may seed a legacy row. All live read and owner paths
+ // must tolerate it without exposing selectors or mutating unrelated raw data.
+ await db.db.query('UPDATE ONLY $record SET principals=principals.map(|$p| IF $p.sub=$sub {object::extend($p,{cloudAgent:object::extend($p.cloudAgent,{wakeChannel:$bridge})})} ELSE {$p});',{record:MCP_PRINCIPALS_RECORD,sub:wakeExec,bridge});
+ const rawWake=async()=>{
+   const row=await db.db.select<{principals:{sub:string;cloudAgent?:{wakeChannel?:unknown}}[]}>(MCP_PRINCIPALS_RECORD);
+   return row?.principals.find(p=>p.sub===wakeExec)?.cloudAgent?.wakeChannel;
+ };
+ expect(await rawWake()).toEqual(bridge);expect((await live())?.wakeChannel).toEqual(pull);
+ expect((await inspect()).wakeChannel).toEqual(pull);
+ const legacyList=await cli('mcp.principal.list',{});
+ expect(legacyList.code).toBe(0);expect(legacyList.body.principals.find((p:any)=>p.sub===wakeExec).cloudAgent.wakeChannel).toEqual(pull);
+ const legacyView=await manage({action:'inspect',sub:wakeExec});
+ expect(legacyView.body.result.structuredContent.permissions.wakeChannel).toEqual(pull);
+ expect(await rawWake()).toEqual(bridge);
+ const legacyExecAuth=await token(wakeExec,'openid product.iterate',false,'fixture-wake-exec');
+ const next=await rpc(legacyExecAuth,'tools/call',{name:'work_next',arguments:{project:'prod',claim:false}});
+ expect(next.status).toBe(200);expect(next.body.result.isError).not.toBe(true);
+ expect(await rawWake()).toEqual(bridge);
+
+ const unrelated=await cloud('mcp.agent.onboard',{...ownerInput,identity:'executor',identityKey:wakeOther});
+ expect(unrelated.status).toBe(200);expect(await rawWake()).toEqual(bridge);
+ const legacyUpsert=await cli('mcp.principal.set',{sub:'separate-legacy-fixture',providers:['cloud-agent'],label:'synthetic',enabled:true});
+ expect(legacyUpsert.code).toBe(0);expect(await rawWake()).toEqual(bridge);
+ // Explicit null via owner reissue clears only this retired row and leaves the
+ // historical immutable audit entries intact.
  const clear=await cloud('mcp.agent.onboard',{...executor,wakeChannel:null});
  expect(clear.status).toBe(200);expect(clear.body.result.permissions.wakeChannel).toEqual(pull);
- expect((await inspect()).wakeChannel).toEqual(pull);
+ expect((await inspect()).wakeChannel).toEqual(pull);expect(await rawWake()).toBeUndefined();
  const audit=await db.db.query("SELECT * FROM ops_audit; SELECT * FROM audit WHERE targetSub=$sub; SELECT * FROM company_meta WHERE kind='agent_permission_receipt';",{sub:wakeExec});
  const all=JSON.stringify([opened.body,view.body,result.body,audit]);
  expect(all).not.toContain(marker);expect(all).not.toContain(alias);
