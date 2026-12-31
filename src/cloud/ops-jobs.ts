@@ -2,6 +2,7 @@
 // 本模块不接触任何 secret：员工凭证与租约由注入的 opsCall 解析，主机与发布动作由注入的函数执行。
 // 作业字段形状按 schema 058：command、input、actor、result、error 均为 string（input/result/error 为 option<string>），
 // input 与 result 存 JSON 文本，error 存 `${code}: ${message}` 形式的一句话。
+import { wakeErrorReason } from '../executor-wake-result.ts';
 import { DOT_ROUTE_OPEN_SQL } from '../dot-lane.ts';
 import { RecordId, type Surreal } from 'surrealdb';
 import { redactJson, redactText } from '../ops/redact.ts';
@@ -326,7 +327,8 @@ export class OpsJobRunner {
   private async mayClaim(row: OpsJobRow): Promise<boolean> {
     if(row.command===MCP_EXECUTOR_WAKE_JOB){
       let job;try{job=parseMcpExecutorWakeJobInput(jobInput(row.input));}catch{return true;}
-      if(Date.parse(job.expiresAt)<=Date.now())return true;
+      // Route by the owner binding even when a node clock appears to be ahead.
+      // The target checks expiry against the DB clock immediately before delivery.
       const {routedWakeRunner}=await import('../mcp-executor-wake-exec.ts');
       const expected=await routedWakeRunner(this.deps.db,job);
       return expected===undefined||expected===this.deps.runner;
@@ -369,7 +371,7 @@ export class OpsJobRunner {
       const name=(err as {code?:unknown}|null)?.code;
       const safeCode=typeof name==='string'&&['invalid','forbidden','not_configured','upstream_error'].includes(name)?name:'upstream_error';
       const need=row.command===MCP_CLOUD_ASSET_JOB&&safeCode==='not_configured'?cloudAssetNeedOf(err):undefined;
-      outcome = { state: 'error', error: row.command===MCP_EXECUTOR_WAKE_JOB?safeCode+': wake_execution_refused':row.command===MCP_CLOUD_ASSET_JOB?`${safeCode}: asset_execution_refused${need?'\nneed: '+JSON.stringify(need):''}`:failure(err) };
+      outcome = { state: 'error', error: row.command===MCP_EXECUTOR_WAKE_JOB?safeCode+': '+(wakeErrorReason(err)??'wake_execution_refused'):row.command===MCP_CLOUD_ASSET_JOB?`${safeCode}: asset_execution_refused${need?'\nneed: '+JSON.stringify(need):''}`:failure(err) };
     }
 
     // 写回按原条件重发：`WHERE state = 'running' AND runner = $runner` 保证幂等——

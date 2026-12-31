@@ -1,7 +1,7 @@
 /** Actual company fork + transaction/receipt + VPS enqueue/wait + native consumer.
  * Only the final transport is synthetic; this never opens a real webhook, Space or tab. */
 import {afterAll,beforeAll,test,expect} from 'bun:test';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync,readFileSync,existsSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {tmpdir,homedir} from 'node:os';
 import {join} from 'node:path';
@@ -16,12 +16,13 @@ import {OpsJobRunner} from '../../src/cloud/ops-jobs.ts';
 import {executeMcpBoundJob} from '../../src/mcp-bound-exec.ts';
 import {MCP_EXECUTOR_WAKE_JOB} from '../../src/mcp-bound-jobs.ts';
 import {readJob} from '../src/jobs.ts';
+import {fixture as egoCli} from '../../tests/fixtures/ego-wake-cli.ts';
 
 const enabled=process.env.RUN_COORDINATION_FORK_TESTS==='1',runtest=test.skipIf(!enabled);
 const scope='product.iterate' as const,project='wake_fixture',tenantId='tenant-wake-synth',coord='coord-wake-synth',exec='exec-wake-synth',sid='session-wake-synth';
 const key=()=>crypto.randomUUID(),meta=(s:string)=>new RecordId('company_meta',s), grant=(s:string)=>coordinationRecord('grant',s);
 const actor:DualActor={sub:coord,sessionId:sid,identity:'coordinator',scope,projects:[project],tokenExp:Math.ceil(Date.now()/1000)+600};
-const activeChannel={kind:'runner_web_bridge' as const,runnerId:'native:wake-fixture',adapter:'ego_browser',spaceName:'合成专属',tabTitleIncludes:'合成执行者',urlPrefix:'https://example.org/fixture/'};
+const activeChannel={kind:'runner_web_bridge' as const,runnerId:'native:wake-fixture',adapter:'ego_browser',spaceName:'test space',tabTitleIncludes:'test chat',urlPrefix:'https://chat.example.org/c/'};
 const password='synthetic-only-wake-fork',ns='stage3b_wake_fixture';
 let company:CompanyDatabase, db:Surreal,url:string,proc:ReturnType<typeof Bun.spawn>,dir:string;
 const connect=async()=>{const d=new Surreal();await d.connect(url);await d.signin({username:'root',password});await d.use({namespace:ns,database:'main'});return d;};
@@ -51,11 +52,11 @@ const consumer=(runnerId:string)=>new OpsJobRunner({db,runner:runnerId,runnerOnl
     executorWake:{actor:opActor,runnerId,jobId,deliver:async(channel,delivery)=>{
       expect(channel.kind).toBe('runner_web_bridge');effects.push({id:jobId,meta:JSON.stringify(delivery)});
       return {status:'sent' as const,at:new Date().toISOString(),extraneous:'fixture-secret-never-persist'};}}})});
-async function begin(){
+async function begin(vpsOffset=0,waitMs?:number){
   await savePrincipals();
   const open=await ownerOpen(db,{project,coordinatorSub:coord,title:'绑定作业隔离测试',message:'仅在公司fork测试',requestKey:key()},'fixture-owner') as any;
   const args={coordinatorId:open.coordinatorId,taskId:open.taskId,expectedVersion:open.version,action:'dispatch',executorSub:exec,message:'fixture-confidential-instruction-never-in-ops-job',requestKey:key()};
-  const runner=createMcpJobRunners({db:connect}).executorWake;
+  const runner=createMcpJobRunners({db:connect,now:()=>new Date(Date.now()+vpsOffset),waitMs}).executorWake;
   const reply=dualCall(db,actor,'coordination_dispatch',args,undefined,runner).catch((err:unknown)=>{
     if((err as {code?:string}).code==='forbidden')return {denied:true,wake:undefined};throw err;});
   let jobId:string|undefined;
@@ -82,8 +83,60 @@ runtest('real dispatch/reservation/ops_job/native authorized receipt, exact targ
   expect(effects.length).toBe(n);expect(await consumer(activeChannel.runnerId).drain()).toBe(0);
   const done=await readJob(db,b.jobId);expect(done?.state).toBe('done');
   expect(JSON.stringify(done)).not.toContain('fixture-confidential-instruction');expect(JSON.stringify(done)).not.toContain('fixture-secret');
-  expect(JSON.stringify(done)).not.toContain('example.org');expect(JSON.stringify(done)).not.toContain('合成专属');
+  expect(JSON.stringify(done)).not.toContain('example.org');expect(JSON.stringify(done)).not.toContain(activeChannel.spaceName);
 },30000);
+// Spoof Date.now only in separate native processes, including the fake Ego CLI.
+// Real queue, routing, grants, reservation latch, consumer, adapter and two IPC rounds.
+runtest('DB clock, not VPS or Mac clock, authorizes ±25s skew, preserves the real budget and refuses real expiry',async()=>{
+ const base=mkdtempSync(join(tmpdir(),'sck-wake-clock-'));
+ try{
+  const bin=join(base,'ego'),trace=join(base,'trace');
+  writeFileSync(bin,egoCli,{mode:0o700});writeFileSync(join(base,'scenario'),'suffix');
+  const worker=async(skew:number,runner:string)=>{
+   writeFileSync(join(base,'clock-offset'),String(skew));
+   const f=fileURLToPath(new URL('./fixtures/wake-skew-runner.ts',import.meta.url));
+   const child=Bun.spawn([process.execPath,f,url,ns,String(skew),runner],{env:{PATH:process.env.PATH,SCK_EGO_BROWSER_BIN:bin},stdout:'pipe',stderr:'pipe'});
+   const [out,err,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+   if(exit)throw Error('synthetic runner: '+err.slice(-500));return JSON.parse(out);
+  };
+  for(const skew of [25000,-25000])for(const expired of [false,true]){
+   const b=await begin(-skew);
+   const res=meta('dual:wake:'+b.jobId),op=new RecordId('ops_job',b.jobId);
+   const binding=await db.select<any>(res);
+   if(!binding)throw Error('missing wake reservation');
+   expect(Date.parse(binding.expiresAt)-Date.parse(binding.at)).toBe(18000);
+   if(expired){
+     const [past]=await db.query<[string]>('RETURN <string>(time::now()-1s);');
+     const row=await db.select<{input:string}>(op);if(!row)throw Error('missing wake job');
+     await db.query(`BEGIN;
+       LET $start=<datetime>$end-18s;
+       UPDATE ONLY $r SET at=<string>$start,deliveryStartedAt=<string>$start,expiresAt=$end;
+       UPDATE ONLY $o SET input=$input; COMMIT;`,
+       {r:res,o:op,end:past,input:JSON.stringify({...JSON.parse(row.input),expiresAt:past})});
+   }
+   const linesBefore=existsSync(trace)?readFileSync(trace,'utf8'):'';
+   expect(await worker(skew,'native:other')).toMatchObject({drained:0,delivered:0});
+   expect((await readJob(db,b.jobId))?.state).toBe('queued');
+   const correct=await worker(skew,activeChannel.runnerId),msg=await b.reply;
+   expect(correct.drained).toBe(1);
+   const record=existsSync(trace)?readFileSync(trace,'utf8').slice(linesBefore.length):'';
+   if(expired){
+     expect(msg.wake).toMatchObject({status:'failed',reason:'wake_deadline'});expect(correct.delivered).toBe(0);expect(record).toBe('');
+   }else{
+     expect(msg.wake).toMatchObject({status:'sent'});expect(correct.delivered).toBe(1);
+     expect(correct.localRemaining).toBeGreaterThan(0);expect(correct.localRemaining).toBeLessThanOrEqual(18000);
+     expect(Math.abs(correct.localRemaining-correct.dbRemaining)).toBeLessThan(750);
+     expect(record.split('["click"]').length-1).toBe(1);expect(record).toContain('["finish",[]]');
+   }
+  }
+ }finally{rmSync(base,{recursive:true,force:true});}
+},60000);
+
+runtest('a genuine native wait timeout is projected through the durable dispatch receipt',async()=>{
+ const b=await begin(0,650);
+ expect((await b.reply).wake).toMatchObject({status:'failed',reason:'wake_wait_timeout'});
+ expect((await readJob(db,b.jobId))?.state).toBe('error');
+},10000);
 runtest('real job re-reads revocation and current target; refusal preserves queued instruction and never calls transport',async()=>{
  for(const fault of ['disabled','session-revoked','project','target','expired','binding'] as const){
   const b=await begin(),n=effects.length,f=meta('mcp_agent_revoke:session:'+sid);
@@ -96,7 +149,7 @@ runtest('real job re-reads revocation and current target; refusal preserves queu
   try{
    expect(await consumer(activeChannel.runnerId).drain()).toBe(1);
    if(fault==='session-revoked')expect(await b.reply).toMatchObject({denied:true}); // final caller recheck forbids delivery of even the wake receipt
-   else expect((await b.reply).wake).toMatchObject({attempted:true,status:'failed'});
+   else expect((await b.reply).wake).toMatchObject({attempted:true,status:'failed',reason:fault==='expired'?'wake_deadline':'wake_authorization_changed'});
    expect((await readJob(db,b.jobId))?.state).toBe('error');
    expect((await db.select<any>(meta('dual:task:'+b.taskId)))?.state).toBe('queued');
    expect(effects.length).toBe(n);

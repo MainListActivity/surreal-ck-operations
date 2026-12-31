@@ -107,7 +107,14 @@ async function deliver() {
       if(val.length) return 'draft_present';
       el.setAttribute('data-sck-wake-edit',c.nonce); return 'ready';
     }
-    if(el.getAttribute('data-sck-wake-edit')!==c.nonce||val!==c.prompt) return 'target_changed';
+    if(el.getAttribute('data-sck-wake-edit')!==c.nonce) return 'target_changed';
+    const norm=s=>s.replace(/\\u200b/g,'').replace(/\\r\\n/g,'\\n').trim();
+    // Only a truly empty, still-marked contenteditable may receive the fallback.
+    // Never select-all, append to partial output or erase text typed by a person.
+    if(!val.length && el.isContentEditable && c.phase==='after_fill') return 'retry_empty';
+    if(c.phase==='focused') return !val.length && el.isContentEditable &&
+      (document.activeElement===el || el.contains(document.activeElement)) ? 'retry_ready' : 'target_changed';
+    if(norm(val)!==c.prompt.trim()) return 'target_changed';
     const send=candidates(c.send);
     if(!send.length) return 'enter';
     if(send.length!==1||send[0].tagName!=='BUTTON'||send[0].disabled||send[0].getAttribute('aria-disabled')==='true') return 'send_disabled';
@@ -119,8 +126,22 @@ async function deliver() {
     const before=await read('before'); if(before!=='ready')return failure(before);
     if(!await owned())return {status:'busy_user_control'};
     if(Date.now()>=cfg.deadline)return {status:'failed',reason:'expired'};
-    await page.fill(edit,cfg.prompt); filled=true;
-    const action=await read('send'); if(action!=='click'&&action!=='enter')return failure(action);
+    filled=true; // fill can mutate the editor and then lose its acknowledgement
+    try { await page.fill(edit,cfg.prompt); } catch { /* Check the actual editor, do not blindly retry. */ }
+    let action=await read('after_fill');
+    if(action==='retry_empty'){
+      if(!await owned())return {status:'busy_user_control'};
+      if(Date.now()>=cfg.deadline)return {status:'failed',reason:'expired'};
+      await page.click(edit);
+      if(!await owned())return {status:'busy_user_control'};
+      const focus=await read('focused');if(focus!=='retry_ready')return failure(focus);
+      if(Date.now()>=cfg.deadline)return {status:'failed',reason:'expired'};
+      if(typeof page.keyboard?.insertText==='function')await page.keyboard.insertText(cfg.prompt);
+      else if(typeof page.keyboard?.paste==='function')await page.keyboard.paste(cfg.prompt);
+      else return failure('editor_unavailable');
+      action=await read('send');
+    }
+    if(action!=='click'&&action!=='enter')return failure(action);
     if(!await owned())return {status:'busy_user_control'};
     if(Date.now()>=cfg.deadline)return {status:'failed',reason:'expired'};
     issued=true;
@@ -129,8 +150,8 @@ async function deliver() {
     await page.waitForFunction(()=>{
       const visible=e=>!!(e&&e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none');
       if(Array.from(document.querySelectorAll(${JSON.stringify(STOP)})).some(visible))return true;
-      const els=Array.from(document.querySelectorAll('[data-sck-wake-edit]')).filter(visible);
-      return els.length===1&&(els[0].tagName==='TEXTAREA'?els[0].value:els[0].textContent)==='';
+      const els=Array.from(document.querySelectorAll('[data-sck-wake-edit]')).filter(e=>visible(e)&&e.getAttribute('data-sck-wake-edit')===${JSON.stringify(nonce)});
+      return els.length===1&&(els[0].tagName==='TEXTAREA'?els[0].value:els[0].textContent||'').replace(/\\u200b/g,'').replace(/\\r\\n/g,'\\n').trim()==='';
     },undefined,{timeout:Math.max(1,Math.min(5000,cfg.deadline-Date.now()))});
     if(!fits(await page.url()))return {status:'failed',reason:'delivery_unconfirmed'};
     return {status:'sent'};
@@ -139,7 +160,8 @@ async function deliver() {
     if(await owned()&&await page.url()===pairs[0].url){
       // Roll back only our own intact draft, and only before attempting a send.
       if(filled&&!issued && await page.evaluate(c=>{
-        const e=document.querySelector(c.edit);return !!e&&(e.tagName==='TEXTAREA'?e.value:e.textContent)===c.prompt;
+        const e=document.querySelector(c.edit);return !!e&&
+          (e.tagName==='TEXTAREA'?e.value:e.textContent||'').replace(/\\u200b/g,'').replace(/\\r\\n/g,'\\n').trim()===c.prompt.trim();
       },{edit,prompt:cfg.prompt})) await page.fill(edit,'');
       await page.evaluate(n=>{
       for(const a of ['data-sck-wake-edit','data-sck-wake-send'])for(const e of document.querySelectorAll('['+a+']'))
@@ -193,7 +215,7 @@ try {
 } catch {emit({finished:false});}`;
 }
 
-export async function sendEgoExecutorWake(c: EgoChannel, w: Wake): Promise<ExecutorWakeOutcome> {
+export async function sendEgoExecutorWake(c: EgoChannel, w: Wake, clock:()=>number=Date.now): Promise<ExecutorWakeOutcome> {
   try {
     const parsed=parseExecutorWakeChannel(c);
     if(parsed.kind!=='runner_web_bridge'||!uuid.test(w.taskId)||!Number.isSafeInteger(w.version)||w.version<1||
@@ -202,13 +224,18 @@ export async function sendEgoExecutorWake(c: EgoChannel, w: Wake): Promise<Execu
   } catch { return outcome('failed','invalid_binding'); }
   const bin=executable(); if(!bin)return outcome('bridge_unavailable','runner_unavailable');
   if(activeSpaces.has(c.spaceName))return outcome('busy_user_control','already_in_use');
-  const now=Date.now(), deadline=Math.min(now+8500,w.expiresAt===undefined?Infinity:Date.parse(w.expiresAt));
-  if(!Number.isFinite(deadline)||deadline-now<500)return outcome('failed','expired');
+  // executeBoundWake already translated the authoritative DB window to local time.
+  const now=clock(), total=w.expiresAt===undefined?17_000:Math.min(17_000,Date.parse(w.expiresAt)-now);
+  if(!Number.isFinite(total)||total<500)return outcome('failed','expired');
+  // Reserve part of a short window for the separate Space return. It must be
+  // attempted even if the delivery subprocess dies or exhausts its own timeout.
+  const releaseReserve=Math.min(5_000,Math.floor(total/3));
+  const deadline=now+Math.min(12_000,total-releaseReserve),end=now+total;
   activeSpaces.add(c.spaceName);
   const nonce=randomUUID(), marker='SCK_WAKE_'+nonce+' ';
   let result=outcome('bridge_unavailable','runner_unavailable'), intent: number|undefined, initialOwner: 'user'|'agent'|undefined, acquired=false;
   try {
-    const lines=await run(bin,delivery(c,w,deadline,marker,nonce),marker,Math.max(1,deadline-Date.now()));
+    const lines=await run(bin,delivery(c,w,deadline,marker,nonce),marker,Math.max(1,deadline-clock()));
     for(const line of lines){
       if(typeof line.intent==='number'&&Number.isSafeInteger(line.intent)&&line.intent>=0 &&
          (line.initialOwner==='user'||line.initialOwner==='agent')) {
@@ -220,7 +247,7 @@ export async function sendEgoExecutorWake(c: EgoChannel, w: Wake): Promise<Execu
   } catch { /* failure is already safe and non-retrying */ }
   finally {
     try {
-      if(intent!==undefined&&initialOwner!==undefined&&!(await run(bin,release(c,intent,initialOwner,acquired,marker),marker,3000)).some(r=>r.finished===true))
+      if(intent!==undefined&&initialOwner!==undefined&&!(await run(bin,release(c,intent,initialOwner,acquired,marker),marker,Math.max(1,Math.min(5_000,end-clock())))).some(r=>r.finished===true))
         result=outcome('failed','release_unconfirmed');
     } catch {result=outcome('failed','release_unconfirmed');}
     activeSpaces.delete(c.spaceName);

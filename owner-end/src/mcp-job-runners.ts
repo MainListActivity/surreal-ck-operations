@@ -7,6 +7,7 @@
  * v0.13.154：verify_auth 经 ECDH 短效密封交付——私钥只留本进程内存，作业库无明文 ticket。
  */
 import { RecordId,type Surreal } from 'surrealdb';
+import { isoDateTimeOf } from '../../src/iso-time.ts';
 import { CompanyError } from '../../src/core-errors.ts';
 import {
   MCP_CLOUD_DIAGNOSE_JOB,
@@ -42,18 +43,28 @@ async function runBoundJob(
   input: Record<string, unknown>,
   subject: string,
 ): Promise<{ jobId: string; result: unknown }> {
-  const clock=()=>(deps.now?.()??new Date()).getTime();
-  const assetDeadline=(command===MCP_CLOUD_ASSET_JOB||command===MCP_EXECUTOR_WAKE_JOB)?Date.parse(String(input.expiresAt)):undefined;
+  const wake=command===MCP_EXECUTOR_WAKE_JOB;
+  const clock=wake?()=>performance.now():()=>(deps.now?.()??new Date()).getTime();
+  let assetDeadline=command===MCP_CLOUD_ASSET_JOB?Date.parse(String(input.expiresAt)):undefined;
   const db = await deps.db();
   try{
-    if(assetDeadline!==undefined&&(!Number.isFinite(assetDeadline)||assetDeadline<=clock()+(command===MCP_EXECUTOR_WAKE_JOB?0:CLOUD_ASSET_MIN_REMAINING_MS)))
+    let wakeCreatedAt:Date|undefined;
+    if(wake){
+      const sampleStart=clock();
+      const [stamp]=await db.query<[string]>('RETURN <string>time::now();');
+      const dbNow=Date.parse(isoDateTimeOf(stamp)),remainingMs=Date.parse(String(input.expiresAt))-dbNow;
+      if(!Number.isFinite(remainingMs)||remainingMs<=0||remainingMs>WAKE_JOB_MAX_MS)throw new CompanyError('forbidden','wake_deadline');
+      assetDeadline=sampleStart+remainingMs;
+      if(assetDeadline<=clock())throw new CompanyError('forbidden','wake_deadline');
+      wakeCreatedAt=new Date(dbNow);
+    }else if(assetDeadline!==undefined&&(!Number.isFinite(assetDeadline)||assetDeadline<=clock()+CLOUD_ASSET_MIN_REMAINING_MS))
       throw new CompanyError('forbidden','asset_authorization_expires');
     const jobId = await enqueueJob(db, {
       command,
       input,
       actorKind: 'agent',
       actor: `mcp:${subject}`.slice(0, 200),
-    }, deps.now?.(),command===MCP_EXECUTOR_WAKE_JOB?String(input.wakeId):undefined);
+    }, wakeCreatedAt??deps.now?.(),wake?String(input.wakeId):undefined);
     // Include actual queue and DB connection/enqueue time, not a fresh
     // timeout window counted from a successful enqueue.
     const waitMs=assetDeadline===undefined?(deps.waitMs??JOB_WAIT_MS):
@@ -62,7 +73,7 @@ async function runBoundJob(
     if (outcome.state === 'pending' || (assetDeadline!==undefined && clock()>=assetDeadline)) {
       if(command===MCP_EXECUTOR_WAKE_JOB)await db.query("UPDATE $job SET state='error', error='temporarily_unavailable: wake_wait_timeout',finished_at=time::now() WHERE state='queued';",{job:new RecordId('ops_job',jobId)}).catch(()=>undefined);
       if(command===MCP_CLOUD_ASSET_JOB)await db.query("UPDATE ONLY $job SET state='error', error='temporarily_unavailable: asset_wait_timeout',finished_at=time::now() WHERE state='queued';",{job:new RecordId('ops_job',jobId)}).catch(()=>undefined);
-      throw new CompanyError('temporarily_unavailable', '执行端未在时限内完成 MCP 绑定作业', true, {
+      throw new CompanyError('temporarily_unavailable', wake?'wake_wait_timeout':'执行端未在时限内完成 MCP 绑定作业', true, {
         need: ['native-runner', command], jobId,
       });
     }
@@ -81,8 +92,7 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
 } {
   return {
     executorWake:{async run(input){
-      const job=parseMcpExecutorWakeJobInput(input),now=(deps.now?.()??new Date()).getTime(),deadline=Date.parse(job.expiresAt);
-      if(deadline<=now||deadline>now+WAKE_JOB_MAX_MS)throw new CompanyError('forbidden','wake_deadline');
+      const job=parseMcpExecutorWakeJobInput(input);
       const {result}=await runBoundJob(deps,MCP_EXECUTOR_WAKE_JOB,job as unknown as Record<string,unknown>,job.subject);
       return safeWakeResult(result);
     }},
