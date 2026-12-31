@@ -110,6 +110,7 @@ const CERTIFICATIONS: Readonly<Record<string, SchemaReleaseCertification>> = {
   '0.13.179': SCHEMA_078,
   '0.13.180': SCHEMA_078,
   '0.13.181': SCHEMA_078,
+  '0.13.182': SCHEMA_078,
 };
 
 export function schemaReleaseCertification(release: string): SchemaReleaseCertification | undefined {

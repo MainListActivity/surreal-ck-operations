@@ -44,14 +44,17 @@ export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecution
   const reservation=meta('dual:wake:',job.wakeId);
   const reject=():never=>deny();
   async function check(mustBeClaimed:boolean):Promise<{channel:Channel;delivery:WakeDelivery}>{
-    const [ps,coordGrant,execGrant,liveSid,csf,esf,t,r,op]=await Promise.all([
+    const sampleStart=performance.now();
+    const [ps,coordGrant,execGrant,liveSid,csf,esf,t,r,op,[stamp]]=await Promise.all([
       mcpPrincipalsOf(db),
       db.select<Row>(coordinationRecord('grant',job.subject)),db.select<Row>(coordinationRecord('grant',job.executorSub)),
       mcpAgentSessionAllowed(db,job.subject,job.sessionId),
       db.select<Row>(meta('mcp_agent_revoke:sub:',job.subject)),db.select<Row>(meta('mcp_agent_revoke:sub:',job.executorSub)),
       db.select<Row>(meta('dual:task:',job.taskId)),db.select<Row>(reservation),
-      db.select<Row>(new RecordId('ops_job',job.wakeId)),
+      db.select<Row>(new RecordId('ops_job',job.wakeId)),db.query<[string]>('RETURN <string>time::now();'),
     ]);
+    const dbNow=Date.parse(isoDateTimeOf(stamp));
+    if(!Number.isFinite(dbNow))throw new CompanyError('forbidden','wake_deadline');
     const coord=ps.find(p=>p.sub===job.subject),target=ps.find(p=>p.sub===job.executorSub);
     const ca=coord?.cloudAgent,ta=target?.cloudAgent;
     if(!coord?.enabled||!target?.enabled||ca?.identity!=='coordinator'||ta?.identity!=='executor'||
@@ -67,17 +70,22 @@ export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecution
       (t.state!=='queued'&&t.state!=='claimed')||(t.lane&&(!Array.isArray(ta.lanes)||!ta.lanes.includes(String(t.lane)))))return reject();
     const lease=t.lease as Row|undefined;
     if((t.target??lease?.sub??t.lastExecutor)!==job.executorSub||
-      (t.state==='claimed'&&(!lease||lease.sub!==job.executorSub||typeof lease.expiresAt!=='number'||lease.expiresAt<=clock()/1000)))return reject();
+      (t.state==='claimed'&&(!lease||lease.sub!==job.executorSub||typeof lease.expiresAt!=='number'||lease.expiresAt<=dbNow/1000)))return reject();
     if(!r||r.kind!=='dual_wake'||r.stage!=='reserved'||r.wakeId!==job.wakeId||r.taskId!==job.taskId||
       r.version!==job.version||r.executorSub!==job.executorSub||r.subject!==job.subject||r.sessionId!==job.sessionId||
       r.project!==job.project||r.scope!==job.scope||r.tenantId!==job.tenantId||r.wakeKind!==job.wakeKind||
       !EVENTS.includes(String(r.event))||(mustBeClaimed?r.runnerClaim!==claimHost.runnerId:r.runnerClaim!=null))return reject();
     const at=isoDateTimeOf(r.at);
-    const opened=Date.parse(at),now=clock(),exp=Date.parse(job.expiresAt);
+    const opened=Date.parse(at),exp=Date.parse(job.expiresAt);
     const bound=Date.parse(isoDateTimeOf(r.expiresAt)),latched=Date.parse(isoDateTimeOf(r.deliveryStartedAt));
-    if(!Number.isFinite(latched)||!Number.isFinite(bound)||latched<opened||latched>now+1000||exp>bound)return reject();
-    const deadline=Math.min(exp,opened+WAKE_JOB_MAX_MS);
-    if(!Number.isFinite(opened)||opened>now+1000||!Number.isFinite(deadline)||deadline<=now||exp>now+WAKE_JOB_MAX_MS+1000)return reject();
+    if(![opened,latched,bound,exp].every(Number.isFinite)||latched<opened||latched>dbNow||opened>dbNow||exp>bound||bound>opened+WAKE_JOB_MAX_MS)
+      throw new CompanyError('forbidden','wake_deadline');
+    // A claimed task cannot hand the transport a budget beyond its own live lease.
+    const leaseDeadline=t.state==='claimed' ? Number(lease?.expiresAt)*1000 : Infinity;
+    const deadline=Math.min(bound,exp,opened+WAKE_JOB_MAX_MS,leaseDeadline);
+    // Never grant time spent waiting for concurrent authorization/DB reads.
+    const remainingMs=Math.max(0,Math.min(deadline-dbNow,WAKE_JOB_MAX_MS)-Math.ceil(performance.now()-sampleStart));
+    if(remainingMs<=0)throw new CompanyError('forbidden','wake_deadline');
     // A subject-wide revoke after the reservation also invalidates previously queued work,
     // even after its upstream confirmation clears the barrier for NEW sessions.
     const blocks=(f:Row|undefined,sub:string)=>!!f&&(f.subject!==sub||f.state!=='confirmed'||
@@ -88,7 +96,7 @@ export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecution
     if(channel.kind==='pull_only'||channel.kind!==job.wakeKind||
       (channel.kind==='runner_web_bridge'?channel.runnerId:'native:mac-native')!==claimHost.runnerId)return reject();
     return {channel,delivery:{event:String(r.event),taskId:job.taskId,version:job.version,
-      project:job.project,wakeId:job.wakeId,at,expiresAt:new Date(deadline).toISOString()}};
+      project:job.project,wakeId:job.wakeId,at,expiresAt:new Date(clock()+remainingMs).toISOString()}};
   }
   try{
     const first=await check(false);
@@ -100,7 +108,7 @@ export async function executeBoundWake(raw:unknown,db:Surreal,host:WakeExecution
     if(JSON.stringify(first.channel)!==JSON.stringify(final.channel))return deny();
     return safeWakeResult(await claimHost.deliver(final.channel,final.delivery));
   }catch(error){
-    if(error instanceof CompanyError&&error.code==='forbidden')throw new CompanyError('forbidden','wake_authorization_changed');
+    if(error instanceof CompanyError&&error.code==='forbidden')throw new CompanyError('forbidden',error.message==='wake_deadline'?'wake_deadline':'wake_authorization_changed');
     throw new CompanyError('upstream_error','wake_execution_refused');
   }
 }

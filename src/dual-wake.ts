@@ -4,7 +4,7 @@
  */
 import {RecordId,type Surreal} from 'surrealdb';
 import {isoDateTimeOf} from './iso-time.ts';
-import {safeWakeResult} from './executor-wake-result.ts';
+import {safeWakeResult,wakeErrorReason} from './executor-wake-result.ts';
 import type {McpExecutorWakeJobInput,ExecutorWakeRunner} from './mcp-bound-jobs.ts';
 import type {McpScenarioScope} from './mcp-scopes.ts';
 
@@ -32,6 +32,9 @@ const ack=(fact:WakeFact)=>({attempted:fact.kind!=='pull_only'&&fact.status!=='c
 export const reserveWakeSql=`
  LET $wake_now=time::now();
  LET $wake_epoch=time::unix($wake_now);
+ LET $wake_limit=$wake_now+18s;
+ LET $token_limit=time::from_unix($wake_token_exp);
+ LET $wake_deadline=<string>(IF $token_limit < $wake_limit { $token_limit } ELSE { $wake_limit });
  LET $activity_before=SELECT * FROM ONLY $wake_activity;
  LET $remaining=IF $wake_spec.event='nudge' { math::max([0,($activity_before.lastNudgeEpoch ?? 0)+40-$wake_epoch]) } ELSE { 0 };
  LET $status=IF $remaining>0 { 'cooldown' } ELSE IF $wake_spec.wakeKind='pull_only' { 'pull_only' } ELSE { 'pending' };
@@ -58,7 +61,7 @@ function failedView(result:Output,reason:string){
 }
 export async function completeWake(db:Surreal,receipt:RecordId,result:Output,roles:readonly string[],runner?:ExecutorWakeRunner):Promise<Output>{
  if(resultWakeStatus(result)!=='pending')return result;
- const start=Date.now();let timer:ReturnType<typeof setTimeout>|undefined;
+ const start=performance.now();let timer:ReturnType<typeof setTimeout>|undefined;
  try {
    // Also bound the optional DB reads/writes, not just the native delivery. A stalled receipt
    // may finish in the background, but the persisted deadline prevents a new late delivery.
@@ -80,10 +83,16 @@ async function finishStoredWake(db:Surreal,receipt:RecordId,result:Output,roles:
    const [updated]=await cas(()=>db.query<[Stored[]]>(`UPDATE $ref SET deliveryStartedAt=<string>time::now() WHERE kind='dual_wake' AND stage='reserved' AND deliveryStartedAt=NONE RETURN AFTER;`,{ref}));
    const r=updated[0]??await db.select<Stored>(ref);
    if(!r||r.kind!=='dual_wake'||r.wakeKind==='pull_only')return failedView(result,'binding_unavailable');
-   const stop=Math.min(Date.parse(r.expiresAt),start+18_000);
+   // Preserve the absolute DB deadline in the descriptor; only local waits use a
+   // monotonic duration. Charge the full time spent obtaining the DB sample.
+   const sampleStart=performance.now();
+   const [dbStamp]=await db.query<[string]>('RETURN <string>time::now();');
+   const dbDeadline=Date.parse(isoDateTimeOf(r.expiresAt)),dbNow=Date.parse(isoDateTimeOf(dbStamp));
+   if(!Number.isFinite(dbDeadline)||!Number.isFinite(dbNow))return failedView(result,'wake_deadline');
+   const stop=Math.min(start+18_000,sampleStart+Math.max(0,dbDeadline-dbNow));
    if(!updated[0]){
      // The sole broadcaster owns delivery; replay can observe, never re-send.
-     for(let delay=90;Date.now()+delay<stop;delay=Math.min(900,2*delay)){
+     for(let delay=90;performance.now()+delay<stop;delay=Math.min(900,2*delay)){
        const row=await db.select<{result:Output}>(receipt);
        if(row&&resultWakeStatus(row.result)!=='pending')return row.result;
        await pause(delay);
@@ -93,18 +102,18 @@ async function finishStoredWake(db:Surreal,receipt:RecordId,result:Output,roles:
    }
    let status:WakeState='failed',reason:string|undefined;
    if(!updated[0])reason='delivery_unconfirmed';
-   else if(!(stop>Date.now()))reason='wake_timeout';
+   else if(!(stop>performance.now()))reason='wake_deadline';
    else if(!runner){status=r.wakeKind==='runner_web_bridge'?'bridge_unavailable':'failed';reason='bridge_unavailable';}
    else{
-     const job:McpExecutorWakeJobInput={subject:r.subject,projects:[r.project],roles:[...roles],expiresAt:new Date(stop).toISOString(),
+     const job:McpExecutorWakeJobInput={subject:r.subject,projects:[r.project],roles:[...roles],expiresAt:new Date(dbDeadline).toISOString(),
        sessionId:r.sessionId,tenantId:r.tenantId,scope:r.scope,executorSub:r.executorSub,taskId:r.taskId,version:r.version,
        project:r.project,wakeKind:r.wakeKind,wakeId:r.wakeId};
      let timer:ReturnType<typeof setTimeout>|undefined;
      try {
-       const returned=await Promise.race([runner.run(job),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('wake budget')),Math.max(1,stop-Date.now()));})]);
+       const returned=await Promise.race([runner.run(job),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('wake budget')),Math.max(1,stop-performance.now()));})]);
        status=safeOutcome(returned);
        reason=publicReason(returned?.reason)??(status==='failed'?'delivery_refused':undefined);
-     }catch{reason=Date.now()>=stop?'wake_timeout':'delivery_refused';}finally{clearTimeout(timer);}
+     }catch(e){reason=wakeErrorReason(e)??(performance.now()>=stop?'wake_timeout':'delivery_refused');}finally{clearTimeout(timer);}
    }
    const fact:WakeFact={at:new Date().toISOString(),kind:r.wakeKind,status,...(reason?{reason}:{})},wake=ack(fact);
    const final={...result,wake};
