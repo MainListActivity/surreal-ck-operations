@@ -1,5 +1,5 @@
 // VPS host capability. Never import this module through the Worker/browser runtime graph.
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { connect, checkServerIdentity } from 'node:tls';
@@ -19,12 +19,43 @@ export interface EventTransportPorts {
 export interface McpEventsHost {
   seal(url:string,secret:string,binding:string):string;
   open(ciphertext:string,binding:string):{url:string;secret:string};
-  verify(url:string,secret:string,subscriptionId:string):Promise<void>;
-  deliver(url:string,secret:string,subscriptionId:string,eventId:string,body:Record<string,unknown>):Promise<boolean>;
-  deliverAttempt(url:string,secret:string,subscriptionId:string,eventId:string,body:Record<string,unknown>):Promise<"accepted"|"retry"|"gone"|"oversized"|"stop">;
+  verify(url:string,secret:string,subscriptionId:string,principal?:string):Promise<void>;
+  deliver(url:string,secret:string,subscriptionId:string,eventId:string,body:Record<string,unknown>,previousSecret?:string):Promise<boolean>;
+  deliverAttempt(url:string,secret:string,subscriptionId:string,eventId:string,body:Record<string,unknown>,previousSecret?:string):Promise<"accepted"|"retry"|"gone"|"oversized"|"stop">;
   staticWebhook(channel:StaticChannel,metadata:StaticPayload,expiresAt:string):Promise<WakeResult>;
 }
 const MAX_REPLY=8192, MAX_WIRE=32768, DEADLINE_MS=5000;
+// Bounded rolling windows on the VPS. A restart clears this soft limiter, never the durable subscription cap.
+const VERIFICATION_WINDOW_MS=60_000, MAX_REMEMBERED=10_000;
+type VerifyCounter={at:number[];active:number};
+function verificationLimiter(){
+  const counters=new Map<string,VerifyCounter>();
+  function hash(parts:string[]):string{return createHash('sha256').update(JSON.stringify(parts)).digest('hex');}
+  function reserve(host:string,principal:string):(failed:boolean)=>void{
+    const now=performance.now(),floor=now-VERIFICATION_WINDOW_MS;
+    const ids=[hash(['host',host]),hash(['principal',principal]),hash(['principal-host',principal,host])];
+    for(const [id,c] of counters){
+      c.at=c.at.filter(t=>t>floor);
+      if(!c.active&&!c.at.length)counters.delete(id);
+    }
+    const missing=ids.filter(id=>!counters.has(id)).length;
+    const [destination,actor,pair]=ids.map(id=>counters.get(id)??{at:[],active:0}) as [VerifyCounter,VerifyCounter,VerifyCounter];
+    // Reserve failure capacity as well as concurrent capacity; concurrent failures
+    // cannot outrun the admitted per-principal / per-destination limits.
+    if(counters.size+missing>MAX_REMEMBERED||destination.at.length>=10||actor.active>=3||
+       actor.at.length+actor.active>=10||pair.at.length+pair.active>=3)throw new Error('verification_limit');
+    for(const [i,c] of [destination,actor,pair].entries())counters.set(ids[i]!,c);
+    destination.at.push(now);
+    destination.active++;actor.active++;pair.active++;
+    let released=false;
+    return failed=>{
+      if(released)return;released=true;
+      destination.active--;actor.active--;pair.active--;
+      if(failed){const at=performance.now();actor.at.push(at);pair.at.push(at);}
+    };
+  }
+  return reserve;
+}
 const SAFE_ID=/^[A-Za-z0-9_.:-]{1,200}$/;
 function denied():never {throw new Error('callback_endpoint_error');}
 export function decodeEventsSecret(secret:string):Buffer {
@@ -69,7 +100,7 @@ export function postPinnedEventHttps(url:URL,ip:Address,headers:Headers,body:str
     const host=url.hostname.replace(/^\[|\]$/g,'');
     const target=url.pathname+url.search;
     if(url.protocol!=='https:'||url.username||url.password||url.hash||/[\s\x00-\x1f\x7f]/.test(url.host+target)||
-      Object.entries(headers).some(([k,v])=>!['webhook-id','webhook-timestamp','webhook-signature','X-MCP-Subscription-Id'].includes(k)||!v||v.length>4096||!/^[!-~]+$/.test(v)))return reject(new Error('callback_endpoint_error'));
+      Object.entries(headers).some(([k,v])=>!['webhook-id','webhook-timestamp','webhook-signature','X-MCP-Subscription-Id'].includes(k)||!v||v.length>4096||(k==='webhook-signature'?!/^v1,[A-Za-z0-9+/]{43}=(?: v1,[A-Za-z0-9+/]{43}=)?$/.test(v):!/^[!-~]+$/.test(v))))return reject(new Error('callback_endpoint_error'));
     const socket=connect({host:ip.address,port:Number(url.port||443),servername:isIP(host)?undefined:host,minVersion:'TLSv1.2',rejectUnauthorized:true,ALPNProtocols:['http/1.1'],checkServerIdentity:(_name,cert)=>checkServerIdentity(host,cert)});
     let done=false,sent=false,wire=Buffer.alloc(0);
     const finish=(reply?:CallbackReply,reason='connection_refused')=>{
@@ -119,17 +150,20 @@ export function postPinnedEventHttps(url:URL,ip:Address,headers:Headers,body:str
   });
 }
 const nativePorts:EventTransportPorts={resolve:host=>lookup(host,{all:true,verbatim:true}),post:postPinnedEventHttps};
-function signedHeaders(secret:string,subscriptionId:string,eventId:string,body:string):Headers{
+function signedHeaders(secret:string,subscriptionId:string,eventId:string,body:string,previousSecret?:string):Headers{
   if(!SAFE_ID.test(subscriptionId)||!SAFE_ID.test(eventId))return denied();
   const timestamp=String(Math.floor(Date.now()/1000));
-  const signature=createHmac('sha256',decodeEventsSecret(secret)).update(eventId+'.'+timestamp+'.'+body).digest('base64');
-  return {'webhook-id':eventId,'webhook-timestamp':timestamp,'webhook-signature':'v1,'+signature,'X-MCP-Subscription-Id':subscriptionId};
+  const current=decodeEventsSecret(secret), old=previousSecret===undefined?undefined:decodeEventsSecret(previousSecret);
+  const sign=(key:Buffer)=>'v1,'+createHmac('sha256',key).update(eventId+'.'+timestamp+'.'+body).digest('base64');
+  const signature=sign(current)+(old&&!old.equals(current)?' '+sign(old):'');
+  return {'webhook-id':eventId,'webhook-timestamp':timestamp,'webhook-signature':signature,'X-MCP-Subscription-Id':subscriptionId};
 }
 export function createMcpEventsHost(proxyKey:string,ports:EventTransportPorts=nativePorts):McpEventsHost{
   if(typeof proxyKey!=='string'||proxyKey.trim()!==proxyKey||proxyKey.length<32)throw new Error('events_host_unavailable');
   // Separate key domain; never store the server's proxy credential or its digest.
   const key=Buffer.from(hkdfSync('sha256',Buffer.from(proxyKey),'sck-events-host-v1','subscription-aead',32));
-  async function send(rawUrl:string,secret:string,subscriptionId:string,id:string,body:Record<string,unknown>):Promise<CallbackReply>{
+  const reserveVerification=verificationLimiter();
+  async function send(rawUrl:string,secret:string,subscriptionId:string,id:string,body:Record<string,unknown>,previousSecret?:string):Promise<CallbackReply>{
     const abort=new AbortController();const timer=setTimeout(()=>abort.abort(),DEADLINE_MS);
     let onAbort!:()=>void;
     const timeout=new Promise<never>((_,reject)=>{onAbort=()=>reject(new Error('timeout'));abort.signal.addEventListener('abort',onAbort,{once:true});});
@@ -143,16 +177,16 @@ export function createMcpEventsHost(proxyKey:string,ports:EventTransportPorts=na
       if(abort.signal.aborted)throw new Error('timeout');
       const payload=JSON.stringify(body);
       if(Buffer.byteLength(payload)>262144)return denied();
-      return await Promise.race([ports.post(url,addresses[0]!,signedHeaders(secret,subscriptionId,id,payload),payload,abort.signal),timeout]);
+      return await Promise.race([ports.post(url,addresses[0]!,signedHeaders(secret,subscriptionId,id,payload,previousSecret),payload,abort.signal),timeout]);
     }catch(e){
       // Never forward peer errors (which can contain a URL, response, or signature).
       const r=e instanceof Error?e.message:'';
       throw new Error(abort.signal.aborted||r==='timeout'?'timeout':r==='tls_error'?'tls_error':r==='connection_refused'?'connection_refused':'callback_endpoint_error');
     }finally{clearTimeout(timer);abort.signal.removeEventListener('abort',onAbort);abort.abort();}
   }
-  async function deliverAttempt(url:string,secret:string,subscriptionId:string,eventId:string,body:Record<string,unknown>):Promise<"accepted"|"retry"|"gone"|"oversized"|"stop">{
+  async function deliverAttempt(url:string,secret:string,subscriptionId:string,eventId:string,body:Record<string,unknown>,previousSecret?:string):Promise<"accepted"|"retry"|"gone"|"oversized"|"stop">{
     try{
-      const {status}=await send(url,secret,subscriptionId,eventId,body);
+      const {status}=await send(url,secret,subscriptionId,eventId,body,previousSecret);
       if(status>=200&&status<300)return "accepted";
       if(status===410)return "gone";
       if(status===413)return "oversized";
@@ -183,15 +217,23 @@ export function createMcpEventsHost(proxyKey:string,ports:EventTransportPorts=na
         return {url:value.url,secret:value.secret};
       }catch{return denied();}
     },
-    async verify(url,secret,subscriptionId){
-      const challenge=randomBytes(32).toString('base64url');
-      const reply=await send(url,secret,subscriptionId,'verify_'+randomBytes(16).toString('hex'),{type:'verification',challenge});
-      if(reply.status<200||reply.status>=300)throw new Error(reply.status>=500?'http_5xx':'http_4xx');
-      let echo:unknown;try{echo=JSON.parse(reply.body).challenge;}catch{}
-      if(typeof echo!=='string'||Buffer.byteLength(echo)!==Buffer.byteLength(challenge)||!timingSafeEqual(Buffer.from(echo),Buffer.from(challenge)))throw new Error('challenge_failed');
+    async verify(url,secret,subscriptionId,principal=subscriptionId){
+      const channel=parseExecutorWakeChannel({kind:'webhook',url});
+      if(channel.kind!=='webhook')return denied();
+      const hostname=new URL(channel.url).hostname.toLowerCase();
+      const release=reserveVerification(hostname,principal);
+      let failed=true;
+      try{
+        const challenge=randomBytes(32).toString('base64url');
+        const reply=await send(url,secret,subscriptionId,'verify_'+randomBytes(16).toString('hex'),{type:'verification',challenge});
+        if(reply.status<200||reply.status>=300)throw new Error(reply.status>=500?'http_5xx':'http_4xx');
+        let echo:unknown;try{echo=JSON.parse(reply.body).challenge;}catch{}
+        if(typeof echo!=='string'||Buffer.byteLength(echo)!==Buffer.byteLength(challenge)||!timingSafeEqual(Buffer.from(echo),Buffer.from(challenge)))throw new Error('challenge_failed');
+        failed=false;
+      }finally{release(failed);}
     },
-    async deliver(url,secret,subscriptionId,eventId,body){
-      return await deliverAttempt(url,secret,subscriptionId,eventId,body)==="accepted";
+    async deliver(url,secret,subscriptionId,eventId,body,previousSecret){
+      return await deliverAttempt(url,secret,subscriptionId,eventId,body,previousSecret)==="accepted";
     },
     deliverAttempt,
     staticWebhook:sendExecutorWebhook,

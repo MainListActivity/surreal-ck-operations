@@ -33,7 +33,7 @@ function safeError(error:unknown,profile:EventProfile):{code:number;message:stri
   const message={invalid:'InvalidParams',not_found:'NotFound',forbidden:'Forbidden',resource_exhausted:'ResourceExhausted',unsupported:'Unsupported',callback:'CallbackEndpointError',unavailable:'InternalError'}[kind];
   const allowed=['connection_refused','timeout','tls_error','http_4xx','http_5xx','challenge_failed'];
   const data=kind==='callback'?{reason:allowed.includes(error.reason??'')?error.reason:'challenge_failed'}:
-    kind==='not_found'?{kind:'event'}:kind==='resource_exhausted'?{limit:'subscriptions'}:
+    kind==='not_found'?{kind:error.reason==='subscription'?'subscription':'event'}:kind==='resource_exhausted'?{limit:'subscriptions'}:
     kind==='unsupported'?{feature:'deliveryMode',value:'push'}:undefined;
   return {code,message,...(data?{data}:{})};
 }
@@ -50,7 +50,7 @@ async function eventCall(db:Surreal,actor:DualActor,host:EventHost,method:string
       if(profile==='draft')throw new ProtocolError(-32601,'Method not found');
       return pollEvents(db,actor,params);
     case EVENTS_SUBSCRIBE_METHOD:return subscribeEvent(db,actor,params,host,profile);
-    case EVENTS_UNSUBSCRIBE_METHOD:return unsubscribeEvent(db,actor,params);
+    case EVENTS_UNSUBSCRIBE_METHOD:return unsubscribeEvent(db,actor,params,profile);
     default:throw new ProtocolError(-32601,'Method not found');
   }
 }

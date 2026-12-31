@@ -112,3 +112,56 @@ test('delivery classifies retryable responses but never repeats an outbound atte
   expect(attempts).toBe(1);
  }
 });
+
+test('5-minute rotation grace supplied by caller signs identical body/timestamp with both keys',async()=>{
+ const next='whsec_'+Buffer.alloc(32,9).toString('base64');
+ const captured:{signatures:string;id:string;time:string;body:string}[]=[];
+ const host=createMcpEventsHost(proxyKey,{resolve:async()=>[publicIp],post:async(_url,_ip,h,body)=>{
+   captured.push({signatures:h['webhook-signature']!,id:h['webhook-id']!,time:h['webhook-timestamp']!,body});
+   const value=JSON.parse(body);
+   return {status:200,body:JSON.stringify({challenge:value.challenge})};
+ }});
+ const event={eventId,data:{taskId:'test'}};
+ const signature=(key:string,row:(typeof captured)[number])=>'v1,'+createHmac('sha256',decodeEventsSecret(key)).update(row.id+'.'+row.time+'.'+row.body).digest('base64');
+ expect(await host.deliver(endpoint,next,sub,eventId,event,secret)).toBe(true);
+ const first=captured[0]!;
+ expect(first.signatures).toBe(signature(next,first)+' '+signature(secret,first));
+ expect(first.body).toBe(JSON.stringify(event));
+ expect(await host.deliverAttempt(endpoint,next,sub,eventId,event)).toBe('accepted');
+ expect(captured[1]!.signatures).toBe(signature(next,captured[1]!));
+ expect(await host.deliverAttempt(endpoint,next,sub,eventId,event,next)).toBe('accepted');
+ expect(captured[2]!.signatures).toBe(signature(next,captured[2]!));
+ expect(await host.deliverAttempt(endpoint,next,sub,eventId,event,'invalid-old')).toBe('stop');
+ expect(captured.length).toBe(3);
+ await host.verify(endpoint,next,sub);
+ expect(captured[3]!.signatures).toBe(signature(next,captured[3]!));
+});
+
+test('verification limiter caps 10 attempts per destination regardless of path/principal',async()=>{
+ let sends=0;
+ const host=createMcpEventsHost(proxyKey,{resolve:async()=>[publicIp],post:async(_u,_a,_h,body)=>{sends++;return {status:200,body:JSON.stringify({challenge:JSON.parse(body).challenge})};}});
+ for(let i=0;i<10;i++)await host.verify('https://callback.example.com/'+i,secret,sub,'principal'+i);
+ await expect(host.verify('https://callback.example.com/other',secret,sub,'other')).rejects.toThrow('verification_limit');
+ expect(sends).toBe(10);
+});
+test('verification limiter reserves at most 3 in-flight slots per principal and releases on failure',async()=>{
+ let sends=0;
+ let release!:()=>void;
+ const hold=new Promise<void>(resolve=>{release=resolve;});
+ const host=createMcpEventsHost(proxyKey,{resolve:async()=>[publicIp],post:async(_u,_a,_h,body)=>{sends++;await hold;return {status:200,body:JSON.stringify({challenge:JSON.parse(body).challenge+'wrong'})};}});
+ const jobs=[0,1,2].map(i=>host.verify('https://callback'+i+'.example.com/',secret,sub,'principal').catch(error=>error.message));
+ await expect(host.verify('https://callback3.example.com/',secret,sub,'principal')).rejects.toThrow('verification_limit');
+ release();
+ expect(await Promise.all(jobs)).toEqual(['challenge_failed','challenge_failed','challenge_failed']);
+ expect(await host.verify('https://callback3.example.com/',secret,sub,'principal').catch(error=>error.message)).toBe('challenge_failed');
+ expect(sends).toBe(4);
+});
+test('verification limiter counts three principal-host failures and ten global failures',async()=>{
+ let sends=0;
+ const host=createMcpEventsHost(proxyKey,{resolve:async()=>[publicIp],post:async()=>{sends++;return {status:403,body:'{}'};}});
+ for(let i=0;i<3;i++)await expect(host.verify('https://callback.example.com/'+i,secret,sub,'principal')).rejects.toThrow('http_4xx');
+ await expect(host.verify('https://callback.example.com/new',secret,sub,'principal')).rejects.toThrow('verification_limit');
+ for(let i=0;i<7;i++)await expect(host.verify('https://other'+i+'.example.com/',secret,sub,'principal')).rejects.toThrow('http_4xx');
+ await expect(host.verify('https://fresh.example.com/',secret,sub,'principal')).rejects.toThrow('verification_limit');
+ expect(sends).toBe(10);
+});

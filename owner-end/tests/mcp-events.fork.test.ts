@@ -32,6 +32,7 @@ const subjects=[
  {sub:'executor-wrong-lane',identity:'executor',projects:[project],lanes:['blue']},
  {sub:'executor-static-webhook',identity:'executor',projects:[project],lanes:['red']},
  {sub:'executor-ttl',identity:'executor',projects:[project],lanes:['red']},
+ {sub:'executor-rotation',identity:'executor',projects:[project],lanes:['red']},
 ];
 const c=subjects[0].sub, e1=subjects[1].sub, e2=subjects[2].sub, x=subjects[3].sub, y=subjects[4].sub;
 let db:Surreal,company:CompanyDatabase,proc:ReturnType<typeof Bun.spawn>,dir:string,url:string,key:KeyFixture,origin:string;
@@ -43,7 +44,7 @@ let deps:McpDeps;
 const signingKey=randomBytes(32),fixtureSecret='whsec_'+signingKey.toString('base64');
 const received:{id:string;subscription:string;endpoint:string;body:any;sigOK:boolean}[]=[];
 let oldBridge=0, staticSends=0, resolved=0,posts=0;
-const syntheticURL=(path:string)=>'https://callback.example.com/'+path+'?w=synthetic-callback-private-981';
+const syntheticURL=(path:string)=>'https://'+path+'.callback.example.com/'+path+'?w=synthetic-callback-private-981';
 const host=createMcpEventsHost(randomBytes(32).toString('hex'),{
  resolve:async(hostname:string)=>{resolved++;return hostname==='private.fixture.invalid'?[{address:'8.8.8.8',family:4},{address:'10.0.0.1',family:4}]:[{address:'8.8.4.4',family:4}];},
  post:async(u,p,h,raw)=>{posts++;
@@ -231,10 +232,13 @@ run('actual HTTP subscribe on both profiles, challenge, signing, audience/key is
  const dbText=await allData();
  expect(dbText.includes(fixtureSecret)).toBe(false);
  expect(dbText.includes('synthetic-callback-private-981')).toBe(false);
- expect(dbText.includes('https://callback.example.com/')).toBe(false);
+ expect(dbText.includes('.callback.example.com/')).toBe(false);
  expect(received.every(r=>r.sigOK)).toBe(true);
  const [jobs]=await db.query<[any[]]>("SELECT * FROM ops_job WHERE command CONTAINS 'wake';");expect(jobs).toHaveLength(0);
  result(await unsubscribe(e1,syntheticURL('formal-a')));result(await unsubscribe(e1,syntheticURL('formal-b')));result(await unsubscribe(e1,syntheticURL('openai'),'legacy'));
+ const missing=await unsubscribe(e1,syntheticURL('formal-a'));
+ expect(missing.body.error?.code).toBe(-32023);expect(missing.body.error?.data?.kind).toBe('subscription');
+ expect(result(await unsubscribe(e1,syntheticURL('openai'),'legacy'))).toEqual({});
  const [receipts]=await db.query<[any[]]>('SELECT wakeRoute FROM company_meta WHERE result.taskId=$tid AND eventKey!=NONE;',{tid:t.t.taskId});
  expect(receipts.some(r=>r.wakeRoute==='events')).toBe(true);
  const replayed=await successCall(c,'coordination_dispatch',t.a);
@@ -346,8 +350,59 @@ run('static wakeChannel owner-configured, same real queue via VPS-only runner no
  expect(q.wake).toMatchObject({attempted:true,channelKind:'webhook',status:'sent'});
  const rec:any=await db.select(new RecordId('company_meta','dual:wake:'+recorded[0].wakeId));
  expect(rec.runnerClaim).toBe('cloud:webhook');
- expect(await routedWakeRunner(db,{subject:c,projects:[project],project,roles:['engineering'],expiresAt:String(rec.expiresAt),sessionId:c+'-session',tenantId:tenant,scope,executorSub:sx,taskId:t.taskId,version:q.version,wakeKind:'webhook',wakeId:recorded[0].wakeId})).toBeUndefined();
+ expect(await routedWakeRunner(db,{subject:c,projects:[project],roles:['engineering'],expiresAt:String(rec.expiresAt),sessionId:c+'-session',tenantId:tenant,scope,executorSub:sx,taskId:t.taskId,version:q.version,project,wakeKind:'webhook',wakeId:recorded[0].wakeId})).toBeUndefined();
  const [jobs]=await db.query<[any[]]>("SELECT * FROM ops_job WHERE command=$cmd;",{cmd:MCP_EXECUTOR_WAKE_JOB});expect(jobs).toHaveLength(0);
  expect(await successCall(c,'coordination_dispatch',a)).toEqual(q);expect(recorded).toHaveLength(1);
  }finally{deps.executorWake=original;}
+},60000);
+
+run('HTTP refresh challenge cache exact binding, secret rotate dual-sign, rejected rollover keeps prior key, expiry and fresh session',async()=>{
+ const subject=subjects[7].sub,u=syntheticURL('rotation');
+ const keys=[randomBytes(32),randomBytes(32),randomBytes(32)],secrets=keys.map(k=>'whsec_'+k.toString('base64'));
+ const challenges:number[][]=[],eventsReceived:{taskId:string;ids:number[];signCount:number}[]=[];
+ const receiver=createMcpEventsHost(randomBytes(32).toString('hex'),{
+   resolve:async()=>[{address:'8.8.4.4',family:4}],
+   post:async(_url,pin,h,raw)=>{
+    expect(pin.address).toBe('8.8.4.4');
+    const body=JSON.parse(raw),timestamp=h['webhook-timestamp']!,id=h['webhook-id']!;
+    const header=h['webhook-signature']!.split(' ');
+    const ids=keys.flatMap((k,i)=>header.includes('v1,'+createHmac('sha256',k).update(id+'.'+timestamp+'.'+raw).digest('base64'))?[i]:[]);
+    if(body.type==='verification'){
+      challenges.push(ids);return {status:200,body:JSON.stringify({challenge:ids.includes(2)?'wrong':body.challenge})};
+    }
+    eventsReceived.push({taskId:body.data.taskId,ids,signCount:header.length});return {status:204,body:''};
+   }
+ });
+ const original=deps.eventsHost;deps.eventsHost={...receiver};
+ const renew=(keyIndex:number,ttlMs=60_000)=>rpc(subject,'events/subscribe',{...args(u,ttlMs),delivery:{mode:'webhook',url:u,secret:secrets[keyIndex]}});
+ const eventFor=async(tid:string)=>{
+   const expiry=Date.now()+5000;while(!eventsReceived.some(r=>r.taskId===tid)&&Date.now()<expiry)await Bun.sleep(20);
+   return eventsReceived.find(r=>r.taskId===tid);
+ };
+ try{
+   const first=result(await renew(0));expect(challenges).toEqual([[0]]);
+   const again=result(await renew(0));expect(again.id).toBe(first.id);expect(challenges).toEqual([[0]]);
+   const wide=result(await rpc(subject,'events/subscribe',{...args(u,60_000),arguments:{project},delivery:{mode:'webhook',url:u,secret:secrets[0]}}));
+   expect(wide.id).not.toBe(first.id);expect(challenges).toEqual([[0]]);
+   result(await rpc(subject,'events/unsubscribe',{name,arguments:{project},delivery:{url:u}}));
+   const rotated=result(await renew(1));expect(rotated.id).toBe(first.id);expect(challenges).toEqual([[0],[1]]);
+   const afterRotate=await createTask(subject);expect(await eventFor(afterRotate.t.taskId)).toMatchObject({ids:[0,1],signCount:2});
+   expectDenied(await renew(2));expect(challenges).toEqual([[0],[1],[2]]);
+   const afterFailed=await createTask(subject);expect(await eventFor(afterFailed.t.taskId)).toMatchObject({ids:[0,1],signCount:2});
+   const dir=new RecordId('company_meta','dual:eventsubs:'+tenant);
+   const previous:any=await db.select(dir);
+   const row=previous.items.find((r:any)=>r.id===first.id);
+   expect(row.previous.expiresAt).toBeLessThanOrEqual(row.expiresAt);
+   const dbText=await allData();
+   expect(secrets.some(k=>dbText.includes(k))).toBe(false);expect(dbText.includes(u)).toBe(false);
+   // Advance only synthetic DB expiry fields, independent of wall clock.
+   await db.query('UPDATE ONLY $r SET items=$items;',{r:dir,items:previous.items.map((item:any)=>item.id===first.id?{...item,previous:{...item.previous,expiresAt:1},verifiedUntil:1}:item)});
+   const afterGrace=await createTask(subject);expect(await eventFor(afterGrace.t.taskId)).toMatchObject({ids:[1],signCount:1});
+   result(await renew(1));expect(challenges).toEqual([[0],[1],[2],[1]]);
+   // Fresh authenticated session with same identity/URL/key must not inherit previous verification.
+   const fresh=await signToken(key,{sub:subject,ac:'agent',scope,nonce:nowKey()},{audience:origin+'/api/mcp'});
+   tokens.set(subject,fresh);sessions.set(fresh,subject+'-fresh-session');
+   result(await renew(1));expect(challenges).toEqual([[0],[1],[2],[1],[1]]);
+   result(await unsubscribe(subject,u));
+ }finally{deps.eventsHost=original;}
 },60000);

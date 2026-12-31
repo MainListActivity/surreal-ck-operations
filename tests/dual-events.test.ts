@@ -70,8 +70,8 @@ const act={...a,tenantId:'fixture-company'};
 const bob={...b,tenantId:'fixture-company'};
 const filter={project:'alpha',lane:'red'};
 const q={name:EVENT_NAME,arguments:filter,cursor:null};
-const append=async (eventKey:string,recipient?:string,project='alpha',lane='red')=>{
- await db.query('BEGIN; '+eventAppendSql+' COMMIT;',{entry:{action:'dispatch',eventKey,tenantId:'fixture-company',scope,coordinatorSub:c1.sub,recipientSub:recipient,taskId:'fixture-task',version:2,project,lane}});
+const append=async (eventKey:string,recipient?:string,project='alpha',lane='red',coordinatorSub=c1.sub)=>{
+ await db.query('BEGIN; '+eventAppendSql+' COMMIT;',{entry:{action:'dispatch',eventKey,tenantId:'fixture-company',scope,coordinatorSub,recipientSub:recipient,taskId:'fixture-task',version:2,project,lane}});
 };
 let deliveries:Record<string,unknown>[]=[];
 const sealed=new Map<string,{url:string;secret:string;binding:string}>();
@@ -118,7 +118,10 @@ run('draft webhook id equals event id, bounded authenticated cursor, TTL, URL-on
  const end=await pollEvents(db,actor,{...q,cursor:page.cursor,maxEvents:1});expect(end.events).toHaveLength(1);expect(end.hasMore).toBe(false);
  expect(await deliverEvent(db,'fixture-company','two-draft',draftHost)).toEqual({matched:1,sent:1});
  expect(ids).toHaveLength(2);
- await unsubscribeEvent(db,actor,{name:EVENT_NAME,arguments:filter,delivery:{url:request.delivery.url}});
+ const unsub={name:EVENT_NAME,arguments:filter,delivery:{url:request.delivery.url}};
+ await unsubscribeEvent(db,actor,unsub,'draft');
+ expect(await unsubscribeEvent(db,actor,unsub,'draft')).toEqual({});
+ await expect(unsubscribeEvent(db,actor,unsub,'final')).rejects.toThrow('not_found');
  await append('cancelled',b.sub);
  expect(await deliverEvent(db,'fixture-company','cancelled',draftHost)).toEqual({matched:0,sent:0});
  // Drive actual bounded SurrealDB transaction over retention limit.
@@ -237,4 +240,86 @@ run('route receipt hook precedes all fanout; failure/missing history cannot trig
  expect(await deliverEvent(db,'fixture-company','route-hook',check,async()=>{hooks++;await Bun.sleep(10);routed=true;})).toEqual({matched:3,sent:3});
  expect(hooks).toBe(1);expect(called).toHaveLength(3);expect(called.every(x=>x.before)).toBe(true);
  await expect(deliverEvent(db,'fixture-company','missing-committed-event',check)).rejects.toThrow('unavailable');
+},60000);
+run('verified refresh cache does not extend original verification, rotation uses both keys only during original five-minute grace',async()=>{
+ const actor={...e,tenantId:'fixture-company',tokenExp:Math.floor(Date.now()/1000)+7200};
+ const oldSecret='whsec_'+btoa('a'.repeat(32)),newSecret='whsec_'+btoa('b'.repeat(32)),lastSecret='whsec_'+btoa('c'.repeat(32));
+ const make=(secret:string)=>({...request,ttlMs:3600_000,arguments:{project:'alpha',lane:'blue'},delivery:{...request.delivery,url:'https://callback.example.org/key-rotation',secret}});
+ let challenges=0;
+ const delivered:{current:string;previous?:string}[]=[];
+ const rotating:EventHost={...host,verify:async()=>{challenges++;},deliverAttempt:async(_u,current,_sub,_id,_body,previous)=>{delivered.push({current,...(previous?{previous}:{})});return 'accepted';}};
+ const ref=new RecordId('company_meta','dual:eventsubs:fixture-company');
+ type Stored={id:string;verifiedUntil:number;previous?:{expiresAt:number}};
+ const read=async(id:string)=>(await db.select<{items:Stored[]}>(ref))?.items.find(x=>x.id===id);
+ const first=await subscribeEvent(db,actor,make(oldSecret),rotating,'final');
+ expect(challenges).toBe(1);
+ const initial=await read(first.id);expect(initial?.verifiedUntil).toBeGreaterThan(Date.now());
+ await subscribeEvent(db,actor,make(oldSecret),rotating,'final');expect(challenges).toBe(1);
+ expect((await read(first.id))?.verifiedUntil).toBe(initial?.verifiedUntil);
+ const altRequest={...make(oldSecret),arguments:{project:'alpha'}};
+ const alt=await subscribeEvent(db,actor,altRequest,rotating,'final');expect(alt.id).not.toBe(first.id);expect(challenges).toBe(1);
+ expect((await read(alt.id))?.verifiedUntil).toBe(initial?.verifiedUntil);
+ await unsubscribeEvent(db,actor,{name:EVENT_NAME,arguments:altRequest.arguments,delivery:{url:altRequest.delivery.url}},'final');
+
+ const rotated=await subscribeEvent(db,actor,make(newSecret),rotating,'final');expect(challenges).toBe(2);expect(rotated.id).toBe(first.id);
+ const rotation=await read(first.id);expect(rotation?.previous?.expiresAt).toBeGreaterThan(Date.now());expect(rotation?.previous?.expiresAt).toBeLessThanOrEqual(Date.now()+300_000);
+ await subscribeEvent(db,actor,make(newSecret),rotating,'final');expect(challenges).toBe(2);expect((await read(first.id))?.previous?.expiresAt).toBe(rotation?.previous?.expiresAt);expect((await read(first.id))?.verifiedUntil).toBe(rotation?.verifiedUntil);
+ await append('rotation-active',e.sub,'alpha','blue');
+ expect(await deliverEvent(db,'fixture-company','rotation-active',rotating)).toEqual({matched:1,sent:1});
+ expect(delivered).toEqual([{current:newSecret,previous:oldSecret}]);
+ // Move only the synthetic grant's verification/grace deadlines into the past.
+ await db.query('UPDATE ONLY $ref SET items=items.map(|$s| IF $s.id=$id {object::extend($s,{verifiedUntil:$past,previous:object::extend($s.previous,{expiresAt:$past})})} ELSE {$s});',{ref,id:first.id,past:Date.now()-1000});
+ await append('rotation-expired',e.sub,'alpha','blue');
+ expect(await deliverEvent(db,'fixture-company','rotation-expired',rotating)).toEqual({matched:1,sent:1});
+ expect(delivered[1]).toEqual({current:newSecret});expect((await read(first.id))?.previous).toBeUndefined();
+ await subscribeEvent(db,actor,make(newSecret),rotating,'final');expect(challenges).toBe(3);
+ await db.query('CREATE ONLY $ref SET state="revoked";',{ref:new RecordId('company_meta','mcp_agent_revoke:session:'+actor.sessionId)});
+ await subscribeEvent(db,{...actor,sessionId:'fresh-rotation-session'},make(lastSecret),rotating,'final');expect(challenges).toBe(4);
+ await append('rotation-fresh-session',e.sub,'alpha','blue');
+ expect(await deliverEvent(db,'fixture-company','rotation-fresh-session',rotating)).toEqual({matched:1,sent:1});
+ expect(delivered[2]).toEqual({current:lastSecret});
+ const persisted=JSON.stringify(await db.select(ref));
+ for(const secret of [oldSecret,newSecret,lastSecret])expect(persisted.includes(secret)).toBe(false);
+ expect(persisted.includes('https://callback.example.org/key-rotation')).toBe(false);
+},60000);
+
+run('retention gap control is Final-only, precedes application event, retries with stable ID, and revoke stops all control traffic',async()=>{
+ const actor={...d,tenantId:'fixture-company',tokenExp:Math.floor(Date.now()/1000)+120};
+ const calls:{sub:string;id:string;body:Record<string,unknown>}[]=[];
+ let declineGap=true;
+ const gapHost:EventHost={...host,deliverAttempt:async(_u,_secret,sub,id,body)=>{
+   calls.push({sub,id,body});if(body.type==='gap'&&declineGap)return 'retry';return 'accepted';
+ }};
+ const req=(suffix:string)=>({...request,delivery:{...request.delivery,url:'https://callback.example.org/gap-'+suffix}});
+ const final=await subscribeEvent(db,actor,req('final'),gapHost,'final');
+ const draft=await subscribeEvent(db,actor,req('draft'),gapHost,'draft');
+ for(let i=0;i<520;i++)await append('gap-padding-'+i,a.sub);
+ await append('gap-target',d.sub,'alpha','red',c2.sub);
+ expect(await deliverEvent(db,'fixture-company','gap-target',gapHost)).toEqual({matched:2,sent:0,pending:2});
+ expect(calls).toHaveLength(2);expect(calls[0]).toEqual(calls[1]);expect(calls[0]?.sub).toBe(final.id);
+ expect(calls[0]?.id).toMatch(/^msg_gap_[0-9a-f-]{36}$/);
+ expect(Object.keys(calls[0]!.body).sort()).toEqual(['cursor','type']);
+ expect(calls[0]?.body.type).toBe('gap');
+ // Exhausted gap never advances or sends application data. Refresh reports
+ // explicit truncation, then sends the authorized retained application event.
+ expect(await deliverEvent(db,'fixture-company','gap-target',gapHost)).toEqual({matched:2,sent:0,pending:2});
+ expect(calls).toHaveLength(2);
+ declineGap=false;
+ const resumed=await subscribeEvent(db,actor,{...req('final'),cursor:final.cursor},gapHost,'final');expect(resumed.truncated).toBe(true);
+ const resumedDraft=await subscribeEvent(db,actor,{...req('draft'),cursor:draft.cursor},gapHost,'draft');expect(resumedDraft.truncated).toBe(true);
+ expect(calls.slice(2).filter(x=>x.body.type==='gap')).toHaveLength(0);
+ expect(calls.slice(2).map(x=>x.sub).sort()).toEqual([draft.id,final.id].sort());
+ expect(await deliverEvent(db,'fixture-company','gap-target',gapHost)).toEqual({matched:2,sent:2});
+ // Create another real retention gap: Final control is accepted then body,
+ // while draft remains blocked until refresh. Current grant/session precede it.
+ for(let i=0;i<520;i++)await append('gap-padding-again-'+i,a.sub);
+ await append('gap-target-two',d.sub,'alpha','red',c2.sub);
+ expect(await deliverEvent(db,'fixture-company','gap-target-two',gapHost)).toEqual({matched:2,sent:1,pending:1});
+ expect(calls.slice(4).map(x=>x.body.type??'event')).toEqual(['gap','event']);
+ expect(calls.slice(4).every(x=>x.sub===final.id)).toBe(true);
+ const count=calls.length;
+ await db.query('CREATE ONLY $ref SET state="revoked";',{ref:new RecordId('company_meta','mcp_agent_revoke:session:'+actor.sessionId)});
+ for(let i=0;i<520;i++)await append('gap-after-revoke-'+i,a.sub);
+ await append('gap-target-revoked',d.sub,'alpha','red',c2.sub);
+ expect(await deliverEvent(db,'fixture-company','gap-target-revoked',gapHost)).toEqual({matched:0,sent:0});expect(calls).toHaveLength(count);
 },60000);
