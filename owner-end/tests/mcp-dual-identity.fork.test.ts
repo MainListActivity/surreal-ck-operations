@@ -1,3 +1,4 @@
+import {legacyOwnerTask} from './fixtures/legacy-owner-task.ts';
 /** The real HTTP MCP SDK entrypoint with fresh company fork and synthetic enrolled principals. */
 import { afterAll,beforeAll,expect,test } from 'bun:test';
 import { mkdtempSync,rmSync,writeFileSync } from 'node:fs';
@@ -79,6 +80,7 @@ function denied(body:any){expect(body.error!==undefined||body.result?.isError===
 
 run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → report → paginated reply and done, with scoped helpers',async()=>{
  const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'HTTP fixture',message:'老板合成任务说明',requestKey:keyOf()},'fixture-owner') as any;
+ await legacyOwnerTask(company.db,task.taskId);
  const statement='synthetic-unique-instruction-981';
  const dispatched=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:statement,requestKey:keyOf(),executorSub:executor}));
  const outsiderClaim=ok(await call(outsider,'work_next',{claim:true}));
@@ -126,6 +128,7 @@ run('HTTP MCP report upload metadata, HEAD, signed report lookup and owner plain
  remove:async key=>{objects.delete(key);}};
  try{
  const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'Image report fixture',message:'合成截图验收',requestKey:keyOf()},'fixture-owner') as any;
+ await legacyOwnerTask(company.db,task.taskId);
  ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'上传一张截图',requestKey:keyOf(),executorSub:executor}));
  const claim=ok(await call(executor,'work_next',{claim:true})).next;
  const file={filename:'test.png',contentType:'image/png',sizeBytes:3,sha256:'0'.repeat(64)};
@@ -240,6 +243,7 @@ run('老板协调任务列表：真库六态统计、按身份与关键词过滤
 
 run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不续、历史时间窗游标及日报工具隔离',async()=>{
  const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'renewal fixture',message:'合成心跳测试任务',requestKey:keyOf()},'fixture-owner') as any;
+ await legacyOwnerTask(company.db,task.taskId);
  const ref=new RecordId('company_meta','dual:task:'+task.taskId), activity=new RecordId('company_meta','dual:activity:'+task.taskId);
  const row=()=>company.db.select<any>(ref);
  const heartbeat=()=>company.db.select<any>(activity);
@@ -327,6 +331,7 @@ run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不�
 run('阶段3B HTTP 真库：九种现有工具按成功归属；文档仍拒绝；跨项目、跨代、空轮询、终态幂等与完整 SHA',async()=>{
  // Adapter boundaries only are synthetic: the HTTP SDK, authorization, lease and both coordinator queries use the actual fork.
  const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'工具活动矩阵',message:'合成工单',requestKey:keyOf()},'fixture-owner') as any;
+ await legacyOwnerTask(company.db,task.taskId);
  const r=new RecordId('company_meta','dual:task:'+task.taskId),ar=new RecordId('company_meta','dual:activity:'+task.taskId),gr=coordinationRecord('grant',executor);
  const read=async()=>(await company.db.select<any>(ar))!;
  const stored=async()=>(await company.db.select<any>(r))!;
@@ -446,6 +451,8 @@ run('阶段3A：同一已签会话跨场景、同项目不同对话、历史 def
  expect(ok(await open(A,ops,'alpha','codex'))).toMatchObject({coordinatorId:A,seat:{scope:ops,projects:['alpha']}});ok(await open(B,product,'beta','claude_code'));ok(await open(C,ops,'alpha','other'));
  denied(await open('outside-scope','product.ops','alpha','other'));
  denied(await callSeat('coordination_progress',{}));denied(await callSeat('coordination_seat',{action:'open',coordinatorId:'default',scope:ops,projects:['alpha'],requestKey:'reserved'}));
+ ok(await callSeat('coordination_team',{action:'add',coordinatorId:A,sessionId:'cloud:'+e1}));
+ ok(await callSeat('coordination_team',{action:'add',coordinatorId:B,sessionId:'cloud:'+e2}));
  const create=async(id:string,project:string)=>ok(await callSeat('coordination_create',{coordinatorId:id,project,title:'隔离席位 '+id,message:'只操作合成验证工单',requestKey:'same-key-in-two-seats'}));
  const taskA=await create(A,'alpha'),taskB=await create(B,'beta');expect(taskA.taskId).not.toBe(taskB.taskId);
  expect((await create(A,'alpha')).taskId).toBe(taskA.taskId);

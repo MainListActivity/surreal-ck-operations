@@ -7,6 +7,7 @@ import { dailySafeProse } from './dual-display-text.ts';
 import { teamNoActiveLeaseSql } from './dual-team-lease.ts';
 import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 import { sha256Hex } from './sha256.ts';
+import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB } from './mcp-principals.ts';
 
 type Input=Record<string,unknown>;
 type Owner={kind:string;sub:string;tenantId:string};
@@ -29,7 +30,7 @@ const unavailable=():never=>{throw new CompanyError('unavailable','当前无法�
 const fields=(o:Input,keys:string[])=>{if(!obj(o)||Object.keys(o).some(x=>!keys.includes(x)))fail('字段');};
 const digest=(x:unknown)=>sha256Hex(JSON.stringify(x));
 export const paseoRosterRef=(tenant:string,id:string)=>new RecordId('company_meta','dual:paseo:'+digest([tenant,id]));
-const membershipRef=(tenant:string,id:string)=>new RecordId('company_meta','dual:team:'+digest([tenant,id]));
+export const teamMemberRef=(tenant:string,id:string)=>new RecordId('company_meta','dual:team:'+digest([tenant,id]));
 // One physical UUID cannot become two candidates, even if a second tenant/runner also registers it.
 const physicalRef=(id:string)=>new RecordId('company_meta','dual:paseo-reservation:'+digest(id));
 const event=()=>new RecordId('audit','dual_session_roster:'+crypto.randomUUID());
@@ -52,6 +53,7 @@ const ackObject=(results:unknown[])=>{
 async function write(db:Surreal,sql:string,vars:Input){
   for(let i=0;;i++)try{return ackObject(await db.query<unknown[]>(sql,vars));}
   catch(e){if(e instanceof CompanyError)throw e;const m=e instanceof Error?e.message:'';
+    if(m.includes('roster bad executor'))throw new CompanyError('forbidden','执行者未在本租户登记，或其授权未覆盖该会话');
     if(m.includes('roster bad project'))return fail('项目未获准');if(m.includes('roster conflict')||m.includes('team busy'))return conflict();
     if(/already exists|already contains|transaction.*(?:conflict|retry)|(?:conflict|retry).*transaction|read or write conflict/i.test(m)){if(i<3)continue;return conflict();}
     return unavailable();
@@ -70,7 +72,7 @@ export function paseoRosterView(raw:unknown,now=Date.now()) {
   const title=safeMeta(raw.ownerTitle,true)??safeMeta(raw.title,true);
   return {sessionId:raw.sessionId,kind:'paseo' as const,projects:[...raw.projects] as string[],scopes:[...raw.scopes] as McpScenarioScope[],
     status:online?raw.status as PaseoStatus:'offline' as const,online,observedAt:raw.observedAt,
-    ...(title?{title}:{}),...(provider?{provider}:{}),...(model?{model}:{}),...(reasoning?{reasoning}:{}),
+    ...(valid(raw.executorSub,MCP_PRINCIPAL_SUB)?{executorSub:raw.executorSub}:{}),...(title?{title}:{}),...(provider?{provider}:{}),...(model?{model}:{}),...(reasoning?{reasoning}:{}),
     ...(online&&Number.isSafeInteger(raw.pendingCount)&&Number(raw.pendingCount)>=0?{pendingCount:Math.min(Number(raw.pendingCount),10000)}:{})};
 }
 /** Only exact owner-registered keys of this runner. Not a call to Paseo list or a directory scan.
@@ -103,16 +105,17 @@ export async function observePaseoSession(db:Surreal,runnerId:string,reg:PaseoRe
 async function register(db:Surreal,input:Input,owner:Owner){
   const enabled=input.enabled;
   if(typeof enabled!=='boolean'||!valid(input.sessionId,PASEO))return fail('enabled/sessionId');
-  fields(input,enabled?['sessionId','runnerId','projects','scopes','enabled','title','expectedRevision']:['sessionId','enabled','expectedRevision']);
+  fields(input,enabled?['sessionId','runnerId','projects','scopes','enabled','title','expectedRevision','executorSub']:['sessionId','enabled','expectedRevision']);
   const id=input.sessionId,tenant=owner.tenantId,revision=input.expectedRevision;
   if(revision!==undefined&&(!Number.isSafeInteger(revision)||Number(revision)<0))return fail('expectedRevision');
   if(enabled&&!valid(input.runnerId,RUNNER))return fail('runnerId');
+  if(input.executorSub!==undefined&&!valid(input.executorSub,MCP_PRINCIPAL_SUB))return fail('executorSub');
   const projects=enabled?stringSet(input.projects,s=>PROJECT.test(s),100):[];
   const scopes=enabled?stringSet(input.scopes,isMcpScenarioScope,3):[];
   const title=safeMeta(input.title,true);
   if(input.title!==undefined&&!title)return fail('title');
-  const vars={record:paseoRosterRef(tenant,id),member:membershipRef(tenant,id),lock:physicalRef(id),audit:event(),actor:owner.sub,tenant,roster_sid:id,
-    enabled,runner:input.runnerId,projects,scopes,owner_title:title,expected:revision};
+  const vars={record:paseoRosterRef(tenant,id),member:teamMemberRef(tenant,id),lock:physicalRef(id),audit:event(),actor:owner.sub,tenant,roster_sid:id,
+    enabled,runner:input.runnerId,projects,scopes,owner_title:title,expected:revision,executor_input:input.executorSub,registry:MCP_PRINCIPALS_RECORD};
   const sql=`BEGIN;
     LET $old=SELECT * FROM ONLY $record;
     LET $lockRow=SELECT * FROM ONLY $lock;
@@ -126,32 +129,46 @@ async function register(db:Surreal,input:Input,owner:Owner){
       IF $prior.kind!='dual_paseo_roster' OR $prior.enabled!=false OR $prior.tenantId!=$lockRow.tenantId
         OR $prior.sessionId!=$roster_sid OR record::exists($lockRow.teamRecord) {THROW 'roster conflict'};
     };
-    LET $changed=IF $enabled {$old.enabled!=true OR $old.archived=true OR $old.runnerId!=$runner OR $old.projects!=$projects OR $old.scopes!=$scopes OR $old.ownerTitle!=$owner_title}
+    LET $bound_sub=$executor_input ?? $old.executorSub;
+    LET $changed=IF $enabled {$old.enabled!=true OR $old.archived=true OR $old.runnerId!=$runner OR $old.projects!=$projects OR $old.scopes!=$scopes OR $old.ownerTitle!=$owner_title OR $old.executorSub!=$bound_sub}
       ELSE {$old.enabled=true};
     IF $enabled {
       LET $permitted=SELECT VALUE record::id(id) FROM project
         WHERE record::id(id) IN $projects AND (tenantId=NONE OR tenantId=$tenant) AND (tenant_id=NONE OR tenant_id=$tenant);
       IF array::len(array::intersect($permitted,$projects))!=array::len($projects) {THROW 'roster bad project'};
       IF $lockRow=NONE AND $old.enabled=true {THROW 'roster conflict'};
+      IF $bound_sub!=NONE {
+        LET $matches=((SELECT VALUE principals FROM ONLY $registry) ?? []).filter(|$p| $p.sub=$bound_sub);
+        LET $p=$matches[0];
+        LET $grant=type::record('company_meta','coordination:grant:'+$bound_sub);
+        LET $g=SELECT subject,enabled,projects FROM ONLY $grant;
+        LET $f=SELECT state,subject FROM ONLY type::record('company_meta','mcp_agent_revoke:sub:'+$bound_sub);
+        IF array::len($matches)!=1 OR $p.enabled!=true OR $p.cloudAgent.identity!='executor' OR $p.cloudAgent.tenantId!=$tenant
+          OR $g.enabled!=true OR $g.subject!=$bound_sub OR array::len(array::intersect($g.projects ?? [],$projects))!=array::len($projects)
+          OR array::len(array::intersect($p.cloudAgent.allowedScopes ?? [$p.cloudAgent.scope],$scopes))!=array::len($scopes)
+          OR ($f!=NONE AND ($f.state!='confirmed' OR $f.subject!=$bound_sub))
+          OR ($holder!=NONE AND $p.cloudAgent.coordinatorSub!=NONE AND $holder.coordinatorSub!=$p.cloudAgent.coordinatorSub) {THROW 'roster bad executor'};
+        IF $changed {UPDATE ONLY $grant SET dualFence=(dualFence ?? 0)+1 RETURN NONE;};
+      };
     };
     IF $changed {
       IF $enabled AND $holder!=NONE {THROW 'roster conflict'};
       IF $enabled {
         UPSERT ONLY $lock CONTENT {kind:'dual_paseo_reservation',tenantId:$tenant,sessionId:$roster_sid,rosterRecord:$record,teamRecord:$member};
         UPSERT ONLY $record CONTENT {kind:'dual_paseo_roster',tenantId:$tenant,sessionId:$roster_sid,runnerId:$runner,
-          enabled:true,projects:$projects,scopes:$scopes,ownerTitle:$owner_title,confirmedActive:false,archived:false,
+          enabled:true,projects:$projects,scopes:$scopes,executorSub:$bound_sub,ownerTitle:$owner_title,confirmedActive:false,archived:false,
           status:'offline',online:false,registrationRevision:$v+1,updatedAt:<string>time::now()};
       } ELSE {
         IF $holder=NONE {DELETE ONLY $lock RETURN NONE;};
-        UPDATE ONLY $record CONTENT {kind:'dual_paseo_roster',tenantId:$tenant,sessionId:$roster_sid,runnerId:$old.runnerId,enabled:false,confirmedActive:false,
+        UPDATE ONLY $record CONTENT {kind:'dual_paseo_roster',tenantId:$tenant,sessionId:$roster_sid,runnerId:$old.runnerId,executorSub:$old.executorSub,enabled:false,confirmedActive:false,
           registrationRevision:$v+1,updatedAt:<string>time::now()} RETURN NONE;
       };
       CREATE ONLY $audit CONTENT {kind:'dual_session_roster_event',action:'register',actor:$actor,tenantId:$tenant,sessionId:$roster_sid,
-        enabled:$enabled,revision:$v+1,at:<string>time::now()};
+        enabled:$enabled,executorSub:IF $enabled {$bound_sub} ELSE {NONE},previousExecutorSub:$old.executorSub,revision:$v+1,at:<string>time::now()};
     } ELSE {
       IF $enabled!=true AND $old.enabled=false AND $holder=NONE AND $lockRow.tenantId=$tenant {DELETE ONLY $lock RETURN NONE;};
     };
-    RETURN {rosterAck:{sessionId:$roster_sid,enabled:$enabled,registrationRevision:IF $changed {$v+1} ELSE {$v},changed:$changed}};
+    RETURN {rosterAck:{sessionId:$roster_sid,enabled:$enabled,executorSub:IF $enabled {$bound_sub} ELSE {NONE},registrationRevision:IF $changed {$v+1} ELSE {$v},changed:$changed}};
     COMMIT;`;
   return write(db,sql,vars);
 }
@@ -178,7 +195,7 @@ async function forceRelease(db:Surreal,input:Input,owner:Owner){
       };
       CREATE ONLY $audit CONTENT {kind:'dual_session_roster_event',action:'force_release',actor:$actor,tenantId:$tenant,sessionId:$roster_sid,at:<string>time::now()};
     }; RETURN {rosterAck:{sessionId:$roster_sid,released:$old!=NONE}};COMMIT;`,
-    {member:membershipRef(tenant,id),record:paseoRosterRef(tenant,id),lock:physicalRef(id),
+    {member:teamMemberRef(tenant,id),record:paseoRosterRef(tenant,id),lock:physicalRef(id),
       roster_sid:id,session_id:id,paseo_id:id.startsWith('paseo:')?id.slice(6):undefined,tenant,actor:owner.sub,audit:event()});
 }
 type CloudList=(db:Surreal,tenant:string)=>Promise<object[]>;
@@ -189,7 +206,7 @@ export async function ownerSessionRoster(db:Surreal,command:string,input:Input,o
     case 'mcp.session_roster.force_release':return forceRelease(db,input,owner);
     case 'mcp.session_roster.list':{
       fields(input,[]);
-      const [rows]=await db.query<[unknown[]]>(`SELECT kind,tenantId,sessionId,runnerId,registrationRevision,confirmedActive,archived,enabled,projects,scopes,
+      const [rows]=await db.query<[unknown[]]>(`SELECT kind,tenantId,sessionId,runnerId,registrationRevision,confirmedActive,archived,enabled,projects,scopes,executorSub,
         status,online,observedAt,ownerTitle,title,provider,model,reasoning,pendingCount FROM ${range}
         WHERE kind='dual_paseo_roster' AND tenantId=$tenant AND enabled=true AND archived!=true ORDER BY sessionId;`,{tenant:owner.tenantId});
       const paseo=rows.map(r=>paseoRosterView(r)).filter(s=>s!==undefined);

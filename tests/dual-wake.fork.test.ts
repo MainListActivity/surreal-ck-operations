@@ -67,7 +67,13 @@ afterAll(async()=>{
 // Test doubles are the transport boundary only. The queue, grants, fences, receipts and journals use the real isolated company fork.
 const rk=()=>crypto.randomUUID();
 const coordinator={...c1,tokenExp:Math.ceil(Date.now()/1000)+3600};
-const open=()=>ownerOpen(db,{coordinatorSub:c1.sub,project:'alpha',title:'合成唤醒工单',message:'独立隔离库；不触及任何真实执行者',requestKey:rk()},'fixture-owner') as Promise<any>;
+const open=async()=>{
+ const t=await ownerOpen(db,{coordinatorSub:c1.sub,project:'alpha',title:'合成唤醒工单',message:'独立隔离库；不触及任何真实执行者',requestKey:rk()},'fixture-owner') as any;
+ // These pre-Stage2 wake tests deliberately model historical rows: preserving
+ // existing webhook / pool / receipt contracts is the test, not new team dispatch.
+ await db.query('UPDATE ONLY $ref UNSET teamBindingRequired;',{ref:new RecordId('company_meta','dual:task:'+t.taskId)});
+ return t;
+};
 type Runner=import('../src/mcp-bound-jobs.ts').ExecutorWakeRunner;
 const issue=(task:any,action:string,more:Record<string,unknown>,runner?:Runner,connection=db)=>dualCall(connection,coordinator,'coordination_dispatch',{coordinatorId:task.coordinatorId,taskId:task.taskId,expectedVersion:task.version,action,requestKey:rk(),...more},undefined,runner) as Promise<any>;
 const existing=(id:string)=>db.select<any>(new RecordId('company_meta','dual:task:'+id));

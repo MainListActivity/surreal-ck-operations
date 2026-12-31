@@ -72,6 +72,9 @@ const key=()=>crypto.randomUUID();
 const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,who.identity==='coordinator'?{coordinatorId:'caller-fixture',...args}:args) as Promise<any>;
 const open=async(who:DualActor, project:string, title:string)=>{
  const result=await ownerOpen(db,{coordinatorSub:who.sub,coordinatorId:'caller-fixture',project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
+ // Model pre-Stage2 in-flight report tasks, retaining their legacy caller and
+ // pool flow so existing report/lease assertions are not weakened or rewritten.
+ await db.query('UPDATE ONLY $ref UNSET teamBindingRequired;',{ref:new RecordId('company_meta','dual:task:'+result.taskId)});
  expect(result.state).toBe('open');expect(result.version).toBe(1);return result;
 };
 const command=(who:DualActor,taskId:string,version:number,action:string,message:string,extra:Record<string,unknown>={})=>

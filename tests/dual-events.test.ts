@@ -323,3 +323,18 @@ run('retention gap control is Final-only, precedes application event, retries wi
  await append('gap-target-revoked',d.sub,'alpha','red',c2.sub);
  expect(await deliverEvent(db,'fixture-company','gap-target-revoked',gapHost)).toEqual({matched:0,sent:0});expect(calls).toHaveLength(count);
 },60000);
+
+run('Stage2：云端订阅仍兼容旧事件，新任务的逻辑参与者过滤不会让旁人或 Native 目标进入云端 poll',async()=>{
+ // Isolated fresh synthetic actor used to avoid revoking or re-registering any existing subscription.
+ const actor={...b,tenantId:'fixture-company',sessionId:'fixture-stage2-filter'};
+ const alt={...g,tenantId:'fixture-company',sessionId:'fixture-stage2-filter-alt'};
+ const cursorA=(await pollEvents(db,actor,q)).cursor,cursorB=(await pollEvents(db,alt,q)).cursor;
+ const keys=['stage2-pool','stage2-native','stage2-old'];
+ for(const [eventKey,recipientSessions] of [[keys[0],['cloud:'+b.sub]],[keys[1],['paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab']],[keys[2],undefined]] as const){
+   await db.query('BEGIN; '+eventAppendSql+' COMMIT;',{entry:{action:'dispatch',eventKey,tenantId:'fixture-company',scope,coordinatorSub:c1.sub,recipientSessions,taskId:eventKey,version:2,project:'alpha',lane:'red'}});
+ }
+ const ap=await pollEvents(db,actor,{...q,cursor:cursorA}),bp=await pollEvents(db,alt,{...q,cursor:cursorB});
+ expect(ap.events.map(e=>e.data.taskId)).toEqual([keys[0],keys[2]]);
+ expect(bp.events.map(e=>e.data.taskId)).toEqual([keys[2]]);
+ expect(Object.keys(ap.events[0]!.data).sort()).toEqual(['at','eventKind','lane','project','taskId','version']);
+},60000);

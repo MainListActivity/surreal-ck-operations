@@ -27,7 +27,7 @@ const text=(v:unknown):v is string=>typeof v==='string'&&v.length>0&&v.length<=8
 const tag=(v:unknown)=>text(v)&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(v)?v:undefined;
 const title=(v:unknown)=>text(v)&&/^[\p{L}\p{N}][\p{L}\p{N} ._()（）-]{0,79}$/u.test(v)?v:undefined;
 
-export function rosterProjection(id:string,value:unknown):PaseoObservation {
+export function rosterProjection(id:string,value:unknown,allowClosed=true):PaseoObservation {
   if(!uuid.test(id)||!value||typeof value!=='object'||Array.isArray(value))return inaccessible();
   const row=value as Record<string,unknown>;
   if(row.Id!==id||row.Archived!==false||row.ArchivedAt!=null)return inaccessible();
@@ -35,16 +35,16 @@ export function rosterProjection(id:string,value:unknown):PaseoObservation {
   // or an unreadable permission count into 'ready'; preserve the previous verified registration.
   if(!Array.isArray(row.PendingPermissions)||row.PendingPermissions.length>10_000)return offline();
   const pendingCount=row.PendingPermissions.length;
-  if(row.Status!=='idle'&&row.Status!=='running'&&row.Status!=='starting')return offline();
+  if(row.Status!=='idle'&&!(allowClosed&&row.Status==='closed')&&row.Status!=='running'&&row.Status!=='starting')return offline();
   const provider=tag(row.Provider),model=tag(row.Model),reasoning=tag(row.Thinking),name=title(row.Name);
-  return {status:pendingCount?'needs_attention':row.Status==='idle'?'ready':'busy',online:true,archived:false,pendingCount,
+  return {status:pendingCount?'needs_attention':(row.Status==='idle'||row.Status==='closed')?'ready':'busy',online:true,archived:false,pendingCount,
     ...(provider?{provider}:{}),...(model?{model}:{}),...(reasoning?{reasoning}:{}),...(name?{title:name}:{})};
 }
 
 /** Read the bounded JSON result of the production CLI's per-ID metadata verb. No shell, raw
  * stdout/stderr logging, unbounded output, inherited broker secrets or fallback to global listing. */
 export function paseoRosterInspector(
-  bin=process.env.SCK_PASEO_BIN??'/Applications/Paseo.app/Contents/Resources/bin/paseo',timeoutMs=3000,
+  bin=process.env.SCK_PASEO_BIN??'/Applications/Paseo.app/Contents/Resources/bin/paseo',timeoutMs=3000,allowClosed=true,
 ):Inspect {
   return async id=>{
     if(!uuid.test(id)||!isAbsolute(bin))return offline();
@@ -55,7 +55,7 @@ export function paseoRosterInspector(
         process.env[k]===undefined?[]:[[k,process.env[k]!]]));
       const {stdout}=await exec(bin,['inspect',id,'--json'],{shell:false,cwd:'/',env,encoding:'utf8',
         maxBuffer:128*1024,timeout:timeoutMs,killSignal:'SIGKILL',windowsHide:true});
-      return rosterProjection(id,JSON.parse(stdout));
+      return rosterProjection(id,JSON.parse(stdout),allowClosed);
     }catch(error){
       // Explicit not-found/archived must disappear; transient transport gaps only mark the
       // previously confirmed entry offline. Errors may contain private metadata: never relay them.

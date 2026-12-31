@@ -2,6 +2,8 @@
  * derive from server-created UUIDs. Capacity includes pending/deleting objects. */
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
+import { executorSession,seatSession,sessionChecksSql,sessionCheckVars,type SessionTask } from './dual-session-access.ts';
+import type { DualActor } from './dual-queue.ts';
 import { coordinationRecord } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD } from './mcp-principals.ts';
 import { sha256Hex } from './sha256.ts';
@@ -46,6 +48,15 @@ function gateVars(actor:Actor,taskId:string,leaseId:string){
  if(actor.identity!=='executor')return deny();
  return {aTaskRef:taskRef(taskId),aGrantRef:coordinationRecord('grant',actor.sub),aPrincipalRef:MCP_PRINCIPALS_RECORD,aSubFenceRef:new RecordId('company_meta','mcp_agent_revoke:sub:'+actor.sub),aSidFenceRef:new RecordId('company_meta','mcp_agent_revoke:session:'+actor.sessionId),aSub:actor.sub,aSid:actor.sessionId,aScope:actor.scope,aTenant:actor.tenantId,aProjects:actor.projects,aLease:leaseId,aLock:lock};
 }
+async function sessionAssetGate(db:Surreal,actor:Actor,taskId:string,leaseId:string){
+ const task=await db.select<SessionTask&{participantSessions?:string[];executorSessionId?:string;lease?:{id:string;sid:string;sub:string;executorSessionId?:string}}>(taskRef(taskId));
+ if(!task||task.lease?.id!==leaseId||task.lease.sub!==actor.sub||task.lease.sid!==actor.sessionId)return deny();
+ if(task.participantSessions===undefined&&task.executorSessionId===undefined)return {sql:gateSql,vars:gateVars(actor,taskId,leaseId)};
+ const logical=await executorSession(db,actor as DualActor,task.lease.executorSessionId);
+ const target=await seatSession(db,task,logical);
+ if(target.sub!==actor.sub||(task.participantSessions!==undefined&&!task.participantSessions.includes(logical))||(task.executorSessionId!==undefined&&task.executorSessionId!==logical))return deny();
+ return {sql:gateSql+sessionChecksSql,vars:{...gateVars(actor,taskId,leaseId),...sessionCheckVars(task,[target])}};
+}
 function translated(e:unknown):never{
  if(e instanceof CompanyError)throw e;
  const m=e instanceof Error?e.message:'';
@@ -67,7 +78,9 @@ export async function reserveReportAssets(db:Surreal,actor:Actor,input:Input,sto
  const digest=sha256Hex(JSON.stringify([taskId,leaseId,spec]));
  // Only an authenticated current holder may cause any storage mutation. Requests
  // perform a small synchronous sweep; no background or scheduled R2 work.
- await db.query(`BEGIN; ${gateSql} COMMIT;`,gateVars(actor,taskId,leaseId)).catch(translated);
+ const freshGate=()=>sessionAssetGate(db,actor,taskId,leaseId);
+ const verifyGate=async()=>{const v=await freshGate();await db.query(`BEGIN; ${v.sql} COMMIT;`,v.vars);};
+ await verifyGate().catch(translated);
  try{
  const previous=await db.select<{assets:Asset[];digest:string;deadline:number}>(receipt);
  if(previous&&(previous.digest!==digest||previous.deadline<await now(db)))return bad();
@@ -77,7 +90,8 @@ export async function reserveReportAssets(db:Surreal,actor:Actor,input:Input,sto
  // Start the new signing window only after cleanup (which may involve network I/O).
  const stamp=await now(db);
  const assets=spec.map((f):Asset=>{const assetId=crypto.randomUUID();return {...f,kind:'dual_asset',assetId,taskId,project:'',leaseId,sub:actor.sub,sid:actor.sessionId,objectKey:objectKey(taskId,assetId),state:'pending',uploadUntil:stamp+PUT_SECONDS+GRACE,lastAccessedAt:stamp}});
- if(!previous) await db.query<unknown[]>(`BEGIN; ${gateSql} ${lockSQL}
+ const sessionGate=await freshGate();
+ if(!previous) await db.query<unknown[]>(`BEGIN; ${sessionGate.sql} ${lockSQL}
  LET $prior=SELECT * FROM ONLY $receipt;
  IF $prior!=NONE { THROW 'asset race' };
  LET $taskAssets=SELECT * FROM ${range} WHERE kind='dual_asset' AND taskId=$taskId AND (state!='evicted' OR reportId!=NONE);
@@ -85,12 +99,12 @@ export async function reserveReportAssets(db:Surreal,actor:Actor,input:Input,sto
  IF array::len($taskAssets)+array::len($assets)>10 OR (math::sum($taskAssets.map(|$x| $x.sizeBytes)) ?? 0)+$bytes>10485760 OR (math::sum($live) ?? 0)+$bytes>$max { THROW 'asset limit' };
  FOR $asset IN $assets { LET $rid=type::record('company_meta','dual:asset:'+$asset.assetId); CREATE ONLY $rid CONTENT $asset; UPDATE ONLY $rid SET project=$aTask.project; };
  CREATE ONLY $receipt CONTENT {kind:'dual_asset_request',digest:$digest,assets:$assets,deadline:$stamp+30};
- RETURN $assets; COMMIT;`,{...gateVars(actor,taskId,leaseId),receipt,digest,taskId,assets,stamp,bytes:requestedBytes,max:cap(store)});
+ RETURN $assets; COMMIT;`,{...sessionGate.vars,receipt,digest,taskId,assets,stamp,bytes:requestedBytes,max:cap(store)});
  const committed=await db.select<{assets:Asset[];digest:string;deadline:number}>(receipt);
  const reserved=committed?.digest===digest && committed.deadline>=await now(db)? committed.assets:undefined;
  if(!reserved)return bad();
  if(await now(db)>committed!.deadline)return bad();
- await db.query(`BEGIN; ${gateSql} COMMIT;`,gateVars(actor,taskId,leaseId));
+ await verifyGate();
  const uploads=[];
  for(const a of reserved){
   const currentAsset=await db.select<Asset>(ref(a.assetId));
@@ -100,7 +114,7 @@ export async function reserveReportAssets(db:Surreal,actor:Actor,input:Input,sto
  uploads.push({assetId:a.assetId,filename:a.filename,...signed});
  }
  // Do not expose a freshly minted URL if the lease/session was revoked during signing.
- await db.query(`BEGIN; ${gateSql} COMMIT;`,gateVars(actor,taskId,leaseId));
+ await verifyGate();
  return {assets:uploads,expiresIn:600};
  }catch(e){return translated(e)}
 }

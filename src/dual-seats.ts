@@ -327,9 +327,9 @@ export async function coordinationTeam(db:Surreal,p:SeatPrincipal,input:Input):P
   const req:RequestActor={kind:'coordinator',p},a=await authority(db,req);
   const op=input.action,id=newId(input.coordinatorId);
   const s=await resolve(db,a,id,true);
-  if(op==='discover'||op==='inspect'){
-    only(input,['action','coordinatorId']);
-    const result=await readCoordinationTeam(db,s,op);
+  if(op==='discover'||op==='inspect'||op==='recommend'){
+    only(input,op==='recommend'?['action','coordinatorId','project','modules','taskType','message']:['action','coordinatorId']);
+    const result=await readCoordinationTeam(db,s,op,input);
     await resolve(db,await authority(db,req),id,true);
     return result;
   }
