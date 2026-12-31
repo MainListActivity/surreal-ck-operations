@@ -48,12 +48,16 @@ test('explicit coordinator tools expose only role protocol and scoped utilities;
   const list=await rpc('tools/list');
   expect(list.status).toBe(200);
   expect(list.body.result.tools.map((x:any)=>x.name).sort()).toEqual([
-    'cloud_diagnose','company_landscape','coordination_create','coordination_dispatch','coordination_progress','coordination_task',
+    'cloud_diagnose','company_landscape','coordination_create','coordination_dispatch','coordination_progress','coordination_seat','coordination_task',
     'daily_report','device_verify','repo_access','verify_auth_ticket','work_next',
   ]);
   const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}},fullScope);
   expect(init.status).toBe(200);
   expect(init.body.result.instructions).toContain('必须明确回复');
+  expect(init.body.result.instructions).toContain('coordination_seat');
+  for (const name of ['coordination_create','coordination_dispatch','coordination_progress','coordination_task','daily_report','work_next']) {
+    expect(list.body.result.tools.find((t:any)=>t.name===name).inputSchema.required).toContain('coordinatorId');
+  }
   const multi=await rpc('tools/list',{},fullScope);
   expect(multi.status).toBe(200);
   expect(multi.body.result.tools.map((x:any)=>x.name).sort()).toEqual(list.body.result.tools.map((x:any)=>x.name).sort());
@@ -73,9 +77,10 @@ test('explicit executor can claim and return only its own lease; product.ops uti
   const init=await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
   expect(init.body.result.instructions).toContain('claim=true');
   expect(init.body.result.instructions).toContain('asset://');
+  expect(list.body.result.tools.find((t:any)=>t.name==='work_next').inputSchema.required??[]).not.toContain('coordinatorId');
   const invalidUpload=await rpc('tools/call',{name:'report_assets_prepare',arguments:{taskId:'t',leaseId:'l',requestKey:'r',files:[{filename:'x',contentType:'text/html',sizeBytes:1,sha256:'0'.repeat(64)}]}});
   expect(invalidUpload.body.error!==undefined||invalidUpload.body.result?.isError===true).toBe(true);
-  for(const name of ['coordination_create','coordination_dispatch','coordination_progress','coordination_task','task_review','repo_access','company_ops']){
+  for(const name of ['coordination_create','coordination_dispatch','coordination_progress','coordination_seat','coordination_task','task_review','repo_access','company_ops']){
     const res=await rpc('tools/call',{name,arguments:{}});
     expect(res.body.error!==undefined||res.body.result?.isError===true).toBe(true);
   }

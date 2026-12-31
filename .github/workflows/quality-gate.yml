@@ -31,6 +31,26 @@ jobs:
         working-directory: owner-end
       - run: pnpm typecheck && pnpm test && pnpm build
         working-directory: owner-end
+        env:
+          # The branch, repository IDs, event, recipient fingerprint and head are
+          # rechecked in the harness. No plaintext pictures even on the CI disk.
+          SCK_3A_SEAL: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'task/d719c765' && '1' || '0' }}
+      - name: 检查本次合成验收的加密信封
+        id: stage3a_sealed
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'task/d719c765'
+        run: |
+          if test -s "$RUNNER_TEMP/sck-d719c765-sealed/stage3a-proof.enc"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 临时交接验收密文（不含明文截图、密钥或日志）
+        if: steps.stage3a_sealed.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3a-sealed-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sck-d719c765-sealed/stage3a-proof.enc
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
       - run: pnpm test:comm
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s owner-end/deploy -p 'test_*.py'
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/origin-agent -p 'test_*.py'

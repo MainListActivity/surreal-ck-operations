@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
 import type { DualActor } from './dual-queue.ts';
-import { dualDisplayText } from './dual-display-text.ts';
+import { dualDisplayText, dailySafeProse as prose } from './dual-display-text.ts';
+import { dualCoordinatorId as seatKey, dualSeatRecord, resolveDualSeat } from './dual-seats.ts';
 import { MCP_PRINCIPALS_RECORD, mcpPrincipalsOf } from './mcp-principals.ts';
 import { cloudAgentScopes, type McpScenarioScope } from './mcp-scopes.ts';
 import { sha256Hex } from './sha256.ts';
@@ -25,8 +26,11 @@ const eventRange=range('audit','dual');
 const journalRange=range('company_meta','dual:daily');
 // Distinct record prefixes: never mutate the task journal or mix reminders with report heads.
 const requestRange=range('company_meta','dual:daily-request');
-const markerKey=(date:string,sub:string,tenant:string,scope:McpScenarioScope)=>sha256Hex(JSON.stringify([date,sub,tenant,scope]));
-const markerRef=(date:string,a:{sub:string;tenantId:string;scope:McpScenarioScope})=>new RecordId('company_meta','dual:daily-request:'+markerKey(date,a.sub,a.tenantId,a.scope));
+type SeatKey={sub:string;tenantId:string;scope:McpScenarioScope;coordinatorId:string};
+const markerKey=(date:string,a:SeatKey)=>sha256Hex(JSON.stringify([date,a.tenantId,a.sub,a.coordinatorId,a.scope]));
+const markerRef=(date:string,a:SeatKey)=>new RecordId('company_meta','dual:daily-request:'+markerKey(date,a));
+// Never treat an explicitly stored "default", NULL, or other malformed value as historical.
+const storedSeat=(id:string)=>id==='default'?undefined:id;
 const taskRef=(id:string)=>new RecordId('company_meta','dual:task:'+id);
 const headRef=(id:string)=>new RecordId('company_meta','dual:daily:'+id);
 const revRef=(id:string,v:number)=>new RecordId('audit','dual-daily:'+id+':'+String(v).padStart(10,'0'));
@@ -43,18 +47,7 @@ function optionalText(v:unknown,field:string,limit:number) {
   if(typeof v!=='string'||!v.trim()||v.length>limit||/[\x00-\x1f\x7f]/.test(v)||dualDisplayText(v)!==v)return fail(field);
   return v.trim();
 }
-function prose(v:unknown,field:string,limit:number):string {
-  // Raw HTML stays inert Markdown text in the shared safe renderer. Reject credentials
-  // BEFORE persistence even inside code fences, relative URLs, or an encoded query.
-  if(typeof v!=='string'||!v.trim()||v.length>limit||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v))return fail(field);
-  let check=v;
-  for(let depth=0;depth<3;depth++){
-    if(dualDisplayText(check)!==check||/(?:\/api\/agent-login\b|[?&](?:code|access_token|id_token|refresh_token|client_secret|token|ticket|x-amz-[\w-]+)=)/i.test(check))return fail(field);
-    const decoded=check.replace(/%([a-f0-9]{2})/gi,(_,hex:string)=>String.fromCharCode(parseInt(hex,16))).replace(/&(?:amp|#38|#x26);/gi,'&');
-    if(decoded===check)break;check=decoded;
-  }
-  return v;
-}
+
 const day=(s:unknown):string=>{
   if(typeof s!=='string'||!/^\d{4}-\d\d-\d\d$/.test(s)||Number(s.slice(0,4))<1900||Number(s.slice(0,4))>9998)return fail('date');
   const t=Date.parse(s+'T00:00:00Z');
@@ -103,6 +96,7 @@ function rollingWindow(end:string){
 }
 const statsShape=Object.fromEntries(keys.map(k=>[k,z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()])) as Record<FactKey,z.ZodOptional<z.ZodNumber>>;
 export const dailyReportInput = z.object({
+  coordinatorId:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/).describe('本客户端的协调席位 ID；仅用 default 读取历史无席位日报'),
   action:z.enum(['collect','publish','list','get']), date:z.string().optional(),timezone:z.string().max(100).optional(),
   asOf:z.string().optional(),windowMode:z.enum(['rolling_24h','calendar_day']).optional(),windowStart:z.string().optional(),windowEnd:z.string().optional(),
   project:z.string().max(128).optional(),title:z.string().max(200).optional(),reportMarkdown:z.string().max(60000).optional(),
@@ -113,22 +107,21 @@ export const dailyReportInput = z.object({
   limit:z.number().int().min(1).max(50).optional(),
 }).strict();
 
-interface Authority {sub:string;sid:string;scope:McpScenarioScope;tenantId:string;projects:string[]}
-async function authority(db:Surreal,actor:DualActor,allowEmpty=false):Promise<Authority>{
-  if(actor.identity!=='coordinator'||!token.test(actor.sub)||!token.test(actor.sessionId))return denied();
-  const [ps,g,sf,ss]=await Promise.all([mcpPrincipalsOf(db),db.select<Input>(coordinationRecord('grant',actor.sub)),
-    db.select<Input>(fence('sub',actor.sub)),db.select(fence('session',actor.sessionId))]);
-  const p=ps.find(x=>x.sub===actor.sub),a=p?.cloudAgent;
-  if(!p?.enabled||a?.identity!=='coordinator'||!g||g.enabled!==true||g.subject!==actor.sub||!Array.isArray(g.projects)||
-    !g.projects.every(x=>typeof x==='string')||ss||(sf&&(sf.subject!==actor.sub||sf.state!=='confirmed')))return denied();
-  try{if(!cloudAgentScopes(a).allowedScopes.includes(actor.scope))return denied();}catch{return denied();}
-  const projects=[...new Set((g.projects as string[]).filter(x=>actor.projects.includes(x)))].sort();
-  if(!projects.length&&!allowEmpty)return denied();
-  return {sub:actor.sub,sid:actor.sessionId,scope:actor.scope,tenantId:a.tenantId,projects};
+interface Authority extends SeatKey {sid:string;projects:string[];tokenExp?:number}
+type SeatRow={kind:string;tenantId:string;coordinatorSub:string;coordinatorId:string;scope:McpScenarioScope;projects:string[];state:string};
+function validProjects(v:unknown):v is string[]{
+  return Array.isArray(v)&&v.length>0&&v.every(x=>typeof x==='string'&&token.test(x))&&new Set(v).size===v.length;
 }
-const authVars=(a:Authority)=>({sub:a.sub,sid:a.sid,scope:a.scope,tenant:a.tenantId,projects:a.projects,
+async function authority(db:Surreal,actor:DualActor,id:string,allowEmpty=false):Promise<Authority>{
+  if(actor.identity!=='coordinator'||(actor.coordinatorId!==undefined&&actor.coordinatorId!==id))return denied();
+  const seat=await resolveDualSeat(db,actor,{coordinatorId:id});
+  if(!seat.projects.length&&!allowEmpty)return denied();
+  return {sub:actor.sub,sid:actor.sessionId,scope:seat.scope,tenantId:seat.tenantId,projects:seat.projects,coordinatorId:id,tokenExp:actor.tokenExp};
+}
+const authVars=(a:Authority)=>({sub:a.sub,sid:a.sid,scope:a.scope,tenant:a.tenantId,projects:a.projects,tokenExp:a.tokenExp,
+  seatId:storedSeat(a.coordinatorId),seatRef:dualSeatRecord(a.tenantId,a.sub,a.coordinatorId),seatProjects:a.projects,
   registration:MCP_PRINCIPALS_RECORD,grant:coordinationRecord('grant',a.sub),subFence:fence('sub',a.sub),sidFence:fence('session',a.sid)});
-const authPredicate="coordinatorSub=$sub AND tenantId=$tenant AND scope=$scope";
+const authPredicate="coordinatorSub=$sub AND tenantId=$tenant AND scope=$scope AND coordinatorId=$seatId";
 const reportPredicate="kind='dual_daily_report' AND "+authPredicate+" AND array::len(array::intersect(projects,$projects))=array::len(projects)";
 const taskPredicate="kind='dual_task' AND "+authPredicate+" AND project IN $projects";
 const eventPredicate="kind='dual_event' AND "+authPredicate+" AND project IN $projects";
@@ -143,16 +136,17 @@ function dateKey(now:Date,zone:string=REPORT_KEY_ZONE):string {
 }
 type HintReason='owner_requested'|'rolling_24h_unpublished'|'new_activity_since_last_publish'|'up_to_date';
 export interface DailyReportHint {
-  due:boolean;date:string;timezone:typeof REPORT_KEY_ZONE;currentVersion:number;reason:HintReason;windowStart:string;windowEnd:string;windowHours:24;
+  coordinatorId:string;scope:McpScenarioScope;due:boolean;date:string;timezone:typeof REPORT_KEY_ZONE;currentVersion:number;reason:HintReason;windowStart:string;windowEnd:string;windowHours:24;
   requestedAt?:string;note?:string;
 }
-interface Reminder {kind:'dual_daily_request';markerId:string;requestId:string;date:string;coordinatorSub:string;tenantId:string;
+interface Reminder {coordinatorId?:string;kind:'dual_daily_request';markerId:string;requestId:string;date:string;coordinatorSub:string;tenantId:string;
   scope:McpScenarioScope;projects:string[];requestedAt:string;note?:string;state:'pending'|'fulfilled';
   reportId?:string;fulfilledVersion?:number;fulfilledAt?:string}
 type LatestReport={version:number;updatedAt:string;reportId:string};
 /** Read-only rolling signal; owner requests always take precedence. */
 export async function dailyReportHint(db:Surreal,actor:DualActor,now=new Date()):Promise<DailyReportHint>{
-  const a=await authority(db,actor,true);
+  if(actor.identity!=='coordinator')return denied();
+  const id=seatKey(actor.coordinatorId),a=await authority(db,actor,id,true);
   const today=dateKey(now),window=rollingWindow(now.toISOString());
   const results=await db.query<unknown[]>(`BEGIN;
     LET $requested=(SELECT markerId,requestId,date,requestedAt,note FROM $requests WHERE ${reminderPredicate}
@@ -168,10 +162,10 @@ export async function dailyReportHint(db:Surreal,actor:DualActor,now=new Date())
     };
     COMMIT;`,{...authVars(a),reports:journalRange,requests:requestRange,events:eventRange,today,start:window.windowStart,now:window.windowEnd});
   const result=findResult<{request:Reminder[];latest:LatestReport[];dated:LatestReport[];activity:string[];newActivity:string[]}>(results,'activity');
-  const refreshed=await authority(db,actor,true);
-  if(refreshed.tenantId!==a.tenantId||!ownedProjects(refreshed,a.projects))return denied();
+  const refreshed=await authority(db,actor,id,true);
+  if(refreshed.tenantId!==a.tenantId||refreshed.scope!==a.scope||!ownedProjects(refreshed,a.projects))return denied();
   const view=(date:string,reason:HintReason):DailyReportHint=>({
-    due:reason!=='up_to_date',date,timezone:REPORT_KEY_ZONE,currentVersion:result.dated[0]?.version??0,reason,
+    coordinatorId:a.coordinatorId,scope:a.scope,due:reason!=='up_to_date',date,timezone:REPORT_KEY_ZONE,currentVersion:result.dated[0]?.version??0,reason,
     windowStart:window.windowStart,windowEnd:window.windowEnd,windowHours:24});
   const mark=result.request[0],latest=result.latest[0];
   if(mark)return {...view(mark.date,'owner_requested'),requestedAt:mark.requestedAt,...(typeof mark.note==='string'?{note:dualDisplayText(mark.note)}:{})};
@@ -209,7 +203,7 @@ async function collect(db:Surreal,a:Authority,input:Input){
   const endPredicate=mode==='calendar_day'?' < ':' <= ';
   // DB group/count only. One bounded list of tasks with dated events plus a bounded
   // list of current unfinished carryovers; metadata states are CURRENT, not reconstructed.
-  const queuedEntered="(stateEnteredAt ?? (SELECT VALUE <datetime>at FROM $events WHERE kind='dual_event' AND taskId=$parent.taskId AND action IN $queuedActions ORDER BY version DESC LIMIT 1)[0])";
+  const queuedEntered=`(stateEnteredAt ?? (SELECT VALUE <datetime>at FROM $events WHERE ${eventPredicate} AND taskId=$parent.taskId AND action IN $queuedActions ORDER BY version DESC LIMIT 1)[0])`;
   const sql=`BEGIN;
     RETURN {
       actions:(SELECT action,count() AS n FROM $events WHERE ${eventPredicate} AND <datetime>at >= <datetime>$start AND <datetime>at${endPredicate}<datetime>$end AND action IN $actions GROUP BY action),
@@ -249,18 +243,18 @@ async function collect(db:Surreal,a:Authority,input:Input){
       latestAction:ev?.action,latestAt:ev?.at,blockCount:Number((result[i+2] as {n:number}[]|undefined)?.[0]?.n??0),
       reportId:row.reportId,queuedSeconds:heartbeat?.queuedSeconds,lastHeartbeatAt:heartbeat?.lastHeartbeatAt,progressNote:safe(heartbeat?.progressNote)};
   });
-  return {date,...window,windowMode:mode,asOf,stats,stateCounts,staleQueuedUnknown:Number(res.staleUnknown[0]?.n??0),tasks,truncated:res.touched.length>50||res.active.length>50||ordered.size>50,
+  return {coordinatorId:a.coordinatorId,scope:a.scope,date,...window,windowMode:mode,asOf,stats,stateCounts,staleQueuedUnknown:Number(res.staleUnknown[0]?.n??0),tasks,truncated:res.touched.length>50||res.active.length>50||ordered.size>50,
     semantics:{actionCounts:(mode==='rolling_24h'?'报告生成时间前 24 小时内真实事件统计':'显式本地自然日时间窗内真实事件')+'，按动作计数（report 对应 awaiting_reply、accept 对应 done）',
       currentStates:'任务摘要及状态为查询时真实快照（含当前未结案承接任务），不是历史日末快照',
       staleQueued:'当前 queued 且真实最近进入状态时间（旧任务回查进入队列事件）超过两小时；无法确定进入时间的单列 staleQueuedUnknown',blockCount:'该时间窗内阻塞事件数'}};
 }
 
 interface Daily {
-  kind:'dual_daily_report';reportId:string;date:string;coordinatorSub:string;tenantId:string;scope:McpScenarioScope;
+  kind:'dual_daily_report';coordinatorId?:string;reportId:string;date:string;coordinatorSub:string;tenantId:string;scope:McpScenarioScope;
   project?:string;projects:string[];version:number;title:string;reportMarkdown:string;taskIds:string[];stats:Stats;
   statsSource?:'coordinator';createdAt:string;updatedAt:string;generatedAt?:string;windowStart?:string;windowEnd?:string;windowHours?:number;
 }
-const headOwned=(a:Authority,row:Daily)=>row.coordinatorSub===a.sub&&row.tenantId===a.tenantId&&row.scope===a.scope&&
+const headOwned=(a:Authority,row:Daily)=>row.coordinatorSub===a.sub&&row.tenantId===a.tenantId&&row.scope===a.scope&&row.coordinatorId===storedSeat(a.coordinatorId)&&
   Array.isArray(row.projects)&&ownedProjects(a,row.projects);
 const writeGate=`
   LET $g=SELECT * FROM ONLY $grant;
@@ -268,7 +262,14 @@ const writeGate=`
   LET $who=((SELECT VALUE principals FROM ONLY $registration) ?? []).filter(|$p| $p.sub=$sub AND $p.enabled=true AND
     $p.cloudAgent.identity='coordinator' AND $p.cloudAgent.tenantId=$tenant AND $scope IN ($p.cloudAgent.allowedScopes ?? [$p.cloudAgent.scope]));
   IF array::len($who)!=1 OR $g.enabled!=true OR $g.subject!=$sub OR array::len(array::intersect($wanted,$g.projects ?? []))!=array::len($wanted)
-     OR (SELECT * FROM ONLY $sidFence)!=NONE OR ($sf!=NONE AND ($sf.subject!=$sub OR $sf.state!='confirmed')) {THROW 'daily forbidden'};
+     OR ($tokenExp!=NONE AND $tokenExp<=time::unix(time::now())) OR (SELECT * FROM ONLY $sidFence)!=NONE OR ($sf!=NONE AND ($sf.subject!=$sub OR $sf.state!='confirmed')) {THROW 'daily forbidden'};
+  LET $seat=SELECT * FROM ONLY $seatRef;
+  IF $seatId=NONE OR $seat=NONE OR $seat.kind!='dual_seat' OR $seat.state!='active' OR $seat.coordinatorId!=$seatId
+     OR $seat.coordinatorSub!=$sub OR $seat.tenantId!=$tenant OR $seat.scope!=$scope OR array::len($seat.projects ?? [])=0
+     OR array::sort($seat.projects)!=array::sort($seatProjects)
+     OR array::len(array::intersect($seat.projects,$g.projects ?? []))!=array::len($seat.projects) {THROW 'daily forbidden'};
+  // Conflict with concurrent close/rebind; neither a normal report nor a reminder changes the seat's lifecycle revision.
+  UPDATE ONLY $seatRef SET fence=(fence ?? 0)+1;
   UPDATE ONLY $grant SET dualFence=(dualFence ?? 0)+1;
 `;
 function inputStats(raw:unknown):Stats {
@@ -296,20 +297,19 @@ async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0):Pro
   if(input.taskIds!==undefined&&(!Array.isArray(input.taskIds)||input.taskIds.length>100))return fail('taskIds');
   const taskIds=[...new Set((input.taskIds as unknown[]|undefined??[]).map(x=>requiredKey(x,'taskIds')))].sort();
   const expected=input.expectedVersion??0;if(typeof expected!=='number'||!Number.isSafeInteger(expected)||expected<0||expected>=9999999999)return fail('expectedVersion');
-  const id=sha256Hex(JSON.stringify([date,a.sub,project??null]));
+  const id=sha256Hex(JSON.stringify([date,a.tenantId,a.sub,a.coordinatorId,a.scope,project??null]));
   const signature=sha256Hex(JSON.stringify([input.date===undefined?null:id,expected,title,reportMarkdown,taskIds,stats,project??null,start??null,end??null]));
-  const receipt=new RecordId('company_meta','dual:daily:req:'+sha256Hex(JSON.stringify([a.tenantId,a.sub,a.scope,rk])));
+  const receipt=new RecordId('company_meta','dual:daily:req:'+sha256Hex(JSON.stringify([a.tenantId,a.sub,a.coordinatorId,a.scope,rk])));
   const priorReceipt=await db.select<{digest:string;result:{reportId:string};projects:string[]}>(receipt);
-  const oldDigest=input.date!==undefined&&!supplied?sha256Hex(JSON.stringify([id,expected,title,reportMarkdown,taskIds,stats,project??null])):undefined;
-  if(priorReceipt&&priorReceipt.digest!==signature&&priorReceipt.digest!==oldDigest)return conflict();
+  if(priorReceipt&&priorReceipt.digest!==signature)return conflict();
   const current=headRef(priorReceipt?.result.reportId??id),version=expected+1;
-  const row={kind:'dual_daily_report',reportId:id,date,coordinatorSub:a.sub,tenantId:a.tenantId,scope:a.scope,project,projects:wanted,
+  const row={kind:'dual_daily_report',reportId:id,date,coordinatorSub:a.sub,coordinatorId:a.coordinatorId,tenantId:a.tenantId,scope:a.scope,project,projects:wanted,
     version,title,reportMarkdown,taskIds,stats,...(Object.keys(stats).length?{statsSource:'coordinator'}:{})};
-  const ack={reportId:id,date,project,version};
+  const ack={reportId:id,date,project,version,coordinatorId:a.coordinatorId,scope:a.scope};
   const sql=`BEGIN;
     ${writeGate}
     LET $old=SELECT * FROM ONLY $current;
-    IF $old!=NONE AND ($old.kind!='dual_daily_report' OR $old.coordinatorSub!=$sub OR $old.tenantId!=$tenant OR $old.scope!=$scope
+    IF $old!=NONE AND ($old.kind!='dual_daily_report' OR $old.coordinatorSub!=$sub OR $old.tenantId!=$tenant OR $old.scope!=$scope OR $old.coordinatorId!=$seatId
       OR array::len(array::intersect($old.projects,$projects))!=array::len($old.projects)) {THROW 'daily forbidden'};
     LET $t=SELECT taskId FROM $taskRefs WHERE ${taskPredicate} AND project IN $wanted;
     IF array::len($t)!=array::len($taskIds) {THROW 'daily forbidden'};
@@ -321,7 +321,7 @@ async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0):Pro
     LET $meta={generatedAt:$window_end,windowStart:$window_start,windowEnd:$window_end,windowHours:24};
     LET $result=object::extend(object::extend($ack,{updatedAt:$at}),$meta);
     IF $prior!=NONE {
-      IF ($prior.digest!=$signature AND ($oldDigest=NONE OR $prior.digest!=$oldDigest)) OR $old=NONE {THROW 'daily conflict'};
+      IF $prior.digest!=$signature OR $old=NONE {THROW 'daily conflict'};
       IF array::len(array::intersect($prior.projects,$projects))!=array::len($prior.projects) {THROW 'daily forbidden'};
     } ELSE {
       IF $windowEnd!=NONE AND <datetime>$windowEnd > $stamp+5m {THROW 'daily invalid window'};
@@ -337,13 +337,13 @@ async function publish(db:Surreal,a:Authority,input:Input,rolloverAttempt=0):Pro
         UPDATE ONLY $pending_row.id SET state='fulfilled', fulfilledAt=$at, reportId=$ack.reportId, fulfilledVersion=$ack.version;
         LET $fulfilled=type::record('audit','dual-daily-fulfilled:'+$pending_row.markerId+':'+$pending_row.requestId);
         CREATE ONLY $fulfilled CONTENT {kind:'dual_daily_request_event',action:'fulfilled',requestId:$pending_row.requestId,
-          markerId:$pending_row.markerId,date:$pending_row.date,coordinatorSub:$sub,tenantId:$tenant,scope:$scope,
+          markerId:$pending_row.markerId,date:$pending_row.date,coordinatorSub:$sub,coordinatorId:$seatId,tenantId:$tenant,scope:$scope,
           reportId:$ack.reportId,version:$ack.version,at:$at};
       };
     };
     RETURN {dailyReceipt:$prior.result ?? $result};
     COMMIT;`;
-  const vars={...authVars(a),wanted,current,receipt,journal:revRef(id,version),row,expected,signature,oldDigest,taskIds,taskRefs:taskIds.map(taskRef),ack,
+  const vars={...authVars(a),wanted,current,receipt,journal:revRef(id,version),row,expected,signature,taskIds,taskRefs:taskIds.map(taskRef),ack,
     date,requests:requestRange,windowStart:start,windowEnd:end,deriveDate:input.date===undefined&&!supplied};
   for(let attempt=0;attempt<2;attempt++){
     try{return findResult<{dailyReceipt:typeof ack & {updatedAt:string}}>(await db.query<unknown[]>(sql,vars),'dailyReceipt').dailyReceipt;}
@@ -372,87 +372,97 @@ function decode(v:unknown):string[]{
   catch{return fail('after');}
 }
 type ListRow=Omit<Daily,'reportMarkdown'|'taskIds'>&{taskCount:number};
-const listProjection='reportId,date,coordinatorSub,tenantId,scope,project,projects,version,title,stats,statsSource,createdAt,updatedAt,generatedAt,windowStart,windowEnd,windowHours,array::len(taskIds) AS taskCount';
+const listProjection='reportId,date,coordinatorSub,coordinatorId,tenantId,scope,project,projects,version,title,stats,statsSource,createdAt,updatedAt,generatedAt,windowStart,windowEnd,windowHours,array::len(taskIds) AS taskCount';
 type Name={sub:string;label?:string;identityKey?:string};
-async function namesOf(db:Surreal,rows:readonly {coordinatorSub:string}[]){
-  const [p]=await db.query<[Name[]]>(`RETURN ((SELECT VALUE principals FROM ONLY $ref) ?? []).filter(|$p| $p.sub IN $subjects)
+async function namesOf(db:Surreal,rows:readonly {coordinatorSub:string}[],tenant:string){
+  const [p]=await db.query<[Name[]]>(`RETURN ((SELECT VALUE principals FROM ONLY $ref) ?? []).filter(|$p| $p.sub IN $subjects AND $p.cloudAgent.tenantId=$tenant)
       .map(|$p| {sub:$p.sub,label:$p.label,identityKey:$p.cloudAgent.identityKey});`,
-      {ref:MCP_PRINCIPALS_RECORD,subjects:[...new Set(rows.map(x=>x.coordinatorSub))]});
+      {ref:MCP_PRINCIPALS_RECORD,tenant,subjects:[...new Set(rows.map(x=>x.coordinatorSub))]});
   return new Map((p??[]).map(x=>[x.sub,x]));
 }
 function rowView(row:ListRow,person?:Name){
-  return {reportId:row.reportId,date:row.date,coordinatorSub:row.coordinatorSub,coordinatorLabel:safe(person?.label),coordinatorIdentityKey:safe(person?.identityKey),
+  return {reportId:row.reportId,date:row.date,coordinatorSub:row.coordinatorSub,coordinatorId:row.coordinatorId??'default',scope:row.scope,coordinatorLabel:safe(person?.label),coordinatorIdentityKey:safe(person?.identityKey),
     project:row.project,version:row.version,title:safe(row.title),stats:inputStats(row.stats),statsSource:row.statsSource,
     updatedAt:row.updatedAt,generatedAt:row.generatedAt,windowStart:row.windowStart,windowEnd:row.windowEnd,windowHours:row.windowHours,taskCount:row.taskCount};
 }
-async function list(db:Surreal,input:Input,a?:Authority){
-  exact(input,['action','date','dateFrom','dateTo','project','coordinatorSub','keyword','after','limit']);
+async function list(db:Surreal,input:Input,tenant:string,a?:Authority){
+  exact(input,['action','date','dateFrom','dateTo','project','coordinatorSub','coordinatorId','keyword','after','limit']);
   const limit=pageSize(input.limit),dateFrom=input.date!==undefined?day(input.date):input.dateFrom!==undefined?day(input.dateFrom):undefined,
     dateTo=input.date!==undefined?day(input.date):input.dateTo!==undefined?day(input.dateTo):undefined,
     project=optKey(input.project,'project'),coordinator=optionalText(input.coordinatorSub,'coordinatorSub',128),
+    ownerSeat=input.coordinatorId===undefined?undefined:seatKey(input.coordinatorId),
     keyword=optionalText(input.keyword,'keyword',200)?.toLowerCase();
   if(a&&coordinator!==undefined)return denied();
   if(dateFrom&&dateTo&&dateFrom>dateTo)return fail('date range');
   if(project&&a&&!a.projects.includes(project))return denied();
-  const sig=sha256Hex(JSON.stringify([a?.sub??'',a?.tenantId??'',a?.scope??'',dateFrom??'',dateTo??'',project??'',coordinator??'',keyword??''])).slice(0,16);
+  const sig=sha256Hex(JSON.stringify([a?.sub??'',tenant,a?.scope??'',a?.coordinatorId??ownerSeat??'',dateFrom??'',dateTo??'',project??'',coordinator??'',keyword??''])).slice(0,16);
   let cursorDate:string|undefined,cursorId:string|undefined;
   if(input.after!==undefined){const x=decode(input.after);if(x.length!==3||!reportKey.test(x[1]!)||x[2]!==sig)return fail('after');cursorDate=day(x[0]);cursorId=x[1];}
-  const where=[a?reportPredicate:"kind='dual_daily_report'"];
+  const where=[a?reportPredicate:"kind='dual_daily_report' AND tenantId=$tenant"];
   if(dateFrom)where.push('date >= $dateFrom');
   if(dateTo)where.push('date <= $dateTo');
   if(project)where.push('project=$project');
   if(coordinator)where.push('(coordinatorSub=$coordinator OR coordinatorSub IN $coordinators)');
+  if(ownerSeat&&!a)where.push('coordinatorId=$ownerSeat');
   if(keyword)where.push('string::contains(string::lowercase(title),$keyword)');
   if(cursorDate)where.push('(date<$cursorDate OR (date=$cursorDate AND reportId>$cursorId))');
   const results=await db.query<unknown[]>(`
-    ${coordinator?`LET $coordinators=((SELECT VALUE principals FROM ONLY $people) ?? []).filter(|$p| $p.cloudAgent.identity='coordinator' AND
+    ${coordinator?`LET $coordinators=((SELECT VALUE principals FROM ONLY $people) ?? []).filter(|$p| $p.cloudAgent.identity='coordinator' AND $p.cloudAgent.tenantId=$tenant AND
       ($p.label=$coordinator OR $p.cloudAgent.identityKey=$coordinator)).map(|$p| $p.sub);`:''}
     SELECT ${listProjection} FROM $rows WHERE ${where.join(' AND ')} ORDER BY date DESC,reportId LIMIT $limit;
-  `,{...(a?authVars(a):{}),rows:journalRange,people:MCP_PRINCIPALS_RECORD,dateFrom,dateTo,project,coordinator,keyword,cursorDate,cursorId,limit:limit+1});
+  `,{...(a?authVars(a):{}),tenant,rows:journalRange,people:MCP_PRINCIPALS_RECORD,dateFrom,dateTo,project,coordinator,ownerSeat:ownerSeat&&storedSeat(ownerSeat),keyword,cursorDate,cursorId,limit:limit+1});
   const rows=results[results.length-1] as ListRow[];
   if(!Array.isArray(rows))return unavailable();
-  const page=rows.slice(0,limit),names=await namesOf(db,page);
+  const page=rows.slice(0,limit),names=await namesOf(db,page,tenant);
   return {reports:page.map(r=>rowView(r,names.get(r.coordinatorSub))),
     ...(rows.length>limit&&page.length?{nextCursor:encode([page[page.length-1]!.date,page[page.length-1]!.reportId,sig].join('|'))}:{})};
 }
-async function get(db:Surreal,input:Input,a?:Authority){
+async function get(db:Surreal,input:Input,tenant:string,a?:Authority){
   exact(input,['action','reportId','version','after','limit']);
   const id=input.reportId;if(typeof id!=='string'||!reportKey.test(id))return fail('reportId');
   const version=input.version,limit=pageSize(input.limit);
   if(version!==undefined&&(typeof version!=='number'||!Number.isSafeInteger(version)||version<1||version>9999999999))return fail('version');
-  const head=await db.select<Daily>(headRef(id));if(!head||head.kind!=='dual_daily_report'||(a&&!headOwned(a,head)))return denied();
+  const head=await db.select<Daily>(headRef(id));if(!head||head.kind!=='dual_daily_report'||head.tenantId!==tenant||(a&&!headOwned(a,head)))return denied();
   const chosen=version===undefined||version===head.version?head:await db.select<Daily>(revRef(id,version));
-  if(!chosen||chosen.reportId!==id||(a&&!headOwned(a,chosen)))return denied();
+  if(!chosen||chosen.reportId!==id||chosen.tenantId!==tenant||chosen.coordinatorSub!==head.coordinatorSub||chosen.coordinatorId!==head.coordinatorId||chosen.scope!==head.scope||(a&&!headOwned(a,chosen)))return denied();
   let last:number|undefined;
-  const sig=sha256Hex(JSON.stringify([id,a?.sub??'',a?.scope??''])).slice(0,16);
+  const sig=sha256Hex(JSON.stringify([id,tenant,a?.sub??'',a?.coordinatorId??'',a?.scope??''])).slice(0,16);
   if(input.after!==undefined){const x=decode(input.after);last=Number(x[0]);if(x.length!==2||!Number.isSafeInteger(last)||last<1||x[1]!==sig)return fail('after');}
   const [revisions,tasks]=await db.query<[{version:number;title:string;updatedAt:string}[],{taskId:string;title:string;project:string;state:string;version:number}[]]>(`
     SELECT version,title,updatedAt,generatedAt,windowStart,windowEnd,windowHours FROM $history WHERE kind='dual_daily_revision' AND reportId=$rid
-      ${a?"AND "+authPredicate+" AND array::len(array::intersect(projects,$projects))=array::len(projects)":''}
+      AND ${authPredicate} ${a?' AND array::len(array::intersect(projects,$projects))=array::len(projects)':''}
       ${last?"AND version<$last":''} ORDER BY version DESC LIMIT $limit;
-    SELECT taskId,title,project,state,version FROM $taskRefs WHERE kind='dual_task' AND coordinatorSub=$sub AND tenantId=$tenant AND scope=$scope
+    SELECT taskId,title,project,state,version FROM $taskRefs WHERE kind='dual_task' AND ${authPredicate}
       AND project IN $allowedProjects;
   `,{...(a?authVars(a):{}),history:range('audit','dual-daily:'+id),rid:id,last,limit:limit+1,taskRefs:chosen.taskIds.map(taskRef),
-    sub:chosen.coordinatorSub,tenant:chosen.tenantId,scope:chosen.scope,allowedProjects:a?a.projects:chosen.projects});
-  const names=await namesOf(db,[chosen]),history=revisions.slice(0,limit);
+    sub:chosen.coordinatorSub,tenant:chosen.tenantId,scope:chosen.scope,seatId:chosen.coordinatorId,allowedProjects:a?a.projects:chosen.projects});
+  const names=await namesOf(db,[chosen],tenant),history=revisions.slice(0,limit);
   const allowed=new Set(tasks.map(t=>t.taskId));
   return {report:{...rowView({...chosen,taskCount:chosen.taskIds.length},names.get(chosen.coordinatorSub)),reportMarkdown:safe(chosen.reportMarkdown),
       createdAt:chosen.createdAt,taskIds:a?chosen.taskIds.filter(taskId=>allowed.has(taskId)):chosen.taskIds,tasks:tasks.map(t=>({...t,title:safe(t.title)}))},
     revisions:history.map(r=>({...r,title:safe(r.title)})),...(revisions.length>limit&&history.length?{nextCursor:encode([history[history.length-1]!.version,sig].join('|'))}:{})};
 }
 export async function dailyReport(db:Surreal,actor:DualActor,input:Input){
-  const a=await authority(db,actor);
-  const result=await (input.action==='collect'?collect(db,a,input):input.action==='publish'?publish(db,a,input):input.action==='list'?list(db,input,a):input.action==='get'?get(db,input,a):fail('action'));
-  const current=await authority(db,actor);
-  if(current.tenantId!==a.tenantId||!ownedProjects(current,a.projects))return denied();
+  if(actor.identity!=='coordinator')return denied();
+  const {coordinatorId,...args}=input,id=seatKey(coordinatorId);
+  const a=await authority(db,actor,id);
+  if(id==='default'&&args.action==='publish')return denied(); // archival view only; never mint a new historical row or receipt
+  const result=await (args.action==='collect'?collect(db,a,args):args.action==='publish'?publish(db,a,args):args.action==='list'?list(db,args,a.tenantId,a):args.action==='get'?get(db,args,a.tenantId,a):fail('action'));
+  const current=await authority(db,actor,id);
+  if(current.tenantId!==a.tenantId||current.scope!==a.scope||!ownedProjects(current,a.projects))return denied();
   return result;
 }
 /** Authentication/owner guard is at the existing owner /api/cmd and CLI dispatch. */
-export async function ownerDailyReport(db:Surreal,input:Input){
-  if(input.action==='requests')return ownerRequests(db,input);
-  if(input.action==='get')return get(db,input);
+function ownerTenant(tenant:unknown):string{
+  if(typeof tenant!=='string'||!tenant.trim()||tenant.length>256)throw new CompanyError('not_configured','未配置当前公司租户；不能跨租户查看或催报');
+  return tenant;
+}
+export async function ownerDailyReport(db:Surreal,input:Input,trustedTenantId?:string){
+  const tenant=ownerTenant(trustedTenantId);
+  if(input.action==='requests')return ownerRequests(db,input,tenant);
+  if(input.action==='get')return get(db,input,tenant);
   if(input.action===undefined||input.action==='list'){
-    const [reports,requests]=await Promise.all([list(db,input),ownerRequests(db,{action:'requests',limit:50})]);
+    const [reports,requests]=await Promise.all([list(db,input,tenant),ownerRequests(db,{action:'requests',limit:50},tenant)]);
     // Report and reminder pagination are distinct. The owner may page reminders via action=requests.
     const {nextCursor:requestsCursor,...pending}=requests;
     return {...reports,...pending,...(requestsCursor?{requestsCursor}:{})};
@@ -460,45 +470,63 @@ export async function ownerDailyReport(db:Surreal,input:Input){
   return fail('action');
 }
 
-type CoordinatorTarget={sub:string;tenantId:string;scope:McpScenarioScope;projects:string[];label?:string;identityKey?:string};
-async function coordinatorTargets(db:Surreal,sub?:string,strict=false){
-  const principals=(await mcpPrincipalsOf(db)).filter(p=>p.enabled&&p.cloudAgent?.identity==='coordinator'&&(!sub||p.sub===sub))
-    .sort((x,y)=>x.sub.localeCompare(y.sub));
-  if(strict&&principals.length>100)return fail('协调者数量超过全体请求上限 100，请指定范围');
-  const slice=principals.slice(0,100);
-  const [grants]=slice.length?await db.query<[Array<{subject:string;enabled:boolean;projects:string[]}>]>(
-    'SELECT subject,enabled,projects FROM $refs;',{refs:slice.map(p=>coordinationRecord('grant',p.sub))}):[[]];
-  const bySub=new Map((grants??[]).map(g=>[g.subject,g]));
+type CoordinatorTarget=SeatKey&{projects:string[];label?:string;identityKey?:string};
+/** An owner requests a report from an active seat, never from a hypothetical subject/scope pair.
+ * A subject-wide/all request fans out atomically to eligible seats; no marker is fabricated
+ * for the read-only historical default. Cap fan-out rather than silently dropping seats. */
+async function coordinatorTargets(db:Surreal,tenant:string,sub?:string,strict=false,targetId?:string){
+  const principals=(await mcpPrincipalsOf(db)).filter(p=>p.enabled&&p.cloudAgent?.identity==='coordinator'&&p.cloudAgent.tenantId===tenant&&(!sub||p.sub===sub));
+  const ps=new Map(principals.map(p=>[p.sub,p]));
+  const [seats]=await db.query<[SeatRow[]]>(`SELECT kind,tenantId,coordinatorSub,coordinatorId,scope,projects,state FROM $rows
+    WHERE kind='dual_seat' AND state='active' AND tenantId=$tenant AND coordinatorSub IN $subjects ${targetId?'AND coordinatorId=$targetId':''}
+    ORDER BY coordinatorSub ASC,coordinatorId ASC LIMIT 101;`,{
+    rows:range('company_meta','dual:seat'),tenant,subjects:[...ps.keys()],targetId});
+  const truncated=seats.length>100;
+  if(truncated&&strict)return fail('活跃席位超过全体请求上限 100，请指定协调者及席位');
+  const candidates=seats.slice(0,100),subs=[...new Set(candidates.map(r=>r.coordinatorSub))];
+  const [grants,fences]=subs.length?await db.query<[Array<{subject:string;enabled:boolean;projects:string[]}>,Array<{subject:string;state:string}>]>(
+    'SELECT subject,enabled,projects FROM $refs; SELECT subject,state FROM $fences;',{
+      refs:subs.map(sub=>coordinationRecord('grant',sub)),fences:subs.map(sub=>fence('sub',sub))}):[[],[]];
+  const bySub=new Map((grants??[]).map(g=>[g.subject,g])),byFence=new Map((fences??[]).map(f=>[f.subject,f.state]));
   const targets:CoordinatorTarget[]=[];
-  for(const p of slice){
-    const grant=bySub.get(p.sub),agent=p.cloudAgent!;
-    if(!grant?.enabled||!Array.isArray(grant.projects)||!grant.projects.length||grant.projects.some(x=>typeof x!=='string'))continue;
+  for(const seat of candidates){
+    const p=ps.get(seat.coordinatorSub),grant=bySub.get(seat.coordinatorSub),agent=p?.cloudAgent;
+    if(!p||!agent||!grant?.enabled||!validProjects(grant.projects)||!validProjects(seat.projects)
+      ||!seat.projects.every(v=>grant.projects.includes(v))||!token.test(p.sub)||!agent.tenantId||agent.tenantId!==seat.tenantId
+      ||(byFence.has(p.sub)&&byFence.get(p.sub)!=='confirmed')||seat.coordinatorId==='default')continue;
     try{
       const scopes=cloudAgentScopes(agent);
-      if(scopes.allowedScopes.length!==1||!token.test(p.sub)||!agent.tenantId)continue;
-      targets.push({sub:p.sub,tenantId:agent.tenantId,scope:scopes.defaultScope,projects:[...new Set(grant.projects)].sort(),label:p.label,identityKey:agent.identityKey});
-    }catch{/* malformed or stale bindings are not eligible */}
+      if(!scopes.allowedScopes.includes(seat.scope))continue;
+      targets.push({sub:p.sub,tenantId:agent.tenantId,scope:seat.scope,coordinatorId:seatKey(seat.coordinatorId),projects:[...seat.projects].sort(),label:p.label,identityKey:agent.identityKey});
+    }catch{/* malformed or stale bindings do not authorize reminders */}
   }
   if(strict&&targets.length===0)return denied();
-  return {targets,truncated:principals.length>slice.length};
+  return {targets,truncated};
 }
 /** Boss-only write through existing command guard & audit path; no MCP exposure. Each
  * controlled coordinator has an independent marker. A batch request is atomic, including
  * immutable request events and the receipt; no machine-generated report exists here. */
-export async function requestDailyReport(db:Surreal,input:Input,actor:string,now=new Date()){
-  exact(input,['date','coordinatorSub','note','requestKey']);
+export async function requestDailyReport(db:Surreal,input:Input,actor:string,now=new Date(),trustedTenantId?:string){
+  const tenant=ownerTenant(trustedTenantId);
+  exact(input,['date','coordinatorSub','coordinatorId','note','requestKey']);
   const date=input.date===undefined?dateKey(now):day(input.date),sub=optKey(input.coordinatorSub,'coordinatorSub'),
     note=input.note===undefined?undefined:prose(input.note,'note',500),key=requiredKey(input.requestKey,'requestKey');
-  const requestId=sha256Hex(JSON.stringify([actor,key]));
-  const signature=sha256Hex(JSON.stringify([input.date===undefined?null:date,sub??null,note??null]));
+  const targetId=input.coordinatorId===undefined?undefined:seatKey(input.coordinatorId);
+  if(targetId&&(!sub||targetId==='default'))return fail('请指定协调者的活跃非历史席位');
+  const requestId=sha256Hex(JSON.stringify([tenant,actor,key]));
+  const signature=sha256Hex(JSON.stringify([input.date===undefined?null:date,sub??null,note??null,...(targetId?[targetId]:[])]));
   const receipt=new RecordId('company_meta','dual:daily-request-receipt:'+requestId);
   const existing=await db.select<{digest:string;result:Input}>(receipt);
   if(existing){if(existing.digest!==signature)return conflict();return existing.result;}
-  const {targets}=await coordinatorTargets(db,sub,true);
+  // A pre-seat, tenant-less receipt cannot authorize a new multi-seat fan-out or reveal its past targets.
+  // Refuse an ambiguous historical requestKey rather than duplicating that old reminder.
+  const oldReceipt=new RecordId('company_meta','dual:daily-request-receipt:'+sha256Hex(JSON.stringify([actor,key])));
+  if(await db.select(oldReceipt))return conflict();
+  const {targets}=await coordinatorTargets(db,tenant,sub,true,targetId);
   const rows=targets.map(t=>{
-    const markerId=markerKey(date,t.sub,t.tenantId,t.scope);
-    return {marker:markerRef(date,t),grant:coordinationRecord('grant',t.sub),value:{
-      kind:'dual_daily_request',markerId,requestId,date,coordinatorSub:t.sub,tenantId:t.tenantId,scope:t.scope,
+    const markerId=markerKey(date,t);
+    return {marker:markerRef(date,t),grant:coordinationRecord('grant',t.sub),seat:dualSeatRecord(t.tenantId,t.sub,t.coordinatorId),subFence:fence('sub',t.sub),value:{
+      kind:'dual_daily_request',markerId,requestId,date,coordinatorSub:t.sub,coordinatorId:t.coordinatorId,tenantId:t.tenantId,scope:t.scope,
       projects:t.projects, ...(note!==undefined?{note}:{}),state:'pending'}};
   });
   const sql=`BEGIN;
@@ -517,19 +545,28 @@ export async function requestDailyReport(db:Surreal,input:Input,actor:string,now
         IF array::len($who)!=1 OR $g.enabled!=true OR $g.subject!=$target.value.coordinatorSub OR
           array::len(array::intersect($target.value.projects,$g.projects ?? []))!=array::len($target.value.projects)
           {THROW 'daily forbidden'};
+        LET $sr=$target.seat;
+        LET $sfid=$target.subFence;
+        LET $sf=SELECT * FROM ONLY $sfid;
+        LET $s=SELECT * FROM ONLY $sr;
+        IF ($sf!=NONE AND ($sf.subject!=$target.value.coordinatorSub OR $sf.state!='confirmed')) OR $s=NONE OR $s.kind!='dual_seat'
+           OR $s.state!='active' OR $s.coordinatorId!=$target.value.coordinatorId OR $s.tenantId!=$target.value.tenantId
+           OR $s.coordinatorSub!=$target.value.coordinatorSub OR $s.scope!=$target.value.scope
+           OR array::sort($s.projects)!=array::sort($target.value.projects) {THROW 'daily forbidden'};
+        UPDATE ONLY $sr SET fence=(fence ?? 0)+1;
         // Serialize this reminder with publication/revocation using the same grant fence as publish.
         // A concurrent grant update cannot create an unauthorized target or erase a new reminder.
         UPDATE ONLY $grantId SET dualFence=(dualFence ?? 0)+1;
         LET $marker=$target.marker;
         UPSERT ONLY $marker CONTENT object::extend($target.value,{requestedAt:$stamp});
       };
-      CREATE ONLY $event CONTENT {kind:'dual_daily_request_event',action:'requested',actor:$actor,requestId:$requestId,date:$date,
-        targetCount:array::len($targets),coordinatorSubs:$targets.map(|$t|$t.value.coordinatorSub),at:$stamp};
-      CREATE ONLY $receipt CONTENT {kind:'dual_daily_request_receipt',digest:$signature,result:$result};
+      CREATE ONLY $event CONTENT {kind:'dual_daily_request_event',action:'requested',actor:$actor,tenantId:$tenant,requestId:$requestId,date:$date,
+        targetCount:array::len($targets),targets:$targets.map(|$t|{coordinatorSub:$t.value.coordinatorSub,coordinatorId:$t.value.coordinatorId,scope:$t.value.scope}),at:$stamp};
+      CREATE ONLY $receipt CONTENT {kind:'dual_daily_request_receipt',tenantId:$tenant,digest:$signature,result:$result};
     };
     RETURN {dailyReceipt:$prior.result ?? $result};
     COMMIT;`;
-  const vars={receipt,requestId,date,signature,targets:rows,actor,registration:MCP_PRINCIPALS_RECORD,event:new RecordId('audit','dual-daily-request:'+requestId)};
+  const vars={receipt,requestId,date,signature,targets:rows,actor,tenant,registration:MCP_PRINCIPALS_RECORD,event:new RecordId('audit','dual-daily-request:'+requestId)};
   for(let attempt=0;attempt<2;attempt++){
     try{return findResult<{dailyReceipt:Input}>(await db.query<unknown[]>(sql,vars),'dailyReceipt').dailyReceipt;}
     catch(e){
@@ -544,9 +581,9 @@ export async function requestDailyReport(db:Surreal,input:Input,actor:string,now
   }
   return conflict();
 }
-async function ownerRequests(db:Surreal,input:Input){
+async function ownerRequests(db:Surreal,input:Input,tenant:string){
   exact(input,['action','limit','after']);
-  const limit=pageSize(input.limit),tag='pending-daily-requests';
+  const limit=pageSize(input.limit),tag=sha256Hex('pending-daily-requests:'+tenant).slice(0,16);
   let cursorDate:string|undefined,cursorMarker:string|undefined;
   if(input.after!==undefined){
     const x=decode(input.after);if(x.length!==3||!reportKey.test(x[1]!)||x[2]!==tag)return fail('after');
@@ -554,22 +591,23 @@ async function ownerRequests(db:Surreal,input:Input){
   }
   const result=await db.query<unknown[]>(`BEGIN;
     RETURN {
-      pending:(SELECT markerId,requestId,date,requestedAt,state,coordinatorSub,note FROM $rows
-        WHERE kind='dual_daily_request' AND state='pending'
+      pending:(SELECT markerId,requestId,date,requestedAt,state,coordinatorSub,coordinatorId,scope,note FROM $rows
+        WHERE kind='dual_daily_request' AND tenantId=$tenant AND state='pending'
         ${cursorDate?'AND (date<$cursorDate OR (date=$cursorDate AND markerId>$cursorMarker))':''}
         ORDER BY date DESC,markerId ASC LIMIT $limit),
-      count:(SELECT count() AS n FROM $rows WHERE kind='dual_daily_request' AND state='pending' GROUP ALL)
+      count:(SELECT count() AS n FROM $rows WHERE kind='dual_daily_request' AND tenantId=$tenant AND state='pending' GROUP ALL)
     };
-    COMMIT;`,{rows:requestRange,limit:limit+1,cursorDate,cursorMarker});
+    COMMIT;`,{rows:requestRange,tenant,limit:limit+1,cursorDate,cursorMarker});
   const {pending,count}=findResult<{pending:Reminder[];count:Array<{n:number}>}>(result,'pending');
-  const page=pending.slice(0,limit),names=await namesOf(db,page),{targets,truncated}=await coordinatorTargets(db);
+  const page=pending.slice(0,limit),names=await namesOf(db,page,tenant),{targets,truncated}=await coordinatorTargets(db,tenant);
   const last=page.at(-1);
   return {
     pendingRequests:page.map(row=>({requestId:row.requestId,markerId:row.markerId,date:row.date,requestedAt:row.requestedAt,state:'pending' as const,
-      coordinatorSub:row.coordinatorSub,coordinatorLabel:safe(names.get(row.coordinatorSub)?.label),coordinatorIdentityKey:safe(names.get(row.coordinatorSub)?.identityKey),
+      coordinatorSub:row.coordinatorSub,coordinatorId:row.coordinatorId??'default',scope:row.scope,coordinatorLabel:safe(names.get(row.coordinatorSub)?.label),coordinatorIdentityKey:safe(names.get(row.coordinatorSub)?.identityKey),
       ...(row.note?{note:safe(row.note)}:{})})),
     pendingCount:Number(count?.[0]?.n??0),
-    coordinators:targets.map(t=>({sub:t.sub,label:safe(t.label),identityKey:safe(t.identityKey)})),
+    coordinators:[...new Map(targets.map(t=>[t.sub,{sub:t.sub,label:safe(t.label),identityKey:safe(t.identityKey)}])).values()],
+    activeSeats:targets.map(({sub,coordinatorId,scope})=>({coordinatorSub:sub,coordinatorId,scope})),
     ...(truncated?{coordinatorsTruncated:true}:{}),
     ...(pending.length>limit&&last?{nextCursor:encode([last.date,last.markerId,tag].join('|'))}:{})
   };

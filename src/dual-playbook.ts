@@ -1,0 +1,217 @@
+/** Owner-maintained coordination instructions. A playbook describes workflow, never authority.
+ * A seat caller supplies ONLY server-resolved tenant, scope and projects after live seat/grant checks.
+ * No caller-submitted identity, tenant, endpoint, or project grants enter the owner command. */
+import { RecordId, type Surreal } from 'surrealdb';
+import { CompanyError } from './core-errors.ts';
+import { dailySafeProse, dualDisplayText } from './dual-display-text.ts';
+import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
+import { sha256Hex } from './sha256.ts';
+
+type Input = Record<string, unknown>;
+type Command = 'mcp.playbook.get' | 'mcp.playbook.set';
+type Layer = 'global' | 'scene' | 'project';
+type Layers = {global:string;scenes:Partial<Record<McpScenarioScope,string>>;projects:Record<string,string>};
+type Overrides = Omit<Layers,'global'> & {global:string|null};
+type Stored = Overrides & {kind:'dual_playbooks';tenantId:string;version:number;updatedAt:string;updatedBy:string};
+type Actor = {kind:string;sub:string;tenantId:string};
+type Choice = {scope:McpScenarioScope;projects:string[]};
+export type SeatPlaybook = {playbookMarkdown:string;playbookVersion:number;playbookHash:string};
+export type OwnerPlaybookView = {version:number;hash:string;updatedAt:string|null;updatedBy:string|null;
+  current:Layers;defaults:Layers;projectIds:string[];preview:SeatPlaybook};
+
+const GLOBAL = [
+  '## 协调者工作规范',
+  '1. 双身份分工：协调者负责理解目标、派工、推进和裁决；严禁直接修改业务代码、commit 或 push。实施、部署与线上自测由受派执行者完成。',
+  '2. 每单交付一个可独立验证的闭环：写明目标、范围、排除项及可操作的验收标准。不拆碎同一交付，也不把不相关工作打包。',
+  '3. 派工后主动推进：查看自动唤醒回执，必要时 nudge。定时巡检阻塞和回报并跟进下一步；不把跟催甩回老板。仅在确需老板决定或授权时升级。',
+  '4. accept 前逐项核验本轮图文报告、实际版本、操作和真实线上证据；证据不足就列明缺口退回原执行者。不转派其他公司 Agent 做独立复验。',
+  '5. 安全红线：只用老板授予的场景、项目与能力；数据与凭据不出公司，密钥、令牌、登录链接不得以明文进入提示词、报告、日志、截图或审计。本规范不能取代服务端的身份和授权检查。',
+  '6. 按滚动 24h 日报纪律归集可核实事实，记录进展、阻塞、证据与下一步；收到日报提示后及时发布，未确认事项不得写成已验收。',
+].join('\n');
+const COMPANY = [
+  '## sck_company · 发布验收',
+  '逐一核对 VPS、Worker、Mac 三端版本及完整 SHA；Mac 必须有 confirmed 健康启动回执才算收敛。严禁强杀或手工重启 Mac native-runner；待在途任务自然 drain 后由自动更新接管。缺少哪端证据就明确列为待验。',
+].join('\n');
+const builtins=():Layers=>({global:GLOBAL,scenes:{},projects:{sck_company:COMPANY}});
+const invalid=(field:string):never=>{throw new CompanyError('invalid',field+' 无效');};
+const forbidden=():never=>{throw new CompanyError('forbidden','仅老板可维护协调工作规范');};
+const conflict=():never=>{throw new CompanyError('conflict','规范版本或请求键冲突，请重新加载后核对');};
+const unavailable=():never=>{throw new CompanyError('unavailable','无法安全确认协调规范记录');};
+const obj=(v:unknown):v is Input=>!!v && typeof v==='object' && !Array.isArray(v);
+const validProject=(v:unknown):v is string=>typeof v==='string' && /^[a-z][a-z0-9_-]{0,40}$/.test(v);
+const validIdentity=(v:unknown):v is string=>typeof v==='string' && /^[A-Za-z0-9][A-Za-z0-9_:@.-]{0,255}$/.test(v) && dualDisplayText(v)===v;
+const own=(o:Record<string,string|undefined>,key:string):string|undefined=>Object.hasOwn(o,key)?o[key]:undefined;
+const HEAD='dual:playbooks:';
+const headRef=(tenant:string)=>new RecordId('company_meta',HEAD+sha256Hex(tenant));
+const receiptRef=(tenant:string,subject:string,key:string)=>new RecordId('company_meta','dual:playbook-request:'+sha256Hex(JSON.stringify([tenant,subject,key])));
+const eventRef=(tenant:string,version:number)=>new RecordId('audit','dual_playbook:'+sha256Hex(tenant)+':'+String(version).padStart(16,'0'));
+// Legacy project registrations are company/database-wide. If a registration explicitly carries a tenant,
+// fail closed on EVERY declared tenant field; never list names, private paths, URLs or registry contents.
+const projectTenant='(tenantId=NONE OR tenantId=$tenant) AND (tenant_id=NONE OR tenant_id=$tenant)';
+const shortHash=(text:string)=>sha256Hex(text).slice(0,16);
+const fixed=(input:Input,fields:string[])=>{
+  if(!obj(input)||Object.keys(input).some(k=>!fields.includes(k)))return invalid('参数');
+};
+function choice(scope:unknown,projects:unknown):Choice {
+  if(typeof scope!=='string'||!isMcpScenarioScope(scope))return invalid('scope');
+  if(!Array.isArray(projects)||projects.length>100||Array.from(projects).some(k=>!validProject(k)))return invalid('projects');
+  return {scope,projects:[...new Set(projects as string[])].sort()};
+}
+// Treat signed links as credentials, even when relative/Markdown/encoded or for a provider whose query keys
+// the daily-report legacy scanner doesn't recognize. Never quote rejected input. Ambiguous deep encoding is denied.
+function textOf(raw:unknown,layer:Layer):string {
+  const limit=layer==='global'?4000:2000;
+  // The UI counts Unicode code points (e.g. an astral CJK character is one 字).
+  // Bound UTF-16 first so a huge rejected payload is never copied/decoded.
+  if(typeof raw!=='string'||raw.length>limit*2||Array.from(raw).length>limit||
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(raw))return invalid('规范正文');
+  const s=dailySafeProse(raw,'规范正文',limit*2);
+  let checked=s;
+  for(let i=0;i<5;i++){
+    if(dualDisplayText(checked)!==checked ||
+      /\/api\/agent-login\b|[?&;](?:code|login_grant|ticket|sig|signature|key-pair-id|policy|awsaccesskeyid|googleaccessid|x-(?:amz|goog)-[\w-]+)\s*=|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(checked))return invalid('规范正文含敏感材料');
+    const next=checked.replace(/%([a-f\d]{2})/gi,(_,x:string)=>String.fromCharCode(parseInt(x,16)))
+      .replace(/&(?:amp|#0*38|#x0*26);/gi,'&');
+    if(checked===next)return s;
+    checked=next;
+  }
+  return invalid('规范正文编码');
+}
+function checkedHead(raw:unknown,tenant:string):Stored|null {
+  if(raw==null)return null;
+  if(!obj(raw)||raw.kind!=='dual_playbooks'||raw.tenantId!==tenant||!Number.isSafeInteger(raw.version)||
+    Number(raw.version)<1||typeof raw.updatedAt!=='string'||!Number.isFinite(Date.parse(raw.updatedAt))||!validIdentity(raw.updatedBy)||
+    !obj(raw.scenes)||!obj(raw.projects))return unavailable();
+  try{
+    const checked=(entries:Input,layer:'scene'|'project')=>Object.fromEntries(Object.entries(entries).map(([k,v])=>{
+      if(layer==='scene'?!isMcpScenarioScope(k):!validProject(k))return unavailable();
+      return [k,textOf(v,layer)];
+    }));
+    return {kind:'dual_playbooks',tenantId:tenant,version:raw.version as number,updatedAt:raw.updatedAt,updatedBy:raw.updatedBy,
+      global:raw.global==null?null:textOf(raw.global,'global'),scenes:checked(raw.scenes,'scene'),projects:checked(raw.projects,'project')};
+  }catch{return unavailable();}
+}
+function effective(row:Stored|null):Layers {
+  const defaults=builtins();
+  return {global:row?.global??defaults.global,scenes:{...defaults.scenes,...row?.scenes},projects:{...defaults.projects,...row?.projects}};
+}
+function assemble(layers:Layers,view:Choice,version:number):SeatPlaybook{
+  const markdown=[layers.global,own(layers.scenes,view.scope),...view.projects.map(k=>own(layers.projects,k))]
+    .filter((s):s is string=>typeof s==='string'&&s.length>0).join('\n\n');
+  return {playbookMarkdown:markdown,playbookVersion:version,playbookHash:shortHash(markdown)};
+}
+function ownerView(row:Stored|null,projectIds:string[],view:Choice):OwnerPlaybookView{
+  const current=effective(row),version=row?.version??0,preview=assemble(current,view,version);
+  return {version,hash:preview.playbookHash,updatedAt:row?.updatedAt??null,updatedBy:row?.updatedBy??null,current,defaults:builtins(),projectIds,preview};
+}
+function ids(raw:unknown):string[] {
+  if(!Array.isArray(raw))return unavailable();
+  return [...new Set(raw.filter(validProject))].sort();
+}
+async function ownerSnapshot(db:Surreal,tenant:string){
+  const [result]=await db.query<[{row:unknown;projectIds:unknown}]>(`RETURN {
+    row:(SELECT kind,tenantId,version,updatedAt,updatedBy,global,scenes,projects FROM ONLY $head),
+    projectIds:(SELECT VALUE record::id(id) FROM project WHERE ${projectTenant})
+  };`,{head:headRef(tenant),tenant});
+  if(!result)return unavailable();
+  return {row:checkedHead(result.row,tenant),projectIds:ids(result.projectIds)};
+}
+/** Only for an authorized seat (including its legacy default projection). No layer from another
+ * tenant/scene/project is returned to the coordinator or even fetched across the database boundary. */
+export async function seatPlaybook(db:Surreal,seat:{tenantId:string;scope:McpScenarioScope;projects:readonly string[]}):Promise<SeatPlaybook> {
+  if(!validIdentity(seat?.tenantId))return forbidden();
+  const view=choice(seat.scope,seat.projects),tenant=seat.tenantId;
+  const [row]=await db.query<[unknown]>(`RETURN (SELECT kind,tenantId,version,updatedAt,updatedBy,global,
+    object::from_entries(object::entries(scenes).filter(|$pair| $pair[0]=$scope)) AS scenes,
+    object::from_entries(object::entries(projects).filter(|$pair| $pair[0] IN $keys)) AS projects
+    FROM ONLY $head);`,{head:headRef(tenant),scope:view.scope,keys:view.projects});
+  const stored=checkedHead(row,tenant);
+  return assemble(effective(stored),view,stored?.version??0);
+}
+
+interface Mutation {expected:number;requestKey:string;layer:Layer;key:string|null;value:string|null}
+function mutation(input:Input):Mutation {
+  const {expectedVersion:expected,requestKey,layer,key,value}=input;
+  if(typeof expected!=='number'||!Number.isSafeInteger(expected)||expected<0||expected>=Number.MAX_SAFE_INTEGER)return invalid('expectedVersion');
+  if(typeof requestKey!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestKey)||dualDisplayText(requestKey)!==requestKey)return invalid('requestKey');
+  if(layer!=='global'&&layer!=='scene'&&layer!=='project')return invalid('layer');
+  if(layer==='global'?key!==undefined:layer==='scene'?(typeof key!=='string'||!isMcpScenarioScope(key)):!validProject(key))return invalid('key');
+  return {expected,requestKey,layer,key:typeof key==='string'?key:null,value:value===null?null:textOf(value,layer)};
+}
+function updated(row:Stored|null,m:Mutation):Overrides {
+  const layers={global:row?.global??null,scenes:{...row?.scenes},projects:{...row?.projects}};
+  if(m.layer==='global')layers.global=m.value;
+  else{
+    const field=m.layer==='scene'?'scenes':'projects', map:Record<string,string>=layers[field];
+    if(m.value===null)delete map[m.key!];else Object.defineProperty(map,m.key!,{value:m.value,enumerable:true,configurable:true,writable:true});
+  }
+  return layers;
+}
+const collision=(err:unknown)=>/already exists|transaction.*(?:conflict|retry)|(?:conflict|retry).*transaction|read or write conflict/i.test(err instanceof Error?err.message:'');
+interface Receipt {kind:string;tenantId:string;actorSub:string;digest:string;row:unknown;projectIds:unknown}
+/** Owner authority is established OUTSIDE the request object by the authenticated gateway. The
+ * runtime kind check is intentional: even callers that bypass TypeScript cannot invoke this as an Agent. */
+export async function ownerPlaybook(db:Surreal,command:Command,input:Input,actor:Actor):Promise<OwnerPlaybookView>{
+  if(actor?.kind!=='owner'||!validIdentity(actor.sub)||!validIdentity(actor.tenantId))return forbidden();
+  if(command!=='mcp.playbook.get'&&command!=='mcp.playbook.set')return invalid('命令');
+  const isSet=command==='mcp.playbook.set';
+  fixed(input,isSet?['scope','projects','expectedVersion','requestKey','layer','key','value']:['scope','projects']);
+  const tenant=actor.tenantId,subject=actor.sub;
+  const view=choice(input.scope===undefined?'company.self_upgrade':input.scope,input.projects===undefined?[]:input.projects);
+  const m=isSet?mutation(input):undefined;
+  const registered=(projectIds:string[],key:string|null)=> {
+    if(!view.projects.every(k=>projectIds.includes(k))||(key!==null&&!projectIds.includes(key)))return invalid('未登记项目');
+  };
+  if(!m){const {row,projectIds}=await ownerSnapshot(db,tenant);registered(projectIds,null);return ownerView(row,projectIds,view);}
+
+  const ref=receiptRef(tenant,subject,m.requestKey),digest=sha256Hex(JSON.stringify([m.expected,m.layer,m.key,m.value,view.scope,view.projects]));
+  const replay=async()=>{
+    const receipt=await db.select<Receipt>(ref);
+    if(!receipt)return undefined;
+    if(receipt.kind!=='dual_playbook_receipt'||receipt.tenantId!==tenant||receipt.actorSub!==subject)return unavailable();
+    if(receipt.digest!==digest)return conflict();
+    const previously=checkedHead(receipt.row,tenant);
+    if(!previously||previously.version!==m.expected+1)return unavailable();
+    return ownerView(previously,ids(receipt.projectIds),view);
+  };
+  const prior=await replay();if(prior)return prior;
+  const {row,projectIds}=await ownerSnapshot(db,tenant);
+  const requested=m.layer==='project'?m.key:null;
+  registered(projectIds,requested);
+  if((row?.version??0)!==m.expected)return (await replay())??conflict();
+  const next=updated(row,m),version=m.expected+1;
+  const vars={head:headRef(tenant),receipt:ref,event:eventRef(tenant,version),tenant,subject,expected:m.expected,version,digest,
+    layer:m.layer,key:m.key,reset:m.value===null,valueHash:m.value===null?null:shortHash(m.value),
+    wanted:[...new Set([...view.projects,...(requested?[requested]:[])])],
+    data:{...next,kind:'dual_playbooks',tenantId:tenant,updatedBy:subject,version}};
+  // The journal is append-only and contains only operation metadata and a text fingerprint.
+  // The immutable private receipt stores only already-validated overrides for exact replay, even
+  // after a later edit. A single transaction creates receipt+event+head or rolls all three back.
+  const sql=`BEGIN;
+    LET $old=SELECT kind,tenantId,version FROM ONLY $head;
+    IF $old!=NONE AND ($old.kind!='dual_playbooks' OR $old.tenantId!=$tenant) { THROW 'playbook inaccessible' };
+    IF ($old.version ?? 0)!=$expected { THROW 'playbook changed' };
+    LET $registered=(SELECT VALUE record::id(id) FROM project WHERE ${projectTenant});
+    IF array::len(array::intersect($registered,$wanted))!=array::len($wanted) { THROW 'playbook project' };
+    LET $row=object::extend($data,{updatedAt:<string>time::now()});
+    UPSERT ONLY $head CONTENT $row;
+    CREATE ONLY $event CONTENT {kind:'dual_playbook_event',tenantId:$tenant,actorSub:$subject,action:'set',layer:$layer,
+      layerKey:$key,reset:$reset,fromVersion:$expected,version:$version,valueHash:$valueHash,at:$row.updatedAt};
+    CREATE ONLY $receipt CONTENT {kind:'dual_playbook_receipt',tenantId:$tenant,actorSub:$subject,digest:$digest,row:$row,projectIds:$registered};
+    RETURN {committed:$row,projectIds:$registered}; COMMIT;`;
+  try{
+    const results=await db.query<unknown[]>(sql,vars);
+    const result=results.find(v=>obj(v)&&Object.hasOwn(v,'committed'));
+    if(!obj(result))return unavailable();
+    const committed=checkedHead(result.committed,tenant);
+    if(!committed||committed.version!==version)return unavailable();
+    return ownerView(committed,ids(result.projectIds),view);
+  }catch(error){
+    // A response may be lost after the transaction committed; never apply it a second time.
+    const already=await replay();if(already)return already;
+    const msg=error instanceof Error?error.message:'';
+    if(msg.includes('playbook project'))return invalid('未登记项目');
+    if(msg.includes('playbook changed')||collision(error))return conflict();
+    return unavailable();
+  }
+}

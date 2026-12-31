@@ -49,14 +49,15 @@ beforeAll(async()=>{
  for(const a of actors)await company.db.query('CREATE ONLY $row CONTENT $grant;',{row:coordinationRecord('grant',a.sub),
   grant:{subject:a.sub,enabled:true,projects:[a.project],tasks:[],roles:['engineering'],codeProjects:[a.project]}});
  key=await keyFixture();
+ ok(await call(coordinator,'coordination_seat',{action:'open',coordinatorId:'thread_fixture',scope,projects:['alpha'],requestKey:'http-seat'}));
 },90000);
 afterAll(async()=>{
  if(!enabled)return;
  await company?.close().catch(()=>undefined);proc?.kill();await proc?.exited;
  if(dir)rmSync(dir,{recursive:true,force:true});
 });
-async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid',overrides:Partial<McpDeps>={}){
- const auth=await signToken(key,{sub:subject,ac:'agent',scope,identity:'untrusted',sessionId:'untrusted-session'}, {audience:origin+'/api/mcp'});
+async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid',overrides:Partial<McpDeps>={},access?:string){
+ const auth=access??await signToken(key,{sub:subject,ac:'agent',scope,identity:'untrusted',sessionId:'untrusted-session'}, {audience:origin+'/api/mcp'});
  sessions.set(auth,sessionId);
  const introspect=async(input:RequestInfo|URL,init?:RequestInit)=>{
   const request=new Request(input,init),raw=await request.formData();
@@ -68,7 +69,8 @@ async function rpc(subject:string,method:string,params:unknown,sessionId=subject
  return {status:response.status,body:await response.json() as any};
 }
 async function call(subject:string,name:string,args:unknown,overrides:Partial<McpDeps>={}){
- const r=await rpc(subject,'tools/call',{name,arguments:args},undefined,overrides);
+ const scoped=subject===coordinator&&['coordination_task','coordination_progress','coordination_dispatch','coordination_create','daily_report','work_next'].includes(name);
+ const r=await rpc(subject,'tools/call',{name,arguments:scoped?{coordinatorId:'thread_fixture',...args as object}:args},undefined,overrides);
  expect(r.status).toBe(200);
  return r.body;
 }
@@ -76,7 +78,7 @@ function ok(body:any){expect(body.error).toBeUndefined();expect(body.result.isEr
 function denied(body:any){expect(body.error!==undefined||body.result?.isError===true).toBe(true);}
 
 run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → report → paginated reply and done, with scoped helpers',async()=>{
- const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'HTTP fixture',message:'老板合成任务说明',requestKey:keyOf()},'fixture-owner') as any;
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'HTTP fixture',message:'老板合成任务说明',requestKey:keyOf()},'fixture-owner') as any;
  const statement='synthetic-unique-instruction-981';
  const dispatched=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:statement,requestKey:keyOf(),executorSub:executor}));
  const outsiderClaim=ok(await call(outsider,'work_next',{claim:true}));
@@ -108,7 +110,7 @@ run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → 
  expect(near.lastCoordinatorReply).toContain('给老板：');
  expect(JSON.stringify(ok(await call(executor,'work_next',{claim:false})))).not.toContain('给老板：');
  denied(await call(executor,'coordination_dispatch',{taskId:task.taskId,expectedVersion:note.version,action:'reply_owner',message:'不能假冒协调者',requestKey:keyOf()}));
- const ownerFollow=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',taskId:task.taskId,message:'老板再次确认，需正式裁决。',requestKey:keyOf()},'fixture-owner');
+ const ownerFollow=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',taskId:task.taskId,message:'老板再次确认，需正式裁决。',requestKey:keyOf()},'fixture-owner');
  expect(ownerFollow.lastCoordinatorReply).toContain('给老板：');expect(ownerFollow.state).toBe('awaiting_reply');
  const done=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:ownerFollow.version,action:'accept',message:'协调者确认报告通过',reportId:result.reportId,requestKey:keyOf()}));
  expect(done.state).toBe('done');
@@ -123,7 +125,7 @@ run('HTTP MCP report upload metadata, HEAD, signed report lookup and owner plain
  head:async key=>objects.get(key)??null,
  remove:async key=>{objects.delete(key);}};
  try{
- const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'Image report fixture',message:'合成截图验收',requestKey:keyOf()},'fixture-owner') as any;
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'Image report fixture',message:'合成截图验收',requestKey:keyOf()},'fixture-owner') as any;
  ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'上传一张截图',requestKey:keyOf(),executorSub:executor}));
  const claim=ok(await call(executor,'work_next',{claim:true})).next;
  const file={filename:'test.png',contentType:'image/png',sizeBytes:3,sha256:'0'.repeat(64)};
@@ -181,13 +183,26 @@ run('老板协调任务列表：真库六态统计、按身份与关键词过滤
     tenantId:tenant,coordinatorSub:cid,...(i>0?{target:eid}:{}),participants:i>1?[eid]:[],lastExecutor:i>2?eid:undefined,
     ...(state==='claimed'?{lease:{id:'lease-private-fixture-should-never-escape',sid:'sid-private-fixture',sub:eid,expiresAt:9999999999}}:{}),
     ...(state==='awaiting_reply'||state==='done'?{reportId:'report-'+i}:{})},
-    event:event(3),entry:{kind:'dual_event',eventKey:tid+':0000000003',taskId:tid,state,version:3,project:group,coordinatorSub:cid,action:latest,actor:i>1?eid:cid,
+    event:event(3),entry:{kind:'dual_event',tenantId:tenant,eventKey:tid+':0000000003',taskId:tid,state,version:3,project:group,coordinatorSub:cid,action:latest,actor:i>1?eid:cid,
       at:'2026-01-01T00:00:00.000Z',message:'受限历史文字 https://auth.maplayer.top/api/agent-login?code=synthetic-private-123；随后继续。'},
-    has_old:state==='queued',older:event(1),past:{kind:'dual_event',eventKey:tid+':0000000001',taskId:tid,version:1,project:group,action:'report',actor:eid,message:'只在详情展示的合成测试报告。'}});
+    has_old:state==='queued',older:event(1),past:{kind:'dual_event',tenantId:tenant,eventKey:tid+':0000000001',taskId:tid,version:1,project:group,action:'report',actor:eid,message:'只在详情展示的合成测试报告。'}});
  }
  // A similarly named legacy record, and a non-task in the prefix, must never appear.
  await company.db.query("CREATE ONLY company_meta:⟨dual:task:other⟩ CONTENT {kind:'not_a_dual_task',project:$g,state:'claimed',title:'wrong'};",{g:group});
  const list=async(input:Record<string,unknown>={})=>await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.list',input) as any;
+ // Even a boss using this tenant's authenticated API cannot override tenant context in the body.
+ await company.db.query(`CREATE ONLY $foreign CONTENT {kind:'dual_task',taskId:'board-foreign',tenantId:'foreign-org',version:1,state:'open',
+     title:'foreign board marker',project:$project,coordinatorSub:$sub,scope:$scope,updatedAt:time::now()};
+   CREATE ONLY $foreign_event CONTENT {kind:'dual_event',tenantId:'foreign-org',coordinatorSub:$sub,project:$project,
+     taskId:'board-foreign',version:1,eventKey:'board-foreign:0000000001',action:'owner_open',message:'foreign audit marker'};`,
+   {foreign:new RecordId('company_meta','dual:task:board-foreign'),foreign_event:new RecordId('audit','dual:board-foreign:0000000001'),sub:cid,project:group,scope});
+ expect((await list({taskId:'board-foreign',tenantId:'foreign-org'})).tasks).toEqual([]);
+ const foreignAudit=await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.audit',{taskId:'board-foreign',tenantId:'foreign-org'}) as any;
+ expect(foreignAudit.events).toEqual([]);
+ const foreignCfg=testConfig({IDP_TENANT_ID:'foreign-org'});
+ await expect(runOwnerCommandOn({cfg:foreignCfg},company.db,'fixture-owner','mcp.coordination.open',
+   {coordinatorSub:coordinator,project:'alpha',requestKey:'foreign-create',title:'test',message:'test',tenantId:tenant})).rejects.toMatchObject({code:'forbidden'});
+
  const filter={project:group,coordinatorSub:'合成协调者甲',keyword:'BoArD'};
  const p1=await list({...filter,limit:2});
  expect(p1.counts).toEqual({all:6,open:1,queued:1,claimed:1,blocked:1,awaiting_reply:1,done:1});
@@ -211,7 +226,7 @@ run('老板协调任务列表：真库六态统计、按身份与关键词过滤
  // Count a bounded six-key projection even with more than the maximum page size.
  const bulk=Array.from({length:53},(_,i)=>'bulk-'+String(i).padStart(2,'0'));
  await company.db.query(`FOR $tid IN $tids {CREATE ONLY type::record('company_meta', 'dual:task:'+$tid)
-   SET kind='dual_task',taskId=$tid,title='boundary',state='done',version=3,project='bulk',scope=$sc,coordinatorSub=$coord,reportId='past',updatedAt=time::now();};`,{tids:bulk,sc:scope,coord:cid});
+   SET kind='dual_task',taskId=$tid,title='boundary',state='done',version=3,project='bulk',tenantId=$tenant_id,scope=$sc,coordinatorSub=$coord,reportId='past',updatedAt=time::now();};`,{tids:bulk,sc:scope,coord:cid,tenant_id:tenant});
  const wide=await list({project:'bulk',limit:50}),tail=await list({project:'bulk',limit:50,after:wide.nextCursor});
  expect(wide.tasks).toHaveLength(50);expect(wide.counts.done).toBe(53);expect(tail.tasks).toHaveLength(3);expect(tail.nextCursor).toBeUndefined();
  expect(new Set([...wide.tasks,...tail.tasks].map(r=>r.taskId)).size).toBe(53);
@@ -224,7 +239,7 @@ run('老板协调任务列表：真库六态统计、按身份与关键词过滤
 },30000);
 
 run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不续、历史时间窗游标及日报工具隔离',async()=>{
- const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'renewal fixture',message:'合成心跳测试任务',requestKey:keyOf()},'fixture-owner') as any;
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'renewal fixture',message:'合成心跳测试任务',requestKey:keyOf()},'fixture-owner') as any;
  const ref=new RecordId('company_meta','dual:task:'+task.taskId), activity=new RecordId('company_meta','dual:activity:'+task.taskId);
  const row=()=>company.db.select<any>(ref);
  const heartbeat=()=>company.db.select<any>(activity);
@@ -273,7 +288,7 @@ run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不�
   const item=progress.tasks.find((t:any)=>t.taskId===task.taskId);
   expect(item.progressNote).toBe('真实合成节点 21');expect(item.recentProgress).toHaveLength(20);expect(item.recentProgress.every((p:any)=>p.currentLease)).toBe(true);
   expect(JSON.stringify(item)).not.toContain(lease.leaseId);expect(item.version).toBe(priorVersion);
-  const ownerMsg=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',taskId:task.taskId,message:'老板继续核对验收',requestKey:keyOf()},'fixture-owner');
+  const ownerMsg=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',taskId:task.taskId,message:'老板继续核对验收',requestKey:keyOf()},'fixture-owner');
   const current=await row();expect(current!.version).toBe(priorVersion+1);expect(current!.lease.id).toBe(lease.leaseId);
   // Security: legitimate utility may still be called after timeout but cannot revive the lease.
   await company.db.query('UPDATE ONLY $ref SET lease.expiresAt=1;',{ref});
@@ -311,7 +326,7 @@ run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不�
 
 run('阶段3B HTTP 真库：九种现有工具按成功归属；文档仍拒绝；跨项目、跨代、空轮询、终态幂等与完整 SHA',async()=>{
  // Adapter boundaries only are synthetic: the HTTP SDK, authorization, lease and both coordinator queries use the actual fork.
- const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'工具活动矩阵',message:'合成工单',requestKey:keyOf()},'fixture-owner') as any;
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'工具活动矩阵',message:'合成工单',requestKey:keyOf()},'fixture-owner') as any;
  const r=new RecordId('company_meta','dual:task:'+task.taskId),ar=new RecordId('company_meta','dual:activity:'+task.taskId),gr=coordinationRecord('grant',executor);
  const read=async()=>(await company.db.select<any>(ar))!;
  const stored=async()=>(await company.db.select<any>(r))!;
@@ -414,3 +429,43 @@ run('阶段3B HTTP 真库：九种现有工具按成功归属；文档仍拒绝�
   for(const record of records)await company.db.delete(record);
  }
 },90000);
+
+run('阶段3A：同一已签会话跨场景、同项目不同对话、历史 default、强制席位与实时收权，全程真实 HTTP MCP + fork',async()=>{
+ const cs='seat-http-coordinator', e1='seat-http-builder',e2='seat-http-developer';
+ const ops='company.self_upgrade',product='product.iterate', A='thread_3a_build',B='session_3a_test',C='codex:other-thread';
+ const principals=(await company.db.select<any>(MCP_PRINCIPALS_RECORD))!.principals;
+ const binding=(sub:string,identity:string,sc:string,more:object={})=>({sub,enabled:true,label:sub,providers:[identity==='coordinator'?'company-coordinator':'cloud-agent'],cloudAgent:{sub,identityKey:sub,tenantId:tenant,scope:sc,identity,...more}});
+ const added=[binding(cs,'coordinator',product,{defaultScope:product,allowedScopes:[ops,product]}),binding(e1,'executor',ops,{coordinatorSub:cs}),binding(e2,'executor',product,{coordinatorSub:cs})];
+ await company.db.query('UPDATE ONLY $table SET principals=$rows;', {table:MCP_PRINCIPALS_RECORD,rows:[...principals,...added]});
+ const grants=async(sub:string,projects:string[])=>company.db.query('UPSERT ONLY $g CONTENT $v;',{g:coordinationRecord('grant',sub),v:{enabled:true,subject:sub,projects,tasks:[],roles:['engineering'],codeProjects:[]}});
+ await grants(cs,['alpha','beta']);await grants(e1,['alpha']);await grants(e2,['beta']);
+ const scopes='openid company.work company.self_upgrade product.iterate product.ops';
+ const token=await signToken(key,{sub:cs,ac:'agent',scope:scopes},{audience:origin+'/api/mcp'});
+ const callSeat=async(name:string,args:any)=>{const r=await rpc(cs,'tools/call',{name,arguments:args},'same-agent-session',{},token);expect(r.status).toBe(200);return r.body;};
+ const open=(id:string,sc:string,project:string,clientKind:string)=>callSeat('coordination_seat',{action:'open',coordinatorId:id,scope:sc,projects:[project],clientKind,requestKey:'rk-'+id});
+ expect(ok(await open(A,ops,'alpha','codex'))).toMatchObject({coordinatorId:A,seat:{scope:ops,projects:['alpha']}});ok(await open(B,product,'beta','claude_code'));ok(await open(C,ops,'alpha','other'));
+ denied(await open('outside-scope','product.ops','alpha','other'));
+ denied(await callSeat('coordination_progress',{}));denied(await callSeat('coordination_seat',{action:'open',coordinatorId:'default',scope:ops,projects:['alpha'],requestKey:'reserved'}));
+ const create=async(id:string,project:string)=>ok(await callSeat('coordination_create',{coordinatorId:id,project,title:'隔离席位 '+id,message:'只操作合成验证工单',requestKey:'same-key-in-two-seats'}));
+ const taskA=await create(A,'alpha'),taskB=await create(B,'beta');expect(taskA.taskId).not.toBe(taskB.taskId);
+ expect((await create(A,'alpha')).taskId).toBe(taskA.taskId);
+ denied(await callSeat('coordination_create',{coordinatorId:A,project:'beta',title:'scope test',message:'test',requestKey:'not-allowed'}));
+ denied(await callSeat('coordination_task',{coordinatorId:C,taskId:taskA.taskId}));denied(await callSeat('coordination_task',{coordinatorId:'default',taskId:taskB.taskId}));
+ const pg=ok(await callSeat('coordination_progress',{coordinatorId:A}));expect(pg.playbook.hash).toMatch(/^[a-f0-9]{16}$/);expect(pg.tasks.map((t:any)=>t.taskId)).toEqual([taskA.taskId]);
+ expect(ok(await callSeat('work_next',{coordinatorId:C})).tasks).toHaveLength(0);
+ const limited=(await rpc(cs,'tools/call',{name:'coordination_task',arguments:{coordinatorId:A,taskId:taskA.taskId}})).body;denied(limited);
+ const dispatch=async(id:string,t:any,target:string)=>callSeat('coordination_dispatch',{coordinatorId:id,taskId:t.taskId,action:'dispatch',expectedVersion:t.version,executorSub:target,message:'合成隔离指令 '+id,requestKey:'dispatch-'+id+target});
+ denied(await dispatch(A,taskA,e2));ok(await dispatch(A,taskA,e1));ok(await dispatch(B,taskB,e2));
+ const execT=await signToken(key,{sub:e1,ac:'agent',scope:'openid company.self_upgrade'},{audience:origin+'/api/mcp'});
+ const claim=ok((await rpc(e1,'tools/call',{name:'work_next',arguments:{claim:true,project:'alpha'}},'active-executor',{},execT)).body).next;
+ expect(claim.taskId).toBe(taskA.taskId);denied(await callSeat('coordination_seat',{action:'close',coordinatorId:A,requestKey:'keep-claimed'}));
+ const moved=await callSeat('coordination_seat',{action:'rebind',fromCoordinatorId:A,coordinatorId:'thread_handover',requestKey:'rebind-active'});ok(moved);
+ const submission=ok((await rpc(e1,'tools/call',{name:'task_submit',arguments:{taskId:claim.taskId,leaseId:claim.leaseId,reportMarkdown:'验证所属工单和执行租约经交接保留。',requestKey:'ttl-independent'}},'active-executor',{},execT)).body);
+ expect(submission.state).toBe('awaiting_reply');
+ const detail=ok(await callSeat('coordination_task',{coordinatorId:'thread_handover',taskId:taskA.taskId}));
+ expect(detail.state).toBe('awaiting_reply');denied(await callSeat('coordination_task',{coordinatorId:A,taskId:taskA.taskId}));
+ await grants(cs,['alpha']);denied(await callSeat('coordination_task',{coordinatorId:B,taskId:taskB.taskId}));
+ const legacyId='historic-without-seat';await company.db.query(`CREATE ONLY $t CONTENT {kind:'dual_task',taskId:$id,tenantId:$tenant,coordinatorSub:$sub,project:'alpha',scope:'product.iterate',state:'open',version:1,title:'线上升级之前的记录',participants:[],updatedAt:time::now()};`,{t:new RecordId('company_meta','dual:task:'+legacyId),tenant,sub:cs,id:legacyId});
+ expect(ok(await callSeat('coordination_task',{coordinatorId:'default',taskId:legacyId})).taskId).toBe(legacyId);
+ denied(await callSeat('coordination_create',{coordinatorId:'default',project:'alpha',title:'不能创建历史任务',message:'test',requestKey:'legacy-forbidden'}));
+},60000);

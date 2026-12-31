@@ -456,6 +456,7 @@ export function routeOf(hash: string): Route {
   catch { return { page: 'today', params: {} }; }
   if (name === 'board') return { page: 'overview', params };
   if (name === 'feedback') return { page: 'requirements', params: { ...params, view: 'feedback' } };
+  if (name === 'coord-tasks') return { page:'coordination-tasks', ...(id ? {id} : {}), params };
   const page = (PAGES as readonly string[]).includes(name) ? name as PageId : 'today';
   return { page, ...(id && page !== 'overview' && page !== 'today' ? { id } : {}), params };
 }

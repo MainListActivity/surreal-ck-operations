@@ -76,7 +76,7 @@ export const parseMcpPrincipalRow = (value: unknown): McpPrincipal | undefined =
     try {
       const scopes = cloudAgentScopes({scope:agent.scope,defaultScope:agent.defaultScope,allowedScopes:agent.allowedScopes});
       const dual = parseDualIdentityFields(agent);
-      if (scopes.allowedScopes.length > 1 && dual.identity !== 'executor') throw new Error('invalid multi-scene identity');
+      if (scopes.allowedScopes.length > 1 && !dual.identity) throw new Error('invalid multi-scene identity');
       cloudAgent = {identityKey:agent.identityKey,tenantId:agent.tenantId,scope:scopes.scope,...dual,
         ...(agent.defaultScope !== undefined ? {defaultScope:scopes.defaultScope,allowedScopes:scopes.allowedScopes} : {})};
     }

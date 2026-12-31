@@ -209,7 +209,7 @@ async function dispatch(deps: DispatchDeps, db: Surreal, who: Who, command: stri
   if (MCP_AGENT_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden','云 Agent 管理仅老板可用');
     const admin = cfg().admin;
-    return mcpAgentOwnerCommand(db,command,input,admin && {...admin,fetch:deps.fetch,ownerSubjects:cfg().ownerSubjects},who.actor,mcpRunnersOf().reportStore);
+    return mcpAgentOwnerCommand(db,command,input,admin && {...admin,fetch:deps.fetch,ownerSubjects:cfg().ownerSubjects},who.actor,mcpRunnersOf().reportStore,cfg().idp.tenantId);
   }
   if (ITERATION_COMMANDS.has(command)) {
     if (who.actorKind !== 'owner') throw new CompanyError('forbidden', '需求决策只能由老板执行');

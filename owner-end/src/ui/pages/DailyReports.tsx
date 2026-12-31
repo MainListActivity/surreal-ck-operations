@@ -1,6 +1,7 @@
 import { useCallback,useEffect,useRef,useState } from 'preact/hooks';
 import { runCommand, outcomeText } from '../api.ts';
 import { Dialog,EmptyState,ErrorState,Field,Loading,PageHeader,timeText } from '../common.tsx';
+import { SeatTag } from '../SeatTag.tsx';
 import { CoordinationReport } from '../CoordinationReport.tsx';
 import { presentText } from '../coordination-report.ts';
 import { useLiveRefresh } from '../realtime.ts';
@@ -112,10 +113,10 @@ export function DailyRequestStatus({data}:{data:ReturnType<typeof useDailyPages<
     {!data.busy&&!data.error&&total===0&&<p class="hint" role="status">当前没有待响应的催报请求。</p>}
     {rows.length>0&&<>
       <p class="hint" role="status">已展示 {rows.length} / {total??rows.length} 条；对应协调者发布新版日报后，此列表自动更新。{data.busy?'（刷新中）':''}</p>
-      <ul class="dr-pending-list">{rows.map(r=><li key={JSON.stringify([r.requestId,r.coordinatorSub])}>
+      <ul class="dr-pending-list">{rows.map(r=><li key={JSON.stringify([r.requestId,r.coordinatorSub,r.coordinatorId??'default'])}>
         <div><span class="dr-pending-tag">待响应</span><strong>{presentText(r.date)}</strong>
           <span>{coordinatorText({sub:r.coordinatorSub,label:r.coordinatorLabel,identityKey:r.coordinatorIdentityKey})}</span>
-          <time>{timeText(r.requestedAt)}</time></div>
+          <span>协调席位 <SeatTag row={r}/></span><time>{timeText(r.requestedAt)}</time></div>
         {r.note&&<p>{presentText(r.note)}</p>}
       </li>)}</ul>
     </>}
@@ -177,7 +178,7 @@ function DailyIndex({params}:{params:Record<string,string>}){
       {!!reports.length&&<ul class="dr-report-list">{reports.map(r=><li class="dr-card" key={r.reportId}>
         <div class="dr-card-meta"><time dateTime={r.date} title="报告日期键（非生成时间）">{presentText(r.date)}</time><span class="ct-project-tag">{projectText(r.project)}</span><span class="ct-version">v{r.version}</span></div>
         <h3><a href={hrefOf(PAGE,r.reportId,dailyFilterArgs(applied))}>{presentText(r.title)}</a></h3>
-        <p class="dr-identity">协调者 <DailyPerson row={r}/></p>
+        <p class="dr-identity">协调者 <DailyPerson row={r}/></p><div class="ct-seat-line">协调席位 <SeatTag row={r}/></div>
         <DailyStatPills stats={r.stats}/>
         <DailyWindowDisplay row={r}/>
         <div class="dr-card-foot"><span class="hint">更新 {timeText(r.updatedAt)}</span>
@@ -207,7 +208,7 @@ function DailyDetailView({id,params}:{id:string;params:Record<string,string>}){
       <section class="panel dr-summary" aria-label="日报摘要">
         <div class="dr-card-meta"><time dateTime={report.date} title="报告日期键（非生成时间）">{presentText(report.date)}</time><span class="ct-project-tag">{projectText(report.project)}</span>
           <span class="ct-version">v{report.version}</span><span class="dr-version-label">{latest?'最新版本':'历史版本'}</span></div>
-        <dl><div><dt>协调者</dt><dd><DailyPerson row={report}/></dd></div><div><dt>更新时间</dt><dd>{timeText(report.updatedAt)}</dd></div>
+        <dl><div><dt>协调者</dt><dd><DailyPerson row={report}/></dd></div><div><dt>协调席位</dt><dd><SeatTag row={report}/></dd></div><div><dt>更新时间</dt><dd>{timeText(report.updatedAt)}</dd></div>
           <div><dt>报告编号</dt><dd><code>{presentText(report.reportId)}</code></dd></div></dl>
         <DailyStatPills stats={report.stats}/>
         <DailyWindowDisplay row={report}/>

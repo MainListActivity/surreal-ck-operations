@@ -5,6 +5,8 @@ import { ROLES } from './contracts.ts';
 import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
 import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
+import { ownerPlaybook } from './dual-playbook.ts';
+import { ownerDualSeat } from './dual-seats.ts';
 import { ownerCoordinationList } from './owner-coordination-list.ts';
 import { ownerDailyReport, requestDailyReport } from './daily-report.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
@@ -13,7 +15,7 @@ import { executorWakeChannelView, parseExecutorWakeChannel } from './executor-wa
 import { canonicalJson } from './command-guard.ts';
 import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.daily_report.list', 'mcp.daily_report.request']);
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
@@ -170,7 +172,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
     ...(inherited && input.coordinatorSub===undefined ? {coordinatorSub:old.coordinatorSub} : {}),
     ...(inherited && input.lanes===undefined ? {lanes:old.lanes} : {}),
   });
-  if(allowedScopes.length>1&&dual.identity!=='executor')throw new CompanyError('invalid','只有执行者可登记多个场景');
+  if(allowedScopes.length>1&&!dual.identity)throw new CompanyError('invalid','仅显式双身份可登记多个场景');
   const oldGrant = inherited && before ? await db.select<Record<string,unknown>>(coordinationRecord('grant',before.sub)) : undefined;
   const requested = parseCoordinationGrant({subject:'pending', enabled:true,
     projects:input.projects ?? oldGrant?.projects, tasks:[],
@@ -259,15 +261,25 @@ function sessionView(raw: unknown, cfg: McpAgentAdminConfig, allowed: Set<string
   return {sessionId:s.session_id,sub:s.user_id,status:s.status,createdAt:s.created_at,expiresAt:s.expires_at};
 }
 
-export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string, reportStore?: import('./r2-report-store.ts').ReportStore): Promise<unknown> {
+export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: Record<string, unknown>, config: McpAgentAdminConfig | undefined, actor: string, reportStore?: import('./r2-report-store.ts').ReportStore, trustedTenant=config?.tenantId): Promise<unknown> {
   const {command:_command,idempotencyKey:_idempotencyKey,...agentInput}=input;
+  if (command === 'mcp.playbook.get' || command === 'mcp.playbook.set' || command.startsWith('mcp.coordination.seat.')) {
+    // Tenant is the configured company, never an operator-supplied field.
+    const tenantId=trustedTenant;
+    if(!tenantId)throw new CompanyError('not_configured','老板端未配置公司租户');
+    if(command==='mcp.playbook.get'||command==='mcp.playbook.set')return ownerPlaybook(db,command,agentInput,{kind:'owner',sub:actor,tenantId});
+    const action=command.slice('mcp.coordination.seat.'.length);
+    if(!['list','close','rebind'].includes(action))throw new CompanyError('invalid','未知席位命令');
+    return ownerDualSeat(db,{actor,tenantId},{...agentInput,action});
+  }
   if (command === 'mcp.agent.audit') return agentPermissionAudit(db,agentInput);
-  if (command === 'mcp.coordination.list') return ownerCoordinationList(db,input);
-  if (command === 'mcp.daily_report.list') return ownerDailyReport(db,agentInput);
-  if (command === 'mcp.daily_report.request') return requestDailyReport(db,agentInput,actor);
-  if (command === 'mcp.coordination.audit') return ownerAudit(db,input,reportStore);
+  if(['mcp.coordination.open','mcp.coordination.audit','mcp.coordination.list'].includes(command)&&!trustedTenant)throw new CompanyError('not_configured','老板端未配置公司租户');
+  if (command === 'mcp.coordination.list') return ownerCoordinationList(db,input,trustedTenant);
+  if (command === 'mcp.daily_report.list') return ownerDailyReport(db,agentInput,trustedTenant);
+  if (command === 'mcp.daily_report.request') return requestDailyReport(db,agentInput,actor,undefined,trustedTenant);
+  if (command === 'mcp.coordination.audit') return ownerAudit(db,input,reportStore,trustedTenant);
   if (command === 'mcp.coordination.open') {
-    if (input.coordinator === undefined) return ownerOpen(db,input,actor);
+    if (input.coordinator === undefined) return ownerOpen(db,input,actor,trustedTenant);
     if (input.coordinatorSub !== undefined || !input.coordinator || typeof input.coordinator !== 'object' || Array.isArray(input.coordinator))
       throw new CompanyError('invalid','必须指定现有协调者或新建协调者，二者不可同时指定');
     const requested=obj(input.coordinator);
@@ -278,7 +290,7 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
       throw new CompanyError('invalid','新建协调者时须明确其授权项目、任务标题、指令及请求键');
     }
     const enrolled = obj(await onboard(db,configOf(config),{...requested,identity:'coordinator'},actor));
-    const task=await ownerOpen(db,{...input,coordinatorSub:obj(enrolled.permissions).sub},actor);
+    const task=await ownerOpen(db,{...input,coordinatorSub:obj(enrolled.permissions).sub},actor,trustedTenant);
     return {...enrolled,task};
   }
   const cfg = configOf(config);

@@ -414,6 +414,11 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.coordination.open':
     case 'mcp.coordination.audit':
     case 'mcp.coordination.list':
+    case 'mcp.coordination.seat.list':
+    case 'mcp.coordination.seat.rebind':
+    case 'mcp.coordination.seat.close':
+    case 'mcp.playbook.get':
+    case 'mcp.playbook.set':
     case 'mcp.daily_report.list':
     case 'mcp.daily_report.request':
     case 'mcp.agent.onboard':

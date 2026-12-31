@@ -1,3 +1,4 @@
+import { coordinationSeat } from '../src/dual-seats.ts';
 /**
  * Phase one: exercise the actual company SurrealDB fork, including independent connections.
  * Nothing connects to production; all identities, projects, messages and lease proofs are synthetic.
@@ -55,6 +56,7 @@ beforeAll(async()=>{
    ...(x.coordinatorSub?{coordinatorSub:x.coordinatorSub}:{}),...(x.lanes?{lanes:x.lanes}:{})}
  }))});
  for(const x of actors)await db.query('CREATE ONLY $row CONTENT $grant;',{row:coordinationRecord('grant',x.sub),grant:{subject:x.sub,enabled:true,projects:x.projects,tasks:[],roles:['engineering','qa'],codeProjects:[]}});
+ for(const user of [c1,c2,c3])await coordinationSeat(db,user,{action:'open',scope:user.scope,projects:user.projects,coordinatorId:'caller-fixture',requestKey:'first-seat'});
  second=new Surreal();await second.connect(url);await second.signin({username:'root',password:rootPass});
  await second.use({namespace:NS,database:'main'});
 },90000);
@@ -65,9 +67,9 @@ afterAll(async()=>{
 });
 
 const key=()=>crypto.randomUUID();
-const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,args) as Promise<any>;
+const call=(who:DualActor,tool:string,args:Record<string,unknown>,connection=db)=>dualCall(connection,who,tool,who.identity==='coordinator'?{coordinatorId:'caller-fixture',...args}:args) as Promise<any>;
 const open=async(who:DualActor, project:string, title:string)=>{
- const result=await ownerOpen(db,{coordinatorSub:who.sub,project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
+ const result=await ownerOpen(db,{coordinatorSub:who.sub,coordinatorId:'caller-fixture',project,title,message:'合成老板要求：'+title,requestKey:key()},'fixture-owner') as any;
  expect(result.state).toBe('open');expect(result.version).toBe(1);return result;
 };
 const command=(who:DualActor,taskId:string,version:number,action:string,message:string,extra:Record<string,unknown>={})=>
@@ -275,11 +277,12 @@ run('多场景执行者只认领当前场景；owner open 与定向派工均写�
    p.sub===c3.sub?{...p,cloudAgent:{...p.cloudAgent,scope:'product.ops'}}:p);
  try{
    await set(expanded);
+   await coordinationSeat(db,altCoord,{action:'open',scope:altCoord.scope,projects:altCoord.projects,coordinatorId:'alternate-fixture',requestKey:'second-scene'});
    const beforeOpen=Number((await grant(c3.sub))?.dualFence??0);
-   const t=await ownerOpen(db,{coordinatorSub:c3.sub,project:'beta',scope:'product.ops',title:'multi scene',message:'isolated scene',requestKey:key()},'fixture-owner') as any;
+   const t=await ownerOpen(db,{coordinatorSub:c3.sub,coordinatorId:'alternate-fixture',project:'beta',scope:'product.ops',title:'multi scene',message:'isolated scene',requestKey:key()},'fixture-owner') as any;
    expect((await grant(c3.sub))?.dualFence).toBe(beforeOpen+1);
    const beforeTarget=Number((await grant(g.sub))?.dualFence??0);
-   await command(altCoord,t.taskId,t.version,'dispatch','fixture-only alt scene',{executorSub:g.sub,lane:'blue'});
+   await command(altCoord,t.taskId,t.version,'dispatch','fixture-only alt scene',{coordinatorId:'alternate-fixture',executorSub:g.sub,lane:'blue'});
    expect((await grant(g.sub))?.dualFence).toBe(beforeTarget+1);
    expect((await call(g,'work_next',{claim:true,project:'beta'})).status).toBe('idle');
    const lease=await claim(altExec,t.taskId);
@@ -298,7 +301,7 @@ run('多场景执行者只认领当前场景；owner open 与定向派工均写�
    expect((await renewDualLease(second,altExec))?.leaseId).toBe(lease.leaseId);
    expect((await second.select<any>(ref))!.lease.expiresAt).toBeGreaterThan(original+7100);
    const final=await submit(altExec,lease,'authorized fixture report');
-   await command(altCoord,t.taskId,final.version,'accept','fixture acceptance',{reportId:final.reportId});
+   await command(altCoord,t.taskId,final.version,'accept','fixture acceptance',{coordinatorId:'alternate-fixture',reportId:final.reportId});
    await set(expanded.map(p=>p.sub===g.sub?{...p,cloudAgent:{...p.cloudAgent,lanes:['red']}}:p));
    expect(JSON.stringify(await next(altExec,false))).not.toContain('fixture acceptance');
  }finally{await set(saved);}

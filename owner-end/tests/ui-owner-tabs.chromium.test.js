@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { jwtVerify, SignJWT } from 'jose';
+import { chromiumFixture, checkPlaybookBrowser } from './fixtures/playbook-chromium.js';
 
 const live = process.env.SCK_UI_CHROMIUM === '1' ||
   (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux');
@@ -14,12 +15,13 @@ window.addEventListener('securitypolicyviolation', e=>window.__cspViolations.pus
 const check=()=>{if([...document.querySelectorAll("button")].some(x=>x.textContent.includes("用 ma_hono 账号登录")))window.__loginSeen=true};
 new MutationObserver(records=>{check();for(const r of records)for(const n of r.addedNodes)if(n.textContent?.includes("用 ma_hono 账号登录"))window.__loginSeen=true}).observe(document.documentElement,{childList:true,subtree:true,characterData:true});`;
 
-(live ? test : test.skip)('真实 Chromium：冷 PKCE 回跳、关旧标签后持久会话直达、双标签无 WebLocks 静默旋转、全标签退出', async () => {
+(live ? test : test.skip)('真实 Chromium：冷 PKCE 回跳、关旧标签后持久会话直达、双标签无 WebLocks 静默旋转、全标签退出；3A 规范保存/刷新/CAS/恢复、席位过滤详情与日报截图', async () => {
   const driver = Bun.which('chromedriver');
   if (!driver) throw Error('此验收需要 GitHub Linux 镜像中的 chromedriver');
   const build = Bun.spawn([process.execPath, '--no-env-file', 'scripts/build-ui.ts'], { cwd:root, stdout:'ignore', stderr:'inherit' });
   expect(await build.exited).toBe(0);
   const reportId='report-e2e-2026', taskId='task-e2e-2026', secret=randomBytes(32);
+  const projectFixture=chromiumFixture(reportId,taskId);
   let origin, authorizations=0, exchanges=0, meChecks=0, refreshes=0;
   const challenges=new Map(), projected=[];
   const ok=result=>Response.json({ok:true,result});
@@ -56,12 +58,7 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
       try{ await jwtVerify(access,secret,{algorithms:['HS256'],issuer:origin,audience:'fixture-owner'}); }catch{return new Response('unauthorized',{status:401});}
       if(p==='/api/me'){meChecks++;return ok(me);}
       const {command,input}=await req.json();projected.push([command,input]);
-      if(command==='mcp.daily_report.list'&&input.action==='get'&&input.reportId===reportId)
-        return ok({report:{reportId,date:'2026-12-30',title:'隔离日报详情',reportMarkdown:'合成正文独有标记',taskIds:[],version:2,taskCount:0,coordinatorSub:'coord-fixture'},revisions:[]});
-      if(command==='mcp.coordination.list'&&input.taskId===taskId)
-        return ok({tasks:[{taskId,title:'隔离协调任务',state:'done',project:'fixture',coordinatorSub:'coord-fixture',version:3}]});
-      if(command==='mcp.coordination.audit'&&input.taskId===taskId)return ok({events:[]});
-      return new Response('unknown fixture projection',{status:404});
+      return projectFixture(command,input);
     }
     if(p==='/fixture/probe.js')return new Response(probeJs,{headers:{'Content-Type':'application/javascript'}});
     if(p==='/fixture/blank')return new Response('<!doctype html><title>fixture</title>',{headers:{'Content-Type':'text/html'}});
@@ -92,7 +89,7 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
   }
   try{
     await waitFor(async()=>{try{return(await fetch(base+'/status')).ok;}catch{return false;}},'driver startup');
-    const cap=await wd('POST','/session',{capabilities:{alwaysMatch:{browserName:'chrome','goog:chromeOptions':{args:['--headless=new','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking','--window-size=1280,900']}}}});
+    const cap=await wd('POST','/session',{capabilities:{alwaysMatch:{browserName:'chrome','goog:chromeOptions':{...(process.env.SCK_UI_CHROME_BINARY&&process.env.GITHUB_ACTIONS!=='true'?{binary:process.env.SCK_UI_CHROME_BINARY}:{}),args:['--headless=new','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--window-size=1400,1050']}}}});
     sid='/session/'+cap.sessionId;
     const script=s=>wd('POST',sid+'/execute/sync',{script:s,args:[]});
     const nav=url=>wd('POST',sid+'/url',{url});
@@ -125,6 +122,8 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
     expect(await script('return window.__loginSeen')).toBe(false);
     expect(await script('return window.__cspViolations')).toEqual([]);
     expect([authorizations,exchanges,meChecks]).toEqual([1,1,0]);
+    expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
+    await checkPlaybookBrowser({expect,wd,sid,waitFor,script,nav,origin,untilText,reportId,taskId,projected});
     // Expired local access metadata must renew silently, without the login card.
     // Create two independent tabs, disable WebLocks in those tabs before app
     // boot, and overlap refresh requests. The fixture delays rotation 900ms,
@@ -153,7 +152,6 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
     expect(await script('return window.__cspViolations')).toEqual([]);
     }
     expect([authorizations,exchanges,meChecks,refreshes]).toEqual([1,1,0,1]);
-    expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
     await script('document.querySelector("button.signout").click()');
     for(const handle of expireTabs){
       await wd('POST',sid+'/window',{handle});await untilText('用 ma_hono 账号登录');

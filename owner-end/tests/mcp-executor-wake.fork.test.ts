@@ -54,7 +54,7 @@ const consumer=(runnerId:string)=>new OpsJobRunner({db,runner:runnerId,runnerOnl
 async function begin(){
   await savePrincipals();
   const open=await ownerOpen(db,{project,coordinatorSub:coord,title:'绑定作业隔离测试',message:'仅在公司fork测试',requestKey:key()},'fixture-owner') as any;
-  const args={taskId:open.taskId,expectedVersion:open.version,action:'dispatch',executorSub:exec,message:'fixture-confidential-instruction-never-in-ops-job',requestKey:key()};
+  const args={coordinatorId:open.coordinatorId,taskId:open.taskId,expectedVersion:open.version,action:'dispatch',executorSub:exec,message:'fixture-confidential-instruction-never-in-ops-job',requestKey:key()};
   const runner=createMcpJobRunners({db:connect}).executorWake;
   const reply=dualCall(db,actor,'coordination_dispatch',args,undefined,runner).catch((err:unknown)=>{
     if((err as {code?:string}).code==='forbidden')return {denied:true,wake:undefined};throw err;});
