@@ -23,7 +23,7 @@ export const isEventMethod=(method:unknown)=>typeof method==='string'&&method.st
 const codes={
   invalid:-32602,not_found:-32023,forbidden:-32024,resource_exhausted:-32025,unsupported:-32026,callback:-32027,unavailable:-32603,
 } as const;
-function safeError(error:unknown,profile:EventProfile){
+function safeError(error:unknown,profile:EventProfile):{code:number;message:string;data?:Obj}{
   if(!(error instanceof EventError))return {code:-32603,message:'InternalError'};
   const kind=error.kind;
   // WG sketch revisions used -32011..-32015 before SEP-3415 allocates

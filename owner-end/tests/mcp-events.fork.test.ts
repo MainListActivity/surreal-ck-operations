@@ -346,7 +346,7 @@ run('static wakeChannel owner-configured, same real queue via VPS-only runner no
  expect(q.wake).toMatchObject({attempted:true,channelKind:'webhook',status:'sent'});
  const rec:any=await db.select(new RecordId('company_meta','dual:wake:'+recorded[0].wakeId));
  expect(rec.runnerClaim).toBe('cloud:webhook');
- expect(await routedWakeRunner(db,{subject:c,projects:[project],roles:['engineering'],expiresAt:String(rec.expiresAt),sessionId:c+'-session',tenantId:tenant,scope,executorSub:sx,taskId:t.taskId,version:q.version,wakeKind:'webhook',wakeId:recorded[0].wakeId})).toBeUndefined();
+ expect(await routedWakeRunner(db,{subject:c,projects:[project],project,roles:['engineering'],expiresAt:String(rec.expiresAt),sessionId:c+'-session',tenantId:tenant,scope,executorSub:sx,taskId:t.taskId,version:q.version,wakeKind:'webhook',wakeId:recorded[0].wakeId})).toBeUndefined();
  const [jobs]=await db.query<[any[]]>("SELECT * FROM ops_job WHERE command=$cmd;",{cmd:MCP_EXECUTOR_WAKE_JOB});expect(jobs).toHaveLength(0);
  expect(await successCall(c,'coordination_dispatch',a)).toEqual(q);expect(recorded).toHaveLength(1);
  }finally{deps.executorWake=original;}
