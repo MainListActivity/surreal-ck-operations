@@ -1,0 +1,41 @@
+name: 3A readable Chinese browser evidence
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  chromium-cjk:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'proof/d719c765-cjk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and verify Chinese glyph coverage in runner only
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          fc-cache -f
+          fc-list :lang=zh-cn family | grep -F 'Noto Sans CJK' | head -5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - run: pnpm install --frozen-lockfile && pnpm --dir owner-end install --frozen-lockfile
+      - name: Test same shipped UI with a real Chromium and verify actual CJK fonts
+        working-directory: owner-end
+        env:
+          SCK_3A_SEAL: '1'
+          SCK_REQUIRE_CJK: '1'
+        run: bun test tests/ui-owner-tabs.chromium.test.js
+      - name: Publish only synthetic, one-time-recipient ciphertext
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3a-readable-sealed
+          path: ${{ runner.temp }}/sck-d719c765-sealed/stage3a-proof.enc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

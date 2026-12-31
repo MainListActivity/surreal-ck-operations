@@ -108,6 +108,17 @@ export async function checkPlaybookBrowser({expect,wd,sid,waitFor,script,nav,ori
       return text.includes(arguments[1])&&!/(?:https?:\\/\\/|wss?:\\/\\/|bearer\\s+|eyJ[A-Za-z0-9_-]+\\.|access_token=|X-Amz-|BEGIN [A-Z ]*PRIVATE KEY)/i.test(text);`,
       args:[selector,marker,origin]});
     expect(verdict).toBe(true);
+    if(process.env.SCK_REQUIRE_CJK==='1'){
+      const cdp=(cmd,params={})=>wd('POST',sid+'/goog/cdp/execute',{cmd,params});
+      await cdp('DOM.enable');await cdp('CSS.enable');await cdp('DOM.getDocument');
+      const expression="(()=>{const root=document.querySelector("+JSON.stringify(selector)+");return [root,...root.querySelectorAll('*')].find(e=>e.getClientRects().length>0&&[...e.childNodes].some(n=>n.nodeType===3&&/[\u4e00-\u9fff]/u.test(n.textContent)));})()";
+      const {result}=await cdp('Runtime.evaluate',{expression});
+      const {nodeId}=await cdp('DOM.requestNode',{objectId:result.objectId});
+      const {fonts}=await cdp('CSS.getPlatformFontsForNode',{nodeId});
+      expect(fonts.some(f=>/Noto.*CJK|Noto Sans SC|Source Han/i.test(f.familyName)&&f.glyphCount>0)).toBe(true);
+      console.info('CJK platform font proof | '+name+' | '+fonts.filter(f=>f.glyphCount>0).map(f=>f.familyName+':'+f.glyphCount).join(','));
+      await cdp('Runtime.releaseObject',{objectId:result.objectId});
+    }
     const png=Buffer.from(await wd('GET',sid+'/element/'+await element(selector)+'/screenshot'),'base64');
     expect(png.subarray(0,8).toString('hex')).toBe('89504e470d0a1a0a');
     expect(png.length).toBeGreaterThan(1000);expect(png.length).toBeLessThanOrEqual(2*1024*1024);
