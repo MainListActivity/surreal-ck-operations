@@ -26,7 +26,8 @@ function executable(): string | undefined {
   const installed = join(homedir(), '.local/bin/ego-browser');
   try { accessSync(installed, constants.X_OK); return installed; } catch { return 'ego-browser'; }
 }
-type RecordLine = { owned?: number; status?: string; reason?: string; finished?: boolean };
+// A claim may transfer the browser's state before its IPC response reaches the CLI.
+type RecordLine = { intent?: number; initialOwner?: 'user'|'agent'; owned?: number; status?: string; reason?: string; finished?: boolean };
 function run(program: string, script: string, marker: string, timeout: number): Promise<RecordLine[]> {
   // Ego prints its own tab titles, notices and sometimes stack traces. Never log or return
   // the streams, even on failure; only our nonce-prefixed structured receipts leave here.
@@ -43,8 +44,8 @@ function run(program: string, script: string, marker: string, timeout: number): 
         try {
           const r = JSON.parse(line.slice(marker.length));
           if (r && typeof r === 'object') {
-            // An early "owned" receipt can still require cleanup on an abnormal exit.
-            if (!err || Number.isSafeInteger(r.owned)) lines.push(r);
+            // A pre-claim intent and an early owned receipt survive an abnormal exit.
+            if (!err || Number.isSafeInteger(r.intent) || Number.isSafeInteger(r.owned)) lines.push(r);
           }
         } catch { /* malformed receipt is not success */ }
       }
@@ -71,6 +72,9 @@ async function deliver() {
   if(!initial || !Number.isSafeInteger(initial.id)) return {status:'space_not_found'};
   if(!['user','agent'].includes(initial.ownership)) return {status:'busy_user_control'};
   if(Date.now()>=cfg.deadline) return {status:'failed',reason:'expired'};
+  // Mark only a uniquely identified configured space *before* an IPC call that may
+  // transfer ownership and then time out/lose its acknowledgement.
+  emit({intent:initial.id,initialOwner:initial.ownership});
   const task=initial.ownership==='user'?await claimTaskSpace(name):await useTaskSpace(name);
   if(task.spaceId!==initial.id || task.ownership!=='agent') return {status:'busy_user_control'};
   acquired=true; emit({owned:initial.id});
@@ -147,13 +151,21 @@ async function deliver() {
 try{emit(await deliver());}catch {emit({status:acquired?'failed':'bridge_unavailable',reason:issued?'delivery_unconfirmed':'runner_unavailable'});}
 `;
 }
-function release(name: string,id: number, marker: string) {
-  return common(name, marker) + `
+function release(c: EgoChannel,id: number, initialOwner: 'user'|'agent', acquired: boolean, marker: string) {
+  return common(c.spaceName, marker) + `
+const definitelyAcquired=${JSON.stringify(acquired)}, previouslyUser=${JSON.stringify(initialOwner==='user')};
+const cfg=${JSON.stringify({prefix:c.urlPrefix,title:c.tabTitleIncludes})};
+const fits=t=>{try{const u=new URL(t.url), base=new URL(cfg.prefix);
+ return typeof t.title==='string'&&t.title.includes(cfg.title)&&u.protocol==='https:'&&!u.username&&!u.password&&u.origin===base.origin&&u.href.startsWith(base.href);
+}catch{return false;} };
 try {
   const s=await entry();
   if(s?.id!==${id}) emit({finished:false});
   else if(s.ownership==='user'||s.ownership==='agentDelegatedToUser') emit({finished:true});
   else if(s.ownership!=='agent') emit({finished:false});
+  // Without an ACK, a previously agent-owned Space could still be another actor's
+  // unchanged space. Do not infer our control from that owner value alone.
+  else if(!definitelyAcquired&&!previouslyUser) emit({finished:false});
   else {
     const task=await useTaskSpace(name);
     if(task.spaceId!==s.id||task.ownership!=='agent') emit({finished:false});
@@ -162,11 +174,19 @@ try {
       // explicitly agent-created, pre-existing Pages as well. In a user-only Space keep=[].
       const tabs=await task.tabs();
       const other=tabs.filter(t=>t.openedBy!=='unknown'&&t.openedBy!=='user');
-      if(other.some(t=>typeof t.label!=='string'||!/^p[0-9]+$/.test(t.label)))emit({finished:false});
+      // A dropped user->agent claim ACK is reconcilable only if the original binding
+      // still points at its unique expected tab and every tab remains user-owned.
+      // A changed/missing/unknown space is reported for manual release, not taken over.
+      if(!definitelyAcquired&&(other.length||tabs.filter(fits).length!==1))emit({finished:false});
+      else if(other.some(t=>typeof t.label!=='string'||!/^p[0-9]+$/.test(t.label)))emit({finished:false});
       else {
-        const keep=other.map(t=>t.label);
-        if(keep.length) await task.finish({keep}); else await task.finish({keep:[]});
-        emit({finished:true});
+        const current=await entry();
+        if(current?.id!==s.id||current.ownership!=='agent'||task.ownership!=='agent')emit({finished:false});
+        else {
+          const keep=other.map(t=>t.label);
+          if(keep.length) await task.finish({keep}); else await task.finish({keep:[]});
+          emit({finished:true});
+        }
       }
     }
   }
@@ -186,17 +206,21 @@ export async function sendEgoExecutorWake(c: EgoChannel, w: Wake): Promise<Execu
   if(!Number.isFinite(deadline)||deadline-now<500)return outcome('failed','expired');
   activeSpaces.add(c.spaceName);
   const nonce=randomUUID(), marker='SCK_WAKE_'+nonce+' ';
-  let result=outcome('bridge_unavailable','runner_unavailable'), owned: number|undefined;
+  let result=outcome('bridge_unavailable','runner_unavailable'), intent: number|undefined, initialOwner: 'user'|'agent'|undefined, acquired=false;
   try {
     const lines=await run(bin,delivery(c,w,deadline,marker,nonce),marker,Math.max(1,deadline-Date.now()));
     for(const line of lines){
-      if(typeof line.owned==='number'&&Number.isSafeInteger(line.owned)&&line.owned>=0) {owned=line.owned;result=outcome('failed','delivery_unconfirmed');}
+      if(typeof line.intent==='number'&&Number.isSafeInteger(line.intent)&&line.intent>=0 &&
+         (line.initialOwner==='user'||line.initialOwner==='agent')) {
+        intent=line.intent;initialOwner=line.initialOwner;result=outcome('failed','delivery_unconfirmed');
+      }
+      if(intent!==undefined&&line.owned===intent) {acquired=true;result=outcome('failed','delivery_unconfirmed');}
       if(statuses.includes(line.status as Status))result=outcome(line.status as Status,line.reason);
     }
   } catch { /* failure is already safe and non-retrying */ }
   finally {
     try {
-      if(owned!==undefined&&!(await run(bin,release(c.spaceName,owned,marker),marker,3000)).some(r=>r.finished===true))
+      if(intent!==undefined&&initialOwner!==undefined&&!(await run(bin,release(c,intent,initialOwner,acquired,marker),marker,3000)).some(r=>r.finished===true))
         result=outcome('failed','release_unconfirmed');
     } catch {result=outcome('failed','release_unconfirmed');}
     activeSpaces.delete(c.spaceName);

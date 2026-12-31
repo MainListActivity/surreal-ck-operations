@@ -16,14 +16,14 @@ if(mode==='unavailable') {console.error('OS-DENIED private-fixture-only');proces
 const pathState=path.join(dir,'owned'), name='test space', title='Company test chat', url='https://chat.example.org/c/fixture';
 const getOwner=()=>fs.existsSync(pathState)?fs.readFileSync(pathState,'utf8'):(mode==='takeover'?'agentDelegatedToUser':mode==='already-agent'?'agent':'user');
 const own=s=>fs.writeFileSync(pathState,s);
-const getSpace=()=>({id:77,name,ownership:getOwner()});
+const getSpace=()=>({id:mode==='claim-changed-id'&&getOwner()==='agent'?78:77,name,ownership:getOwner()});
 const list=async()=>mode==='no-space'?[]:mode==='ambiguous'?[getSpace(),{...getSpace(),id:78}]:[getSpace()];
 const elm=(tag)=>({tagName:tag,isContentEditable:tag==='DIV',value:'',textContent:'',attrs:{},
  getClientRects:()=>[1],getAttribute(k){return this.attrs[k];},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}});
 const editor=elm('DIV'), send=elm('BUTTON'), stop=elm('BUTTON');
 editor.textContent=mode==='draft'?'unsent user draft':'';
 send.disabled=mode==='disabled';
-const getURL=()=>mode==='wrong-origin'?'https://chat.example.org.other.example/c/fixture':url;
+const getURL=()=>mode==='wrong-origin'||mode==='claim-ambiguous-tab'?'https://chat.example.org.other.example/c/fixture':url;
 const location=new URL(getURL());
 const document={title,querySelector(s){if(s==='[data-sck-wake-edit="'+editor.getAttribute('data-sck-wake-edit')+'"]')return editor;return null;},querySelectorAll(s){
  if(s.startsWith('[data-testid="stop-button"]')) return mode==='generating'?[stop]:[];
@@ -55,7 +55,14 @@ const tabs=async()=>{if(mode==='hang'&&process.argv.length&&!fs.existsSync(path.
  return mode==='two-matches'?[tab,{...tab,label:'p2'}]:mode==='agent-tab'?[tab,{title:'other',url:'https://example.org/',label:'p2',openedBy:'agent'}]:[tab];};
 const task={spaceId:77,get ownership(){return getOwner();},tabs,
  finish:async({keep})=>{record('finish',keep);if(mode==='release-fail')throw Error('private-fixture-only');own('user');}};
-const claim=async n=>{record('claim',n);if(getOwner()!=='user')throw Error('reserved');own('agent');return task;};
+const claim=async n=>{
+ record('claim',n);if(getOwner()!=='user'||mode==='claim-denied')throw Error('reserved');
+ own('agent');
+ if(mode==='claim-hang')await new Promise(r=>setTimeout(r,60000));
+ if(mode==='claim-handoff')own('agentDelegatedToUser');
+ if(mode==='claim-handoff'||mode==='dropped-claim'||mode==='claim-changed-id'||mode==='claim-ambiguous-tab')throw Error('ACK lost');
+ return task;
+};
 const use=async n=>{record('use',n);if(getOwner()!=='agent')throw Error('reserved');return task;};
 (async()=>{
  let src='';for await(const ch of process.stdin)src+=ch;
@@ -122,6 +129,22 @@ describe('owner-bound Ego fixed wake – local synthetic CLI only',()=>{
     mode(m);const r=await sendEgoExecutorWake(channel,work);expect(r.status).toBe('failed');expect(r.reason).toBe(reason);
     expect(trace().filter(t=>t[0]==='click').length).toBe(1);
     expect(JSON.stringify(r)).not.toContain('private-fixture-only');expect(trace().at(-1)).toEqual(['finish',[]]);
+  });
+  test('claim succeeds remotely but lost ACK still reconciles exact dedicated Space',async()=>{
+    mode('dropped-claim');const r=await sendEgoExecutorWake(channel,work);
+    expect(r.status).not.toBe('sent');expect(readFileSync(join(dir,'owned'),'utf8')).toBe('user');
+    expect(trace()).toEqual([['cli','nodejs'],['claim',channel.spaceName],['cli','nodejs'],['use',channel.spaceName],['finish',[]]]);
+  });
+  test('claim succeeds remotely and hangs before response; separate release on hard deadline',async()=>{
+    mode('claim-hang');const r=await sendEgoExecutorWake(channel,{...work,expiresAt:new Date(Date.now()+950).toISOString()});
+    expect(r.status).not.toBe('sent');expect(readFileSync(join(dir,'owned'),'utf8')).toBe('user');
+    expect(trace().at(-1)).toEqual(['finish',[]]);
+  });
+  test.each(['claim-denied','claim-handoff','claim-changed-id','claim-ambiguous-tab'])('%s: uncertain claim does not close or reclaim unrelated/user-controlled tabs',async m=>{
+    mode(m);const r=await sendEgoExecutorWake(channel,work);expect(r.status).not.toBe('sent');
+    expect(trace().filter(t=>t[0]==='cli')).toHaveLength(2);expect(trace().some(t=>t[0]==='finish'||t[0]==='fill')).toBe(false);
+    if(m==='claim-changed-id'||m==='claim-ambiguous-tab')expect(r.reason).toBe('release_unconfirmed');
+    if(m==='claim-denied'||m==='claim-handoff')expect(r.reason).not.toBe('release_unconfirmed');
   });
   test('deadline kills an unresponsive delivery CLI but still runs a bounded second release',async()=>{
     mode('hang');const r=await sendEgoExecutorWake(channel,{...work,expiresAt:new Date(Date.now()+950).toISOString()});
