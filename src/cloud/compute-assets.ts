@@ -27,6 +27,7 @@ export interface PublicComputeAsset {
   online:boolean|null;
   status:'online'|'stale'|'unknown';
   lastHeartbeatAt?:string;lastObservedAt?:string;
+  release?:PublicNodeRelease;
   source?:'runner_heartbeat+node_release'|'runner_heartbeat'|'landscape_observation';
   capabilities:{controlledExec:'runtime-verification-required';registeredDiagnostics?:Record<string,{logServices:string[];logFiles:string[];directories:string[];repositories:string[];restartableServices:string[]}>};
 }
@@ -174,7 +175,47 @@ const validSeen=(value:unknown,now:number):number|undefined=>{
   if(!Number.isFinite(ms)||ms<0||ms>now+30000||ms>8640000000000000)return undefined;
   return ms;
 };
-type NodeRow={id:RecordId;platform?:string;seen_at?:number};
+export interface PublicNodeRelease {
+  version?:string;sha?:string;checkedAt?:string;lastStatus?:string;lastTarget?:string;lastAt?:string;lastError?:string;
+  updateState:'confirmed'|'pending'|'failed'|'unknown';
+}
+type ReleaseFields={version?:unknown;sha?:unknown;checked_at?:unknown;last_status?:unknown;last_target?:unknown;last_at?:unknown;last_error?:unknown};
+type NodeRow=ReleaseFields&{id:RecordId;platform?:string;seen_at?:number};
+const releaseVersion=(v:unknown)=>typeof v==='string'&&v===v.trim()&&/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v)?v:undefined;
+const knownUpdateStatus=new Set(['ok','refused','failed','rolled_back','rollback_failed','pending']);
+const failureStatus=new Set(['refused','failed','rolled_back','rollback_failed']);
+const releaseTime=(value:unknown,now:number):string|undefined=>{
+  if(typeof value!=='number'||value<=0)return undefined;
+  const ms=validSeen(value,now);return ms===undefined?undefined:new Date(ms).toISOString();
+};
+// last_error has historically contained process stderr with unlabeled paths, IPs, hostnames
+// and credentials. Project a bounded fact/reason, not arbitrary substrings of upstream text.
+function publicUpdateError(raw:unknown):string|undefined {
+  if(typeof raw!=='string'||!raw.trim())return undefined;
+  const incident=raw.slice(0,4096);
+  if(/(?:checksum|校验和|digest|sha256)/i.test(incident))return '更新校验失败（详情已脱敏）';
+  if(/(?:timed?\s*out|timeout|超时)/i.test(incident))return '更新器报告超时（详情已脱敏）';
+  if(/(?:permission|denied|unauthori[sz]ed|权限|授权)/i.test(incident))return '更新器报告权限问题（详情已脱敏）';
+  if(/(?:schema|清单|manifest)/i.test(incident))return '更新器报告清单或结构检查问题（详情已脱敏）';
+  if(/(?:rollback|回退|回滚)/i.test(incident))return '更新器报告回退问题（详情已脱敏）';
+  if(/(?:download|network|connection|网络|下载)/i.test(incident))return '更新器报告连接或下载问题（详情已脱敏）';
+  return '更新器报告错误（详情已脱敏）';
+}
+/** Only call after the installation row, registered runner, platform and heartbeat agree.
+ * checked_at alone is not a queued upgrade; it also advances on normal no-op checks. */
+export function publicNodeRelease(row:ReleaseFields,now:number):PublicNodeRelease {
+  const version=releaseVersion(row.version),lastTarget=releaseVersion(row.last_target);
+  const sha=typeof row.sha==='string'&&row.sha.length===40&&/^[0-9a-f]{40}$/.test(row.sha)?row.sha:undefined;
+  const lastStatus=typeof row.last_status==='string'&&knownUpdateStatus.has(row.last_status)?row.last_status:undefined;
+  const checkedAt=releaseTime(row.checked_at,now),lastAt=releaseTime(row.last_at,now),lastError=publicUpdateError(row.last_error);
+  const versionParts=version?.split('.').map(Number),targetParts=lastTarget?.split('.').map(Number);
+  const increasing=!!(versionParts&&targetParts&&targetParts.some((n,i)=>n>versionParts[i]!&&targetParts.slice(0,i).every((x,j)=>x===versionParts[j])));
+  const updateState:PublicNodeRelease['updateState']=lastAt&&lastStatus&&failureStatus.has(lastStatus)?'failed'
+    :lastAt&&lastStatus==='ok'&&version&&sha&&lastTarget===version?'confirmed'
+    :lastAt&&(lastStatus==='pending'||lastStatus==='ok'&&increasing)?'pending':'unknown';
+  return {updateState,...(version?{version}:{}),...(sha?{sha}:{}),...(checkedAt?{checkedAt}:{}),...(lastStatus?{lastStatus}:{}),
+    ...(lastTarget?{lastTarget}:{}),...(lastAt?{lastAt}:{}),...(lastError?{lastError}:{})};
+}
 type BeatRow={id:RecordId;runner?:string;at?:unknown};
 type RouteTelemetry={id:RecordId;runner?:string;node?:string;at?:unknown};
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -206,7 +247,7 @@ export async function listComputeAssets(db:Surreal,projects:readonly string[],sc
     const approvedRoutes=routes.filter(r=>typeof r.runner==='string'&&typeof r.node==='string'&&UUID.test(r.node)&&
       String(r.id.id)==='telemetry:'+r.runner&&local.some(a=>a.target.nodeId===r.runner));
     const records=[...new Set(approvedRoutes.map(r=>r.node!))].map(node=>new RecordId('node_release',node));
-    if(records.length)[nodeRows]=await db.query<[NodeRow[]]>('SELECT id,platform,seen_at FROM $nodes;',{nodes:records});
+    if(records.length)[nodeRows]=await db.query<[NodeRow[]]>('SELECT id,platform,seen_at,version,sha,checked_at,last_status,last_target,last_at,last_error FROM $nodes;',{nodes:records});
     routes=approvedRoutes;
   }catch{/* unconfirmed runner platform is unknown; do not invent */}
   try {
@@ -241,7 +282,8 @@ export async function listComputeAssets(db:Surreal,projects:readonly string[],sc
         Math.abs(routeSeen-seen)<=180000&&Math.abs(nodeSeen-seen)<=180000;
       return {...base,online:confirmed&&now-seen<=180000?true:null,
         status:now-seen>180000?'stale':confirmed?'online':'unknown',
-        source:confirmed?'runner_heartbeat+node_release':'runner_heartbeat',lastHeartbeatAt:new Date(seen).toISOString()};
+        source:confirmed?'runner_heartbeat+node_release':'runner_heartbeat',lastHeartbeatAt:new Date(seen).toISOString(),
+        ...(confirmed&&linked?{release:publicNodeRelease(linked,now)}:{})};
     }
     const row=obs.get(String(observationRecordId(a.hostId).id)),seen=row?.host===a.hostId&&row.source==='owner-cron'?validSeen(row.at,now):undefined;
     if(seen===undefined)return {...base,online:null,status:'unknown'};

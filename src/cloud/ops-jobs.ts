@@ -8,7 +8,7 @@ import { redactJson, redactText } from '../ops/redact.ts';
 import { redactDiagnosticLog } from './diagnostic-log-redaction.ts';
 import { retryAfterSessionRecovery, type SessionRecovery } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
-import { MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
+import { MCP_EXECUTOR_WAKE_JOB,parseMcpExecutorWakeJobInput,safeWakeResult,MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
 import { resolveComputeAsset } from './compute-assets.ts';
 import { cloudAssetNeedOf } from '../mcp-cloud-diagnose.ts';
 
@@ -324,6 +324,13 @@ export class OpsJobRunner {
    * 入队超过 HOLDER_WINDOW_MS 仍无人认领时，任何执行端都可认领，由 opsCall 以 no_lease 写回错误，不会一直停在 queued。
    */
   private async mayClaim(row: OpsJobRow): Promise<boolean> {
+    if(row.command===MCP_EXECUTOR_WAKE_JOB){
+      let job;try{job=parseMcpExecutorWakeJobInput(jobInput(row.input));}catch{return true;}
+      if(Date.parse(job.expiresAt)<=Date.now())return true;
+      const {routedWakeRunner}=await import('../mcp-executor-wake-exec.ts');
+      const expected=await routedWakeRunner(this.deps.db,job);
+      return expected===undefined||expected===this.deps.runner;
+    }
     if(row.command===MCP_CLOUD_ASSET_JOB){
       try{
         const job=parseMcpCloudAssetJobInput(jobInput(row.input));
@@ -356,13 +363,13 @@ export class OpsJobRunner {
       const command = typeof row.command === 'string' ? row.command : '';
       outcome = {
         state: 'done',
-        result: command === 'mcp.verify_auth.issue' ? storeMcpVerifyAuthResult(value) : command===MCP_CLOUD_ASSET_JOB?storeCloudAssetResult(value):storeResult(value),
+        result: command === 'mcp.verify_auth.issue' ? storeMcpVerifyAuthResult(value) : command===MCP_CLOUD_ASSET_JOB?storeCloudAssetResult(value):command===MCP_EXECUTOR_WAKE_JOB?JSON.stringify(safeWakeResult(value)):storeResult(value),
       };
     } catch (err) {
       const name=(err as {code?:unknown}|null)?.code;
       const safeCode=typeof name==='string'&&['invalid','forbidden','not_configured','upstream_error'].includes(name)?name:'upstream_error';
       const need=row.command===MCP_CLOUD_ASSET_JOB&&safeCode==='not_configured'?cloudAssetNeedOf(err):undefined;
-      outcome = { state: 'error', error: row.command===MCP_CLOUD_ASSET_JOB?`${safeCode}: asset_execution_refused${need?'\nneed: '+JSON.stringify(need):''}`:failure(err) };
+      outcome = { state: 'error', error: row.command===MCP_EXECUTOR_WAKE_JOB?safeCode+': wake_execution_refused':row.command===MCP_CLOUD_ASSET_JOB?`${safeCode}: asset_execution_refused${need?'\nneed: '+JSON.stringify(need):''}`:failure(err) };
     }
 
     // 写回按原条件重发：`WHERE state = 'running' AND runner = $runner` 保证幂等——
@@ -416,13 +423,13 @@ export class OpsJobRunner {
       return this.deps.opsCall({ actor, task, tool: command, args });
     }
     // MCP 绑定作业：无 task/租约；执行器内再次核验主体与 grant。
-    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run' || command === 'mcp.device_verify.run' || command===MCP_CLOUD_ASSET_JOB) {
+    if (command === 'mcp.verify_auth.issue' || command === 'mcp.cloud_diagnose.run' || command === 'mcp.device_verify.run' || command===MCP_CLOUD_ASSET_JOB || command===MCP_EXECUTOR_WAKE_JOB) {
       if (!this.deps.mcpBound) throw invalid('当前执行端未注入 MCP 绑定执行器');
       return this.deps.mcpBound({
         command,
         input: plainObject(input, 'input 必须是对象'),
         actor,
-        ...(command===MCP_CLOUD_ASSET_JOB?{jobId:idOf(row.id)}:{}),
+        ...(command===MCP_CLOUD_ASSET_JOB||command===MCP_EXECUTOR_WAKE_JOB?{jobId:idOf(row.id)}:{}),
       });
     }
     if (this.deps.runnerOnlyCommands.has(command)) {

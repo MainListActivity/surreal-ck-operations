@@ -8,11 +8,15 @@ import { CompanyError } from './core-errors.ts';
 import { coordinationRecord, type CoordinationGrant } from './coordination.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
+import { parseExecutorWakeChannel, executorWakeChannelView, type ExecutorWakeChannel } from './executor-wake-channel.ts';
+
 export type DualIdentity = 'coordinator' | 'executor';
 export interface DualIdentityFields {
   identity?: DualIdentity;
   coordinatorSub?: string;
   lanes?: string[];
+  /** Full owner-authored runner config, not safe to return directly. */
+  wakeChannel?: ExecutorWakeChannel;
 }
 export interface CloudAgentEnrollment extends DualIdentityFields {
   identityKey: string;
@@ -25,6 +29,8 @@ export interface CloudAgentEnrollment extends DualIdentityFields {
 
 export function parseDualIdentityFields(input: Record<string, unknown>): DualIdentityFields {
   const {identity,coordinatorSub,lanes} = input;
+  const supplied=Object.prototype.hasOwnProperty.call(input,'wakeChannel');
+  if(supplied&&identity!=='executor')throw new CompanyError('invalid','仅执行者可配置唤醒渠道');
   if (identity === undefined) {
     if (coordinatorSub !== undefined || lanes !== undefined) throw new CompanyError('invalid','专属协调者及泳道仅适用于执行者');
     return {};
@@ -36,7 +42,7 @@ export function parseDualIdentityFields(input: Record<string, unknown>): DualIde
     throw new CompanyError('invalid','coordinatorSub 无效');
   if (lanes !== undefined && (!Array.isArray(lanes) || lanes.length > 100 || lanes.some(x => typeof x !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(x))))
     throw new CompanyError('invalid','lanes 无效');
-  return {identity,...(typeof coordinatorSub==='string'?{coordinatorSub}:{}),...(Array.isArray(lanes)?{lanes:[...new Set(lanes as string[])].sort()}: {})};
+  return {identity,...(supplied?{wakeChannel:parseExecutorWakeChannel(input.wakeChannel)}:{}),...(typeof coordinatorSub==='string'?{coordinatorSub}:{}),...(Array.isArray(lanes)?{lanes:[...new Set(lanes as string[])].sort()}: {})};
 }
 export interface McpPrincipal {
   sub: string;
@@ -45,6 +51,13 @@ export interface McpPrincipal {
   enabled: boolean;
   updated_at?: string;
   cloudAgent?: CloudAgentEnrollment;
+}
+
+/** Safe owner / management display; never expose a webhook URL or secret alias from the directory. */
+export function displayMcpPrincipal(principal:McpPrincipal) {
+  if(principal.cloudAgent?.identity!=='executor')return principal;
+  const a=principal.cloudAgent;
+  return {...principal,cloudAgent:{...a,wakeChannel:executorWakeChannelView(a.wakeChannel)}};
 }
 
 export const MCP_PRINCIPALS_RECORD = new RecordId('company_meta', 'mcp_principals');

@@ -102,6 +102,11 @@
 
 云 Agent 动态授权：老板的 `mcp.agent.update` 支持 `action: "inspect"` 读取当前 revision，或 `requestKey`（同一操作者幂等）与 `expectedRevision` 更新；身份键和 sub 二选一。执行者可以设置 `defaultScope` 与 `allowedScopes`，兼容单场景 `scope`；协调者只允许单场景。代码项目仍须包含于项目集合且具有工程、QA 岗位；在 product.ops 请求中不授予代码权限。现有 OAuth 会话下一次请求重读授权；原令牌未包含新场景时按正常 OAuth 重新授权，不会隐式补发权限。
 
+**仅老板可以配置执行者唤醒渠道**（云端 `/api/cmd` 和本机 `sck owner` 相同）。`mcp.agent.onboard` 和 `mcp.agent.update` 接受可选 `wakeChannel`。缺省保持现状；新账号默认 `{"kind":"pull_only"}`；显式 `null` 则回到仅主动领单。只支持 `identity:"executor"`；协调者即使有 `executorDelegation` 也不能代为设置或清除。使用 `mcp.agent.update(action:"inspect")` 或符合权限的 `executor_manage(action:"inspect")` 检查脱敏配置。
+
+- `webhook`：老板指定 `url`（公网 HTTPS）及可选 `authHeaderSecretRef`（最多 64 位大写字母、数字或下划线的专用别名，首字符大写；实际授权值仅由执行端从专用配置解析）。看单、回执及审计仅显示 `{kind:"webhook",configured:true,host}`；不显示路径、查询、别名、授权值。不要把人员身份、密码或登录链接放在 URL 中。
+- `runner_web_bridge`：老板指定已登记的 `runnerId`（例 `native:mac-native`）、固定 `adapter:"ego_browser"`、明确归属的 `spaceName`、`tabTitleIncludes` 与公网 HTTPS `urlPrefix`。空间名/标签匹配词应短而明确，不得包含隐私或凭据。地址前缀不允许查询、片段或内网；不得指向真实人员的标签。仅使用预先授权的测试空间。
+
 老板可通过 `mcp.agent.update` 为协调者显式设置（或设为 null 撤销）`executorDelegation: {"scenes":{"product.iterate":{"projects":["iteration_verify"],"roles":["engineering","qa"],"codeProjects":["iteration_verify"],"lanes":[]}}}`。该管理上限独立于协调者自己执行/派工权限；仅经老板批准的每个场景和项目生效。协调者唯一新增 MCP 工具 `executor_manage` 支持 inspect/onboard/update，只能管理专属于自己的执行者，不可脱绑、接管公共池/他人的执行者、自改或改协调者及老板。缺上限隐藏并拒绝；已有执行者授权超出新上限时需老板确认调整。签发的短效登录链接仅本次响应，幂等重放不重发。老板可用 `mcp.agent.audit` 查看按身份键或 sub 分页的安全不可变快照与拒绝结果。已对外签发的短效 GitHub/R2 凭据按自身 TTL 过期，不能声称公司库权限更新能撤回已下载数据。
 
 

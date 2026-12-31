@@ -1,6 +1,6 @@
 /** The real HTTP MCP SDK entrypoint with fresh company fork and synthetic enrolled principals. */
 import { afterAll,beforeAll,expect,test } from 'bun:test';
-import { mkdtempSync,rmSync } from 'node:fs';
+import { mkdtempSync,rmSync,writeFileSync } from 'node:fs';
 import { homedir,tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RecordId,Surreal } from 'surrealdb';
@@ -55,7 +55,7 @@ afterAll(async()=>{
  await company?.close().catch(()=>undefined);proc?.kill();await proc?.exited;
  if(dir)rmSync(dir,{recursive:true,force:true});
 });
-async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid'){
+async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid',overrides:Partial<McpDeps>={}){
  const auth=await signToken(key,{sub:subject,ac:'agent',scope,identity:'untrusted',sessionId:'untrusted-session'}, {audience:origin+'/api/mcp'});
  sessions.set(auth,sessionId);
  const introspect=async(input:RequestInfo|URL,init?:RequestInit)=>{
@@ -63,12 +63,12 @@ async function rpc(subject:string,method:string,params:unknown,sessionId=subject
   const sid=sessions.get(String(raw.get('token')));
   return Response.json(sid?{active:true,session_id:sid}:{active:false});
  };
- const deps:McpDeps={cfg,reportStore,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch};
+ const deps:McpDeps={cfg,reportStore,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch,...overrides};
  const response=await handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),deps);
  return {status:response.status,body:await response.json() as any};
 }
-async function call(subject:string,name:string,args:unknown){
- const r=await rpc(subject,'tools/call',{name,arguments:args});
+async function call(subject:string,name:string,args:unknown,overrides:Partial<McpDeps>={}){
+ const r=await rpc(subject,'tools/call',{name,arguments:args},undefined,overrides);
  expect(r.status).toBe(200);
  return r.body;
 }
@@ -136,11 +136,16 @@ run('HTTP MCP report upload metadata, HEAD, signed report lookup and owner plain
  const renewed=(await company.db.select<any>(leaseRef))!;
  expect(renewed.lease.id).toBe(claim.leaseId);expect(renewed.lease.expiresAt).toBeGreaterThan(shortExpiry+7000);
  expect(renewed.version).toBe(claim.version);
+ const activityRef=new RecordId('company_meta','dual:activity:'+task.taskId);
+ const beforeSubmit=(await company.db.select<any>(activityRef))!;
+ expect(beforeSubmit.recentActivity.map((r:any)=>r.tool)).toEqual(['work_next','report_assets_prepare']);
+ expect(JSON.stringify(beforeSubmit.recentActivity)).not.toContain(marker);
  expect(assets).toHaveLength(1);expect(assets[0].uploadUrl).toContain(marker);
  const id=assets[0].assetId,key='reports/v1/'+task.taskId+'/'+id;
  const submit={taskId:task.taskId,leaseId:claim.leaseId,requestKey:keyOf(),reportMarkdown:'![合成截图](asset://'+id+')',assetIds:[id],localHint:{hostId:'fixture',path:'/tmp/report.png'}};
  denied(await call(executor,'task_submit',submit));objects.set(key,file);
  const report=ok(await call(executor,'task_submit',submit));expect(report.state).toBe('awaiting_reply');
+ expect((await company.db.select<any>(activityRef))!.recentActivity.map((r:any)=>r.tool)).toEqual(['work_next','report_assets_prepare','task_submit']);
  const rendered=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
  expect(rendered.events.find((event:any)=>event.action==='report').reportMarkdown).toContain(marker);
  expect(rendered.events.find((event:any)=>event.action==='report').assets[0].localHint.path).toBe('/tmp/report.png');
@@ -302,4 +307,110 @@ run('HTTP双身份7200秒续租、自然节点历史、拒绝/失权/过期不�
  expect(coordinatorTools).toContain('daily_report');expect(executorTools).not.toContain('daily_report');
  const deniedDaily=await call(executor,'daily_report',{action:'collect',date:'2026-12-30'});
  expect(deniedDaily.result.structuredContent.error.code).toBe('forbidden');
+},90000);
+
+run('阶段3B HTTP 真库：九种现有工具按成功归属；文档仍拒绝；跨项目、跨代、空轮询、终态幂等与完整 SHA',async()=>{
+ // Adapter boundaries only are synthetic: the HTTP SDK, authorization, lease and both coordinator queries use the actual fork.
+ const task=await ownerOpen(company.db,{coordinatorSub:coordinator,project:'alpha',title:'工具活动矩阵',message:'合成工单',requestKey:keyOf()},'fixture-owner') as any;
+ const r=new RecordId('company_meta','dual:task:'+task.taskId),ar=new RecordId('company_meta','dual:activity:'+task.taskId),gr=coordinationRecord('grant',executor);
+ const read=async()=>(await company.db.select<any>(ar))!;
+ const stored=async()=>(await company.db.select<any>(r))!;
+ const beforeGrant=(await company.db.select<any>(gr))!;
+ const write=(row:RecordId,body:object)=>company.db.query('UPSERT ONLY $row CONTENT $body;',{row,body});
+ const marker='fixture-only-never-in-activity-or-release',sha='13ab'.repeat(10),sha256='ad'.repeat(32),nodeId=crypto.randomUUID(),runner='native:mac-native',
+  now=Math.floor(Date.now()/1000),at=new Date(now*1000).toISOString(),wk={at,kind:'runner_web_bridge',status:'busy_generating'};
+ const records=[new RecordId('company_meta','github_app_config'),new RecordId('company_meta','mcp_verify_auth'),new RecordId('company_meta','device_verify_config')];
+ const file=join(dir,'fixture-only-signing-input');writeFileSync(file,'not-a-key; never sent to GitHub',{mode:0o600});
+ const deps:Partial<McpDeps>={
+  githubApp:{async createInstallationToken(i){return {token:marker,expiresAt:new Date(Date.now()+3600000).toISOString(),appId:i.appId,installationId:i.installationId,repositories:i.repositories,permissions:{...i.permissions}};}},
+  verifyAuthTicket:{async issue(){return {env:'test',username:'synthetic-agent',expiresAt:new Date(Date.now()+50000).toISOString(),ticket:marker};}},
+  deviceVerify:{async run(i){return {env:'test',status:'verified',evidence:{observedVersion:i.release.version,observedSha256:i.release.sha256,uiNote:marker}};}},
+ };
+ installLandscapeSource(()=>({version:1,updatedAt:at,rules:[],
+  hosts:[{id:'mac-node',kind:'mac',baselineUnits:[],compute:{assetId:'mac-native',label:'合成 Mac',kind:'local-runner',nodeId:'mac-native',projects:['alpha'],scopes:[scope]}}],
+  repos:[{id:'alpha-repo',project:'alpha',github:'example/alpha',purpose:'fixture',status:'active'}],
+  services:[{id:'fixture-service',repo:'alpha-repo',host:'mac-node',kind:'launchd',unit:'test-service',deploy:'synthetic',rollback:'synthetic',status:'active',verified:true}]}));
+ try{
+  await company.db.query('UPDATE ONLY $gr SET projects=["alpha","beta"],roles=["qa","engineering"];',{gr});
+  await write(records[0]!,{appId:12,installationId:34,privateKeyFile:file,configuredAt:at,configuredBy:'fixture'});
+  await write(records[1]!,{projects:{alpha:{alias:'MCP_SYNTH_ACTIVITY',env:'test'}}});
+  await write(records[2]!,{projects:{alpha:{release:{version:'1.2.3',artifactUrl:'https://example.invalid/isolation-fixture',sha256},device:{deviceId:'test-only',isolation:'dedicated_test'},env:'test'}}});
+  await write(new RecordId('node_release',nodeId),{host:marker,platform:'darwin',version:'1.2.3',sha,seen_at:now,checked_at:now,last_status:'ok',last_target:'1.2.3',last_at:now,last_error:'network timeout 192.0.2.4 C:\\temp\\'+marker+' /private/fixture/'+marker+' Bearer '+marker,updated_at:now});
+  await company.db.query('UPSERT ONLY $beat SET runner=$runner,host="synthetic",version="1.2.3",at=<datetime>$at; UPSERT ONLY $route SET kind="runner_telemetry",runner=$runner,node=$node,at=<datetime>$at;',
+   {beat:new RecordId('runner_heartbeat',runner),route:new RecordId('company_meta','telemetry:'+runner),runner,node:nodeId,at});
+  const dispatch=ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:task.version,action:'dispatch',message:'合成指令',executorSub:executor,requestKey:keyOf()}));
+  // Seed the separately written wake portion. A stored raw reason is never projected.
+  await company.db.query('UPSERT $r SET kind="dual_activity",taskId=$tid,lastWake=$wake;',{r:ar,tid:task.taskId,wake:{...wk,reason:'private/'+marker}});
+  const lease=ok(await call(executor,'work_next',{claim:true,project:'alpha'})).next;
+  expect(lease.version).toBe(dispatch.version+1);expect((await read()).lastActivityTool).toBe('work_next');
+  const shrink=async()=>{await company.db.query('UPDATE ONLY $r SET lease.expiresAt=time::unix(time::now())+42;',{r});return (await stored()).lease.expiresAt as number;};
+  const snapshot=async()=>JSON.stringify([await read(),(await stored()).lease]);
+  const expiry=await shrink(),stable=await snapshot();
+  denied(await call(executor,'verify_auth_ticket',{project:'beta'},deps)); // valid grant, but no configured synthetic identity there
+  expect((await stored()).lease.expiresAt).toBe(expiry);
+  expect(ok(await call(executor,'work_next',{claim:true,project:'beta'})).status).toBe('busy');
+  expect(ok(await call(executor,'cloud_diagnose',{action:'assets',project:'beta'},deps)).assets).toEqual([]);
+  // Even a successful RPC envelope containing a failed/timed-out command must not renew.
+  for(const [exitCode,timedOut] of [[1,false],[null,true]] as const){
+   const failed=ok(await call(executor,'cloud_diagnose',{action:'exec',project:'alpha',asset:'mac-native',command:'uname'},{cloudAssetExec:{
+    async runAsset(i){return {asset:i.assetId,exitCode,timedOut,truncated:false,stdout:'',stderr:'fixture failure',jobId:keyOf()};}
+   }}));
+   expect(failed.exitCode).toBe(exitCode);expect(failed.timedOut).toBe(timedOut);
+  }
+  // Explicit dual identities never acquire additional document scope/permissions from tracking.
+  for(const docs of ['docs_search','docs_get','docs_put'])denied(await call(executor,docs,{}));
+  expect(await snapshot()).toBe(stable);
+  const checks=[
+   ['repo_access',{project:'alpha'}],['verify_auth_ticket',{project:'alpha'}],['device_verify',{project:'alpha',action:'launch'}],
+   ['company_landscape',{}],['cloud_diagnose',{project:'alpha',action:'assets'}],
+  ] as const;
+  for(const [name,args] of checks){
+   const before=await shrink(),v=ok(await call(executor,name,args,deps));
+   if(name==='cloud_diagnose'){
+    expect(v.assets[0].release).toMatchObject({version:'1.2.3',sha,lastStatus:'ok',lastTarget:'1.2.3',lastAt:at,checkedAt:at,updateState:'confirmed'});
+    expect(v.assets[0].release.lastError.length).toBeLessThanOrEqual(200);
+    for(const forbidden of [marker,'192.0.2.4','C:\\temp','/private/',nodeId])expect(JSON.stringify(v)).not.toContain(forbidden);
+   }
+   expect((await stored()).version).toBe(lease.version);expect((await stored()).lease.expiresAt).toBeGreaterThan(before+7000);
+   const fact=await read();expect(fact.lastActivityTool).toBe(name);expect(fact.lastActivityAt).toBe(fact.recentActivity.at(-1).at);
+   expect(fact.recentActivity.at(-1)).toEqual({tool:name,at:fact.lastActivityAt,executorSub:executor});
+  }
+  for(let i=0;i<7;i++)ok(await call(executor,'company_landscape',{repo:'filter-only-'+i},deps));
+  const detail=ok(await call(coordinator,'coordination_task',{taskId:task.taskId}));
+  const listing=ok(await call(coordinator,'coordination_progress',{project:'alpha',states:['claimed']})).tasks.find((t:any)=>t.taskId===task.taskId);
+  for(const row of [detail,listing]){
+   expect(row.recentActivity).toHaveLength(10);expect(row.lastActivityTool).toBe('company_landscape');
+   expect(row.recentActivity.map((f:any)=>f.tool)).toEqual(['device_verify','company_landscape','cloud_diagnose',...Array(7).fill('company_landscape')]);
+   expect(row.lastActivityAt).toBe(row.recentActivity.at(-1).at);expect(row.lastWake).toEqual(wk);
+   for(const f of row.recentActivity)expect(Object.keys(f).sort()).toEqual(['at','executorSub','tool']);
+   for(const forbidden of [marker,lease.leaseId,'filter-only-'])expect(JSON.stringify(row)).not.toContain(forbidden);
+  }
+  // Hold an in-flight successful utility across block → supplement → reclaim. Its return
+  // still belongs to the old generation; the newly held task must remain byte-for-byte untouched.
+  const started=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();
+  const hanging=call(executor,'verify_auth_ticket',{project:'alpha'},{verifyAuthTicket:{async issue(input){
+   started.resolve();await finish.promise;return deps.verifyAuthTicket!.issue(input);
+  }}});
+  try{
+   await Promise.race([started.promise,Bun.sleep(4000).then(()=>{throw new Error('fixture utility did not start');})]);
+   const block={taskId:task.taskId,leaseId:lease.leaseId,requestKey:keyOf(),reason:marker};
+   const done=ok(await call(executor,'task_block',block));expect(done.state).toBe('blocked');
+   const ended=await read();expect(ended.lastActivityTool).toBe('task_block');expect((await stored()).lease).toBeUndefined();
+   expect(ok(await call(executor,'task_block',block))).toEqual(done);expect(await read()).toEqual(ended);
+   expect(ok(await call(executor,'work_next',{claim:false,project:'alpha'})).status).toBe('idle');expect(await read()).toEqual(ended);
+   ok(await call(coordinator,'coordination_dispatch',{taskId:task.taskId,expectedVersion:done.version,action:'supplement',message:'再做一次',requestKey:keyOf()}));
+   const next=ok(await call(executor,'work_next',{claim:true,project:'alpha'})).next;expect(next.leaseId).not.toBe(lease.leaseId);
+   await shrink();const before=await snapshot();finish.resolve();
+   expect(ok(await hanging).ticket).toBe(marker);expect(await snapshot()).toBe(before);
+   const submit={taskId:task.taskId,leaseId:next.leaseId,requestKey:keyOf(),reportMarkdown:'only-report:'+marker};
+   const report=ok(await call(executor,'task_submit',submit)),received=await read();
+   expect((await stored()).lease).toBeUndefined();expect(received.lastActivityTool).toBe('task_submit');
+   expect(JSON.stringify(received.recentActivity)).not.toContain(marker);
+   expect(ok(await call(executor,'task_submit',submit))).toEqual(report);expect(await read()).toEqual(received);
+  }finally{finish.resolve();await hanging.catch(()=>undefined);}
+ }finally{
+  installLandscapeSource(undefined);
+  await company.db.query('UPDATE ONLY $gr SET projects=$p,roles=$roles;',{gr,p:beforeGrant.projects,roles:beforeGrant.roles});
+  for(const record of records)await company.db.delete(record);
+ }
 },90000);

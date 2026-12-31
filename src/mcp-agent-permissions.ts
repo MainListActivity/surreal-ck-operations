@@ -8,6 +8,8 @@ import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, parseMcpPrincipalRow, parseDu
   type McpPrincipal, type CloudAgentEnrollment, type DualIdentity } from './mcp-principals.ts';
 import { cloudAgentScopes, isMcpScenarioScope, MCP_SCENARIO_SCOPES, type McpScenarioScope } from './mcp-scopes.ts';
 
+import { parseExecutorWakeChannel, executorWakeChannelView, type ExecutorWakeChannel, type ExecutorWakeChannelView } from './executor-wake-channel.ts';
+
 const KEY=/^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
 const LANES=/^[A-Za-z0-9_-]{1,128}$/;
 const invalid=():never=>{throw new CompanyError('invalid','云 Agent 权限参数无效');};
@@ -45,6 +47,8 @@ interface View {
   defaultScope:McpScenarioScope;allowedScopes:McpScenarioScope[];projects:string[];roles:string[];
   codeProjects:string[];coordinatorSub:string|null;lanes:string[];revision:number;
   executorDelegation?:ExecutorDelegation;
+  /** Always the redacted public projection; View is returned and journaled as-is. */
+  wakeChannel?:ExecutorWakeChannelView;
 }
 interface Snapshot { raw:unknown[]; principals:McpPrincipal[] }
 interface ActorAuthority { principal:McpPrincipal; grant:Record<string,unknown>; ceiling:ExecutorDelegation;
@@ -90,6 +94,7 @@ function viewOf(p:McpPrincipal,g:Record<string,unknown>):View{
   if((delegation!==undefined&&a.identity!=='coordinator')||(!scene.allowedScopes.some(s=>s!=='product.ops')&&fields.codeProjects.length))return denied();
   return {sub:p.sub,identityKey:a.identityKey,tenantId:a.tenantId,identity:a.identity,defaultScope:scene.defaultScope,
     allowedScopes:[...scene.allowedScopes].sort(),...fields,coordinatorSub:a.coordinatorSub??null,lanes:[...(a.lanes??[])].sort(),
+    ...(a.identity==='executor'?{wakeChannel:executorWakeChannelView(a.wakeChannel)}:{}),
     revision:revisionOf(g),...(delegation?{executorDelegation:delegation}:{})};
 }
 function targetOf(snapshot:Snapshot,input:Record<string,unknown>,tenant:string,actor:PermissionActor):McpPrincipal|undefined {
@@ -135,6 +140,7 @@ function desiredOf(input:Record<string,unknown>,prior:View|undefined,p:McpPrinci
   const enrolled=p.cloudAgent!;
   const identity=input.identity??prior?.identity??(actor.kind==='coordinator'?'executor':enrolled.identity);
   if(identity!=='coordinator'&&identity!=='executor')return invalid();
+  if(Object.hasOwn(input,'wakeChannel')&&identity!=='executor')return invalid();
   if(actor.kind==='coordinator'&&identity!=='executor')return denied();
   if(input.defaultScope!==undefined&&input.scope!==undefined&&input.defaultScope!==input.scope)return invalid();
   const defaultScope=input.defaultScope??input.scope??prior?.defaultScope??enrolled.scope;
@@ -160,6 +166,7 @@ function desiredOf(input:Record<string,unknown>,prior:View|undefined,p:McpPrinci
     undefined;
   if(identity==='executor'&&input.executorDelegation!==undefined&&!(actor.kind==='owner'&&input.executorDelegation===null))return invalid();
   return {sub:p.sub,identityKey:enrolled.identityKey,tenantId:enrolled.tenantId,identity,defaultScope,allowedScopes,...fields,
+    ...(identity==='executor'?{wakeChannel:executorWakeChannelView(Object.hasOwn(input,'wakeChannel')?input.wakeChannel:enrolled.wakeChannel)}:{}),
     coordinatorSub:dual.coordinatorSub??null,lanes:dual.lanes??[],revision:prior?.revision??0,...(delegation?{executorDelegation:delegation}:{})};
 }
 
@@ -237,9 +244,10 @@ async function verifyProjects(db:Surreal,next:View):Promise<RecordId[]>{
   const [rows]=await db.query<[unknown[]]>('SELECT id FROM project WHERE id IN $ids;',{ids});
   if(rows.length!==ids.length)return invalid();return ids;
 }
-function principalFor(p:McpPrincipal,next:View):McpPrincipal {
+function principalFor(p:McpPrincipal,next:View,wakeChannel:ExecutorWakeChannel):McpPrincipal {
   const enrollment:CloudAgentEnrollment={identityKey:next.identityKey,tenantId:next.tenantId,identity:next.identity,
     scope:next.defaultScope,defaultScope:next.defaultScope,allowedScopes:next.allowedScopes,
+    ...(next.identity==='executor'&&wakeChannel.kind!=='pull_only'?{wakeChannel}:{}),
     ...(next.coordinatorSub?{coordinatorSub:next.coordinatorSub}:{}),...(next.identity==='executor'?{lanes:next.lanes}:{})};
   return {...p,providers:[next.identity==='coordinator'?'company-coordinator':'cloud-agent'],cloudAgent:enrollment,
     updated_at:new Date().toISOString(),enabled:true};
@@ -252,6 +260,8 @@ async function readReceipt(db:Surreal,record:RecordId,signature:string):Promise<
   if(found.digest!==signature||!object(found.result)||!object(found.result.permissions))return conflict();
   return found.result;
 }
+const samePermissionView=(current:View,saved:View)=>eq(current,saved.identity==='executor'&&saved.wakeChannel===undefined?
+  {...saved,wakeChannel:executorWakeChannelView(undefined)}:saved);
 const permittedFence=(row:Record<string,unknown>|undefined,sub:string)=>!row||(row.subject===sub&&row.state==='confirmed');
 
 type CommitInput={snapshot:Snapshot;actor:PermissionActor;auth?:ActorAuthority;p:McpPrincipal;
@@ -338,11 +348,11 @@ async function currentTarget(db:Surreal,input:Record<string,unknown>,actor:Permi
 async function deliverLink(db:Surreal,actor:PermissionActor,ports:PermissionPorts,result:PermissionResult){
   const target={sub:result.permissions.sub};
   const before=await currentTarget(db,target,actor,ports);
-  if(!eq(before.view,result.permissions))return conflict();
+  if(!samePermissionView(before.view,result.permissions))return conflict();
   // Only a post-commit successful authorization can request a short-lived link.
   const link=await ports.issueLogin(before.view.identityKey,before.view.sub);
   const current=await currentTarget(db,target,actor,ports);
-  if(!eq(current.view,result.permissions))return conflict();
+  if(!samePermissionView(current.view,result.permissions))return conflict();
   const auditResult:PermissionResult={status:'inspected',eventKey:eventKey(),permissions:current.view};
   await commitPermission(db,{snapshot:current.snapshot,actor,auth:current.auth,p:current.p,beforeGrant:current.grant,
     next:current.view,prior:current.view,targetFence:current.targetFence,ids:await verifyProjects(db,current.view),
@@ -351,11 +361,12 @@ async function deliverLink(db:Surreal,actor:PermissionActor,ports:PermissionPort
   return {...result,...link};
 }
 const allowedInput=['action','identityKey','sub','requestKey','expectedRevision','identity','scope','defaultScope','allowedScopes',
-  'projects','roles','codeProjects','coordinatorSub','lanes','executorDelegation','label','issueLogin'] as const;
+  'projects','roles','codeProjects','coordinatorSub','lanes','executorDelegation','label','issueLogin','wakeChannel'] as const;
 
 /** Owner updates, or coordinator managed executor inspect/onboard/update. Never sends arbitrary IdP requests. */
 export async function manageAgentPermissions(db:Surreal,input:Record<string,unknown>,actor:PermissionActor,ports:PermissionPorts):Promise<unknown>{
   try{
+    if(actor.kind!=='owner'&&Object.hasOwn(input,'wakeChannel'))return denied();
     exact(input,allowedInput);
     const action=input.action??'update';
     if((action!=='inspect'&&action!=='onboard'&&action!=='update')|| (actor.kind==='owner'&&action==='onboard'))return invalid();
@@ -375,7 +386,7 @@ export async function manageAgentPermissions(db:Surreal,input:Record<string,unkn
     const replay=await readReceipt(db,receipt,signature);
     if(replay){
       const c=await currentTarget(db,{sub:replay.permissions.sub},actor,ports);
-      if(!eq(c.view,replay.permissions))return conflict();
+      if(!samePermissionView(c.view,replay.permissions))return conflict();
       return {...replay,replayed:true}; // no replay of a one-time link
     }
     let p=targetOf(snapshot,input,ports.tenantId,actor),beforeGrant:Record<string,unknown>|undefined,previous:View|undefined;
@@ -412,7 +423,11 @@ export async function manageAgentPermissions(db:Surreal,input:Record<string,unkn
     withinCeiling(next,actor,auth);
     await protectCoordinator(db,previous,next,snapshot);
     const boundGrant=await boundGrantOf(db,snapshot,next,actor),ids=await verifyProjects(db,next);
-    const changed=!previous||!eq(previous,next);
+    const oldWake=parseExecutorWakeChannel(p.cloudAgent?.wakeChannel);
+    const wakeChannel=next.identity==='executor'?(Object.hasOwn(input,'wakeChannel')?parseExecutorWakeChannel(input.wakeChannel):oldWake):parseExecutorWakeChannel(null);
+    // Two webhook URLs on the same host have identical public views; compare the normalized
+    // private config separately. Only the public view enters immutable receipts and audit.
+    const changed=!previous||!eq(previous,next)||!eq(oldWake,wakeChannel);
     if(changed)next={...next,revision:(previous?.revision??0)+1};
     const afterGrant=changed?{...(beforeGrant?recordBody(beforeGrant):{}),subject:p.sub,enabled:true,projects:next.projects,
       roles:next.roles,tasks:[],codeProjects:next.codeProjects,permissionRevision:next.revision,
@@ -420,13 +435,13 @@ export async function manageAgentPermissions(db:Surreal,input:Record<string,unkn
       dualFence:Number(beforeGrant?.dualFence??0)+1,issuedBy:actor.sub,issuedAt:new Date().toISOString()}:undefined;
     const result:PermissionResult={status:!previous?'created':changed?'updated':'unchanged',permissions:next,eventKey:eventKey()};
     const plans=changed&&previous?await leasePlans(db,next):[];
-    const committed=await commitPermission(db,{snapshot,actor,auth,p,beforeGrant,afterGrant,afterPrincipal:changed?principalFor(p,next):undefined,
+    const committed=await commitPermission(db,{snapshot,actor,auth,p,beforeGrant,afterGrant,afterPrincipal:changed?principalFor(p,next,wakeChannel):undefined,
       next,prior:previous,boundGrant,targetFence,ids,plans,result,operation:action,receipt,signature});
     const confirmed=await readReceipt(db,receipt,signature);
     if(!confirmed||!eq(confirmed,committed))return unavailable();
     if(committed.eventKey!==result.eventKey){
       const c=await currentTarget(db,{sub:committed.permissions.sub},actor,ports);
-      if(!eq(c.view,committed.permissions))return conflict();
+      if(!samePermissionView(c.view,committed.permissions))return conflict();
       return {...committed,replayed:true};
     }
     if(input.issueLogin===true||action==='onboard'&&input.issueLogin!==false)return await deliverLink(db,actor,ports,result);

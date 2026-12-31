@@ -8,7 +8,8 @@
  * 再经命令守卫 decide 复用员工策略/停用/保护清单；每次调用（含被拒）写 ops_audit。
  * 传输无状态：每请求新建 McpServer 与 WebStandardStreamableHTTPServerTransport。
  */
-import { dualCall, renewDualLease, type DualActor } from '../../src/dual-queue.ts';
+import { isDualActivityTool } from '../../src/dual-progress.ts';
+import { dualCall, renewDualLease, heldDualToolLease, type DualActor } from '../../src/dual-queue.ts';
 import { dailyReport, dailyReportInput } from '../../src/daily-report.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -142,6 +143,7 @@ export interface McpDeps {
    * 未注入 → 工具 fail-closed（not_configured）；Worker 不注入。
    */
   deviceVerify?: DeviceVerifyRunner;
+  executorWake?: import('../../src/mcp-bound-jobs.ts').ExecutorWakeRunner;
   reportStore?: import('../../src/r2-report-store.ts').ReportStore;
 }
 
@@ -519,19 +521,33 @@ function guard<T extends Record<string, unknown>>(
   return async (args: T) => {
     const started=performance.now();
     const publicName = name.replace(/^mcp\./, '');
+    const pin=()=>ctx.dualActor?.identity==='executor'&&isDualActivityTool(publicName)
+      ?heldDualToolLease(ctx.db,ctx.dualActor,typeof args.project==='string'?args.project:undefined):undefined;
+    const recordSuccessfulTool=async(lease:Awaited<ReturnType<typeof heldDualToolLease>>,value:unknown)=>{
+      if(ctx.dualActor?.identity!=='executor'||!isDualActivityTool(publicName))return;
+      // A timed-out/failed controlled command is evidence of a failed run, not renewed activity.
+      const failedExec=publicName==='cloud_diagnose'&&args.action==='exec'&&
+        (!isRecord(value)||value.exitCode!==0||value.timedOut!==false);
+      // A null proof still runs the post-call grant checks, without attributing this call to
+      // another project, a newly claimed lease or a previously unauthenticated subject.
+      await renewDualLease(ctx.db,ctx.dualActor,undefined,publicName,failedExec?null:lease??null);
+    };
     if (documentAuditName(name)) {
       try {
         if (!mcpAccessAllows(ctx.access, publicName)) throw forbidden('该工具不在当前 scope 内');
-        return toolSuccess(await documentAudit(name, 'agent', `mcp:${ctx.token.sub}`,
-          row => persistDocsAttemptOrOutcome(ctx.db, row), async () => (await run(args)).value));
+        const lease=await pin();
+        const value=await documentAudit(name, 'agent', `mcp:${ctx.token.sub}`,
+          row => persistDocsAttemptOrOutcome(ctx.db, row), async () => (await run(args)).value);
+        // A missing final document-audit receipt is not a successful MCP call.
+        await recordSuccessfulTool(lease,value);
+        return toolSuccess(value);
       } catch (error) { return toolError(error); }
     }
     try {
       if (!mcpAccessAllows(ctx.access, publicName)) throw forbidden('该工具不在当前 scope 内');
+      const lease=await pin();
       const { actor, task, value } = await run(args);
-      // Renewal is a domain transaction after an authorized successful call.
-      // Denied/invalid tools never reach it; session/project fences are re-read.
-      if(ctx.dualActor?.identity==='executor')await renewDualLease(ctx.db,ctx.dualActor);
+      await recordSuccessfulTool(lease,value);
       await auditCall(ctx, { actor, task, command: name, args, outcome: 'ok', result: value });
       return toolSuccess(value);
     } catch (error) {
@@ -871,8 +887,8 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
 const DUAL_COORDINATOR_TOOLS = new Set(['work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
-const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
-const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId；合法工具调用顺延当前有效租约至 2 小时，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。催办调用 coordination_dispatch(action=nudge,expectedVersion,requestKey)，通知失败不会撤回指令；仅老板可设渠道，查 lastWake 及最近工具活动。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
+const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId 和 leaseId；收到自动提醒仍以 work_next 为准，提醒本身不授予租约。工具活动只记录时间与工具名。合法工具调用顺延当前有效租约至 2 小时，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
   const id = z.string().min(1).max(128);
@@ -880,12 +896,12 @@ function dualToolDefinitions(identity: DualActor['identity']) {
   if (identity === 'coordinator') return [
     workNext,
     { name:'coordination_create', description:'在本人授权项目内创建协调任务（不进入旧员工队列），使用唯一 requestKey。', input:z.object({project:id,title:z.string().min(3).max(200),message:z.string().min(1).max(20000),requestKey:id,parentTaskId:id.optional()}).strict() },
-    { name:'coordination_dispatch', description:'发布单向指令、回复老板最新留言（reply_owner），或明确回复同一任务报告（accept/rework/next）；必须携带版本及幂等请求标识。', input:z.object({
-      taskId:id,action:z.enum(['dispatch','supplement','accept','rework','next','reply_owner']),message:z.string().min(1).max(20000),
+    { name:'coordination_dispatch', description:'发布单向指令、回复老板最新留言（reply_owner）或回复同一任务报告（accept/rework/next）。dispatch/supplement/rework/next 提交后按预设渠道通知；nudge 仅提醒已分配执行者，不改业务版本或租约，40 秒内重复返回 cooldown。除 nudge 外 message 必填。', input:z.object({
+      taskId:id,action:z.enum(['dispatch','supplement','accept','rework','next','reply_owner','nudge']),message:z.string().min(1).max(20000).optional(),
       requestKey:id,expectedVersion:z.number().int().nonnegative(),executorSub:id.optional(),lane:id.optional(),reportId:id.optional(),
     }).strict() },
-    { name:'coordination_task', description:'查询本人协调任务的指令、阻塞、报告正文和回复。',input:z.object({taskId:id,after:id.optional(),limit:z.number().int().min(1).max(100).optional()}).strict() },
-    { name:'coordination_progress', description:'查询本人协调任务及待回复进度，含真实租约、自然节点心跳、当前报告ID；按授权项目/状态/ISO时间窗过滤，includeDone=true 可查历史已结案，limit 1..50 与 cursor 有界分页。',input:z.object({project:id.optional(),includeDone:z.boolean().optional(),states:z.array(z.enum(['open','queued','claimed','blocked','awaiting_reply','done'])).min(1).max(6).optional(),since:z.string().max(40).optional(),until:z.string().max(40).optional(),limit:z.number().int().min(1).max(50).optional(),cursor:z.string().max(500).optional()}).strict() },
+    { name:'coordination_task', description:'查询本人协调任务的指令、阻塞、报告正文、回复及最近工具活动 lastActivityAt/lastActivityTool/recentActivity 与唤醒结果 lastWake。',input:z.object({taskId:id,after:id.optional(),limit:z.number().int().min(1).max(100).optional()}).strict() },
+    { name:'coordination_progress', description:'查询本人协调任务及待回复进度，含真实租约、自然节点心跳、lastActivityAt/lastActivityTool/recentActivity、lastWake 与当前报告ID；按授权项目/状态/ISO时间窗过滤，includeDone=true 可查历史已结案，limit 1..50 与 cursor 有界分页。',input:z.object({project:id.optional(),includeDone:z.boolean().optional(),states:z.array(z.enum(['open','queued','claimed','blocked','awaiting_reply','done'])).min(1).max(6).optional(),since:z.string().max(40).optional(),until:z.string().max(40).optional(),limit:z.number().int().min(1).max(50).optional(),cursor:z.string().max(500).optional()}).strict() },
   ];
   return [
     workNext,
@@ -945,7 +961,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
             if (!allowed.has(tool.name)) throw forbidden('身份不允许该工具');
             // Domain transaction records immutable successful events; do not duplicate report bodies
             // or unvalidated/unowned request contents into generic ops audit.
-            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args,ctx.deps.reportStore));
+            return toolSuccess(await dualCall(ctx.db,actor,tool.name,args,ctx.deps.reportStore,ctx.deps.executorWake));
           } catch (error) { return toolError(error); }
         }) as never);
     }
@@ -960,7 +976,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
   }
   if(ctx.dualActor?.identity==='coordinator'&&ctx.executorManager){
     const actor=ctx.dualActor;
-    server.registerTool('executor_manage',{description:'仅在老板明确委派上限内查看、开通或更新归属自己的执行者。inspect 后以 requestKey / expectedRevision 更新；禁止修改协调者、老板、自己及他人执行者。登录链接仅本次回执，勿写入报告或日志。',
+    server.registerTool('executor_manage',{description:'仅在老板明确委派上限内查看、开通或更新归属自己的执行者。inspect 可看脱敏 wakeChannel，不能设置或清除唤醒渠道。inspect 后以 requestKey / expectedRevision 更新；禁止修改协调者、老板、自己及他人执行者。登录链接仅本次回执，勿写入报告或日志。',
       inputSchema:executorManageInput
       } as never,(async(args:Record<string,unknown>)=>{
       try{return toolSuccess(await mcpExecutorManage(ctx.db,args,ctx.deps.cfg.admin&&{...ctx.deps.cfg.admin,fetch:ctx.deps.fetch,ownerSubjects:ctx.deps.cfg.ownerSubjects},
@@ -1344,7 +1360,7 @@ function buildServer(ctx: ToolContext, access: McpAccess): McpServer {
 
   register('cloud_diagnose', {
     title:'项目内受控云诊断',
-    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），由服务端项目绑定解析目标。禁止密钥转储。${ctx.dualActor?' assets 列出已批准资产及明确登记的诊断源（project可省略）；exec 需要 project/asset/command，可用 timeoutSec 1..120。日志、目录、仓库仅接受明确登记源，纯文本管道在安全投影上执行；仅 company.self_upgrade/product.ops 可请求明确登记的非核心服务受控重启。禁止任意解释器、外传、读取秘密及提权；缺执行隔离或系统权限即拒绝。':''}`,
+    description: `在当前主体已授权项目内执行固定只读诊断动作（${CLOUD_DIAGNOSE_ACTION_NAMES.join(' | ')}），由服务端项目绑定解析目标。禁止密钥转储。${ctx.dualActor?' assets 列出已批准资产及诊断源（project可省略），绑定 release 可返回版本、完整 SHA 与 updateState；exec 需要 project/asset/command，可用 timeoutSec 1..120。日志、目录、仓库仅接受明确登记源，纯文本管道在安全投影上执行；仅 company.self_upgrade/product.ops 可请求明确登记的非核心服务受控重启。禁止任意解释器、外传、读取秘密及提权；缺执行隔离或系统权限即拒绝。':''}`,
     inputSchema:ctx.dualActor?cloudDiagnoseInput:legacyCloudDiagnoseInput,
   }, guard<Record<string, unknown>>(ctx, 'mcp.cloud_diagnose', async (args) => {
     const principal = await workPrincipalOf(ctx);
@@ -1572,7 +1588,7 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
         const grant = await workGrantOf({db,deps,token,nowSeconds,access});
         if (!grant || !introspection.sessionId) return unauthorized(resource);
         dualActor = {sub:token.sub,sessionId:introspection.sessionId,identity,projects:grant.projects,
-          scope:access.scenarioScopes[0]!,
+          scope:access.scenarioScopes[0]!,tokenExp:token.exp,
           ...(principal.cloudAgent.coordinatorSub ? {coordinatorSub:principal.cloudAgent.coordinatorSub} : {}),
           ...(principal.cloudAgent.lanes ? {lanes:principal.cloudAgent.lanes} : {})};
       }
@@ -1602,6 +1618,11 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
       }
       if(isRecord(rpc)&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='executor_manage'){
         const args=isRecord(rpc.params.arguments)?rpc.params.arguments:{};
+        if(request.method==='POST'&&rpc.jsonrpc==='2.0'&&(typeof rpc.id==='string'||typeof rpc.id==='number')
+           &&(args.action==='onboard'||args.action==='update')&&Object.hasOwn(args,'wakeChannel')){
+          await auditExecutorManagementDenial(db,token.sub,dualActor?.identity??'unknown',args,'forbidden');
+          return Response.json({jsonrpc:'2.0',id:rpc.id,result:toolError(forbidden('唤醒渠道仅老板可配置'))},{headers:{'cache-control':'no-store'}});
+        }
         if(!executorManager||!executorManageInput.safeParse(args).success)
           await auditExecutorManagementDenial(db,token.sub,dualActor?.identity??'unknown',args,executorManager?'invalid':'forbidden');
       }

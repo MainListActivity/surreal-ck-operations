@@ -19,6 +19,7 @@ const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cl
 const dualKey='cloud-agent-dual-fixture',dualSub='cloud-agent-dual-fixture-sub';
 const freshKey='fresh-omitted-fixture',freshSub='fresh-omitted-fixture-sub';
 const managedKey='managed-executor-fixture',managedSub='managed-executor-fixture-sub';
+const wakeExec='stage3b-wake-executor-fixture',wakeCoord='stage3b-wake-coordinator-fixture';
 const slowKey='slow-executor-fixture',slowSub='slow-executor-fixture-sub';
 let delayedProvision:{entered:()=>void;wait:Promise<void>}|undefined;
 let failManagedProvision=false;
@@ -41,10 +42,10 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
   const identityKey=(await req.json() as {identity_key:string}).identity_key;
   if(identityKey===slowKey&&delayedProvision){delayedProvision.entered();await delayedProvision.wait;}
   if(failManagedProvision&&identityKey===managedKey)return Response.json({error:'fixture-upstream'},{status:503});
-  const userSub=identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
+  const userSub=[wakeExec,wakeCoord].includes(identityKey)?identityKey:identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
   return Response.json({identity_key:identityKey,user:{id:userSub,user_id:userSub,identity_key:identityKey,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
  }
- if(url.pathname.endsWith('/login-links')){minted++;const userSub=url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub;return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
+ if(url.pathname.endsWith('/login-links')){minted++;const userSub=[wakeExec,wakeCoord].find(k=>url.pathname.includes('/'+k+'/'))??(url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub);return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
  const view=(sid:string)=>({session_id:sid,user_id:sid.startsWith('fixture-coord-')?dualSub:sid.startsWith('fixture-managed-')?managedSub:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
  if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
  for(const sid of [session,sibling,'fixture-coord-active','fixture-coord-sibling','fixture-managed-active','fixture-managed-revoke']) {
@@ -321,3 +322,51 @@ run('owner CLI and cloud update live scenes, explicit delegation and executor ma
  const state=await db.db.query('SELECT * FROM company_meta; SELECT * FROM ops_audit; SELECT * FROM audit;');
  expect(JSON.stringify(state).includes(secret)).toBe(false);
 },90000);
+
+
+run('owner wake channel: real fork + cloud /api/cmd + sck owner + dedicated coordinator MCP; no raw delivery addresses in views, receipts or audit',async()=>{
+ const marker='credential-like-fixture-private-path',alias='SYNTH_WAKE_FIXTURE';
+ const hook={kind:'webhook',url:'https://wake.example.org/'+marker+'?binding=synthetic-only',authHeaderSecretRef:alias} as const;
+ const safe={kind:'webhook',configured:true,host:'wake.example.org'};
+ const pull={kind:'pull_only'};
+ const bridge={kind:'runner_web_bridge',adapter:'ego_browser',runnerId:'native:mac-native',spaceName:'test room',tabTitleIncludes:'test tab',urlPrefix:'https://example.org/isolated/'} as const;
+ const coord={...ownerInput,identity:'coordinator',identityKey:wakeCoord};
+ const executor={...ownerInput,identity:'executor',identityKey:wakeExec,coordinatorSub:wakeCoord};
+ expect((await cloud('mcp.agent.onboard',{...coord,wakeChannel:null})).status).toBe(400);
+ expect((await cloud('mcp.agent.onboard',coord)).status).toBe(200);
+ expect((await cli('mcp.agent.update',{sub:wakeCoord,wakeChannel:null,requestKey:'no-coordinator-wake'})).code).toBe(1);
+ expect((await cloud('mcp.agent.update',{sub:wakeCoord,requestKey:'allow-fixture-only',expectedRevision:0,
+   executorDelegation:{scenes:{'product.iterate':{projects:ownerInput.projects,roles:ownerInput.roles,codeProjects:ownerInput.codeProjects,lanes:[]}}}})).status).toBe(200);
+ const opened=await cli('mcp.agent.onboard',{...executor,wakeChannel:hook});
+ expect(opened.code).toBe(0);expect(opened.body.permissions.wakeChannel).toEqual(safe);
+ const inspect=async()=> (await cloud('mcp.agent.update',{sub:wakeExec,action:'inspect'})).body.result.permissions;
+ expect((await inspect()).wakeChannel).toEqual(safe);
+ const directory=await cli('mcp.principal.list',{});
+ expect(directory.code).toBe(0);expect(directory.body.principals.find((p:any)=>p.sub===wakeExec).cloudAgent.wakeChannel).toEqual(safe);
+ const outsider=await cloud('mcp.agent.update',{sub:wakeExec,requestKey:'unauthorized-wake-change',wakeChannel:null},'not-owner');
+ expect(outsider.status).toBe(403);
+ const live=()=>mcpPrincipalsOf(db.db).then(ps=>ps.find(p=>p.sub===wakeExec)?.cloudAgent);
+ expect((await live())?.wakeChannel).toEqual(hook);
+ const coordAuth=await token(wakeCoord,'openid product.iterate',false,'fixture-wake-owner');
+ const manage=async(args:unknown)=>rpc(coordAuth,'tools/call',{name:'executor_manage',arguments:args});
+ const view=await manage({action:'inspect',sub:wakeExec});
+ expect(view.body.result.structuredContent.permissions.wakeChannel).toEqual(safe);
+ for(const action of ['onboard','update'])for(const wakeChannel of [null,bridge]){
+  const res=await manage({action,sub:wakeExec,requestKey:'denied-wake-'+action,wakeChannel});
+  expect(res.body.result.isError).toBe(true);expect(JSON.stringify(res.body.result)).toContain('forbidden');
+ }
+ const one={sub:wakeExec,requestKey:'change-destination-same-host',wakeChannel:{...hook,url:hook.url.replace(marker,marker+'-new')}};
+ const result=await cloud('mcp.agent.update',one);
+ expect(result.status).toBe(200);expect(result.body.result.permissions.wakeChannel).toEqual(safe);
+ expect(result.body.result.status).toBe('updated');expect((await live())?.wakeChannel).toEqual(one.wakeChannel);
+ expect((await cloud('mcp.agent.update',one)).body.result.replayed).toBe(true);
+ const b=await cli('mcp.agent.update',{sub:wakeExec,requestKey:'use-approved-space',wakeChannel:bridge});
+ expect(b.code).toBe(0);expect(b.body.permissions.wakeChannel).toEqual({...bridge,configured:true});
+ const clear=await cloud('mcp.agent.onboard',{...executor,wakeChannel:null});
+ expect(clear.status).toBe(200);expect(clear.body.result.permissions.wakeChannel).toEqual(pull);
+ expect((await inspect()).wakeChannel).toEqual(pull);
+ const audit=await db.db.query("SELECT * FROM ops_audit; SELECT * FROM audit WHERE targetSub=$sub; SELECT * FROM company_meta WHERE kind='agent_permission_receipt';",{sub:wakeExec});
+ const all=JSON.stringify([opened.body,view.body,result.body,audit]);
+ expect(all).not.toContain(marker);expect(all).not.toContain(alias);
+ expect(all).not.toContain('binding=synthetic-only');
+},60000);
