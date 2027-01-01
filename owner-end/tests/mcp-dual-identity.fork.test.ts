@@ -91,8 +91,11 @@ run('会话已发指令：跨席位、实际领取、历史快照、游标、全
  const fixture='history-real-entry';
  await company.db.query("CREATE ONLY $id CONTENT $body;",{id:new RecordId('company_meta','dual:task:'+fixture),
    body:{kind:'dual_task',taskId:fixture,project:'alpha',tenantId:tenant,scope,title:'合成会话审计',affinity:{modules:['runner'],taskType:'test'}}});
- heads.direct=await put(fixture,1,'dispatch',{executorSessionId:slot,message:'查'.repeat(170)});
- heads.secret=await put(fixture,2,'nudge',{executorSessionId:slot,message:'historical\nCookie: id=fake-a; sid=fake-b\nAuthorization: Basic fake-c'});
+ const harmless='查'.repeat(170)+'\n禁止 /api/agent-login 进入模板。\n    热更新与抗压缩感知：\n    保持原有上下文和缩进。';
+ const examples='historical\n占位示例：scheme://user:pass@、ghp_、eyJ...\n  第二节：这一整段照常展示。';
+ const safeHeaders=examples+'\nCookie: [redacted]\nAuthorization: [redacted]';
+ heads.direct=await put(fixture,1,'dispatch',{executorSessionId:slot,message:harmless});
+ heads.secret=await put(fixture,2,'nudge',{executorSessionId:slot,message:examples+'\nCookie: id=fake-a; sid=fake-b\nAuthorization: Basic fake-c'});
  await put(fixture,3,'report',{executorSessionId:slot,message:'不应出现在已发指令中的内部报告'});
  heads.pool=await put(fixture,4,'next',{recipientSessions:[slot,paseo]});
  await put(fixture,5,'claim',{actor:executor,executorSub:executor,executorSessionId:slot});
@@ -111,10 +114,10 @@ run('会话已发指令：跨席位、实际领取、历史快照、游标、全
  expect(first.events[0].taskTitle).toBe('合成会话审计');expect(first.events[1].modules).toEqual(['runner']);
  expect(first.events[0]).not.toHaveProperty('message');expect(first.nextCursor).toBeTruthy();
  const second=ok(await hist({limit:2,cursor:first.nextCursor}));expect(second.events.map((x:any)=>x.eventKey)).toEqual([heads.secret,heads.direct]);
- expect(second.nextCursor).toBeNull();expect(second.events[0].messagePreview).toBe('historical\n[redacted]');expect(second.events[0].messageLength).toBe('historical\n[redacted]'.length);
- expect(second.events[1].messageLength).toBe(170);expect(Array.from(second.events[1].messagePreview)).toHaveLength(144);
- expect(ok(await hist({eventKey:heads.direct})).event.message).toBe('查'.repeat(170));
- expect(ok(await hist({eventKey:heads.secret})).event.message).toBe('historical\n[redacted]');
+ expect(second.nextCursor).toBeNull();expect(second.events[0].messagePreview).toBe(safeHeaders);expect(second.events[0].messageLength).toBe([...safeHeaders].length);
+ expect(second.events[1].messageLength).toBe([...harmless].length);expect(Array.from(second.events[1].messagePreview)).toHaveLength(144);
+ expect(ok(await hist({eventKey:heads.direct})).event.message).toBe(harmless);
+ expect(ok(await hist({eventKey:heads.secret})).event.message).toBe(safeHeaders);
  expect(ok(await hist({executorSessionId:paseo})).events.map((x:any)=>x.eventKey)).toEqual([fixture+':0000000006']);
  denied(await hist({executorSessionId:paseo,eventKey:heads.direct}));
  denied(await hist({cursor:first.nextCursor,project:'alpha'}));denied(await hist({project:'beta'}));
