@@ -97,6 +97,114 @@ const block=(who:DualActor,lease:any)=>call(who,'task_block',{taskId:lease.taskI
 const audit=async(filter:Record<string,unknown>)=>(await ownerAudit(db,filter) as any).events as any[];
 
 
+
+run('会话停接：原定向单完整收尾、公共池与新派发硬拒、恢复、审计和授权隔离',async()=>{
+ const tenant='fixture-company', me={kind:'owner',sub:'synthetic-owner',tenantId:tenant};
+ const ca='cloud:'+a.sub, cb='cloud:'+b.sub, coordId='caller-fixture';
+ const op='mcp.session_roster.set_draining';
+ const set=(sid:string,on:boolean,why?:string,c=db)=>ownerSessionRoster(c,op,{sessionId:sid,draining:on,...(why?{drainReason:why}:{})},me,async()=>[]) as Promise<any>;
+ const team=async(action:string,sid?:string,project?:string)=>coordinationTeam(db,c1,{action,coordinatorId:coordId,...(sid?{sessionId:sid}:{}),...(project?{project}:{})}) as Promise<any>;
+ const fresh=async(title:string)=>call(c1,'coordination_create',{project:'alpha',title,message:title,requestKey:key()});
+ await team('add',ca);await team('add',cb);
+ const prior=await fresh('已指派待认领的合成任务');
+ const args={taskId:prior.taskId,expectedVersion:1,action:'dispatch',message:'定向指令',executorSessionId:ca,requestKey:key()};
+ expect(await call(c1,'coordination_dispatch',args)).toMatchObject({state:'queued',version:2});
+ const old=await open(c1,'alpha','按主体设置的旧版任务');
+ await command(c1,old.taskId,1,'dispatch','旧版定向指令',{executorSub:a.sub});
+ const [changed,replay]=await Promise.all([set(ca,true,'quota_low'),set(ca,true,'quota_low',second)]);
+ expect([changed.changed,replay.changed].sort()).toEqual([false,true]);
+ expect(changed).toMatchObject({draining:true,drainReason:'quota_low',drainUpdatedBy:'synthetic-owner'});
+ expect(changed.drainUpdatedAt).toBe(replay.drainUpdatedAt);
+ await expect(ownerSessionRoster(db,op,{sessionId:ca,draining:false},{...me,tenantId:'unrelated-tenant'},async()=>[])).rejects.toMatchObject({code:'forbidden'});
+ await expect(ownerSessionRoster(db,op,{sessionId:ca,draining:false},{...me,kind:'agent'},async()=>[])).rejects.toMatchObject({code:'forbidden'});
+ await expect(set(ca,true,'not_a_reason')).rejects.toMatchObject({code:'invalid'});
+ const rows=(await team('discover')).sessions;
+ expect(rows.find((r:any)=>r.sessionId===ca)).toMatchObject({draining:true,drainReason:'quota_low',dispatchable:false});
+ expect(rows.find((r:any)=>r.sessionId===cb)).toMatchObject({draining:false,dispatchable:true});
+ expect((await team('recommend',undefined,'alpha')).sessions.map((r:any)=>r.sessionId)).not.toContain(ca);
+ await expect(team('recommend',ca,'alpha')).rejects.toMatchObject({code:'executor_draining'});
+ await expect(team('recommend',ca,'beta')).rejects.toMatchObject({code:'forbidden'});
+ expect((await team('recommend',cb,'alpha')).sessions.map((r:any)=>r.sessionId)).toEqual([cb]);
+ const nf=await fresh('禁止新派发'),legacy=await open(c1,'alpha','禁止按主体漏过');
+ for(const [t,selector] of [[nf,{executorSessionId:ca}],[nf,{executorSub:a.sub}],[legacy,{executorSub:a.sub}]] as const){
+   await expect(command(c1,t.taskId,1,'dispatch','不得下发',selector)).rejects.toMatchObject({code:'executor_draining'});
+   expect((await audit({taskId:t.taskId})).map(x=>x.version)).toEqual([1]);
+ }
+ // Legitimate idempotent replay predates the new policy; it cannot duplicate a dispatch.
+ expect(await call(c1,'coordination_dispatch',args)).toMatchObject({state:'queued',version:2});
+ const oldLease=await claim(a,prior.taskId);
+ const held=await next(a,true);expect(held.next.leaseId).toBe(oldLease.leaseId);
+ expect(await command(c1,prior.taskId,oldLease.version,'nudge','同单催办')).toMatchObject({state:'claimed'});
+ const blocked=await block(a,oldLease);expect(blocked.state).toBe('blocked');
+ let current=await command(c1,prior.taskId,blocked.version,'supplement','补齐同一任务的材料');
+ expect(current.state).toBe('queued');
+ // The other already-directed legacy task may sort first.
+ const first=await next(a,true);
+ if(first.next.taskId===old.taskId){
+   const r=await submit(a,first.next,'旧定向任务顺利完成');
+   await command(c1,old.taskId,r.version,'accept','验收',{reportId:r.reportId});
+ }
+ const q=first.next.taskId===prior.taskId?first.next:await claim(a,prior.taskId);
+ let report=await submit(a,q,'第一轮合成报告，等待协调回复。');
+ for(const action of ['rework','next']){
+   current=await command(c1,prior.taskId,report.version,action,'原工作继续',{reportId:report.reportId});
+   expect(current.state).toBe('queued');
+   report=await submit(a,await claim(a,prior.taskId),'更新后的同单报告。');
+ }
+ expect(await command(c1,prior.taskId,report.version,'accept','最终验收',{reportId:report.reportId})).toMatchObject({state:'done'});
+ if(first.next.taskId!==old.taskId){
+   const r=await submit(a,await claim(a,old.taskId),'旧定向任务顺利完成');
+   await command(c1,old.taskId,r.version,'accept','验收',{reportId:r.reportId});
+ }
+ // Old subject-only unassigned pool remains open to other slots; no read/claim leakage.
+ const p=await open(c1,'alpha','独立公共池任务');
+ await command(c1,p.taskId,1,'dispatch','新的公共池任务');
+ for(const take of [false,true])expect(await next(a,take)).toMatchObject({status:'idle',next:null});
+ const rb=await submit(b,await claim(b,p.taskId),'另一会话认领了公共池任务。');await command(c1,p.taskId,rb.version,'accept','验收',{reportId:rb.reportId});
+ // A team-bound pool also excludes the stopped slot from new event recipients.
+ const p2=await fresh('新团队池任务');
+ expect(await command(c1,p2.taskId,1,'dispatch','团队所有可接单成员')).toMatchObject({participantSessions:[cb]});
+ const rb2=await submit(b,await claim(b,p2.taskId),'团队池只派给可用会话。');await command(c1,p2.taskId,rb2.version,'accept','验收',{reportId:rb2.reportId});
+ expect(await set(ca,false)).toMatchObject({draining:false,drainReason:null,changed:true});
+ expect(await set(ca,false)).toMatchObject({changed:false});
+ expect((await team('discover')).sessions.find((r:any)=>r.sessionId===ca)).toMatchObject({dispatchable:true,draining:false});
+ for(const t of [nf,legacy]){
+   expect(await command(c1,t.taskId,1,'dispatch','恢复接新单',{executorSub:a.sub})).toMatchObject({state:'queued'});
+   const r=await submit(a,await claim(a,t.taskId),'恢复后可以领取新任务。');await command(c1,t.taskId,r.version,'accept','验收',{reportId:r.reportId});
+ }
+ const [log]=await db.query<[any[]]>("SELECT draining,drainReason,actor FROM audit WHERE action='set_draining' AND tenantId=$t AND sessionId=$s;",{t:tenant,s:ca});
+ expect(log).toHaveLength(2);expect(log.map(x=>x.draining).sort()).toEqual([false,true]);
+ expect(log.every(x=>x.actor===me.sub)).toBe(true);
+ await team('remove',ca);await team('remove',cb);
+},90000);
+
+
+run('停接仅影响一个逻辑槽：已登记 Paseo 与同一主体云会话独立',async()=>{
+ const tenant='fixture-company',native='paseo:'+key(),cloud='cloud:'+a.sub,owner={kind:'owner',sub:'synthetic-owner',tenantId:tenant};
+ const team=(action:string,sessionId:string)=>coordinationTeam(db,c1,{action,coordinatorId:'caller-fixture',sessionId});
+ const roster=(action:string,input:Record<string,unknown>)=>ownerSessionRoster(db,'mcp.session_roster.'+action,input,owner,async()=>[]);
+ await roster('register',{sessionId:native,runnerId:'drain-test-runner',executorSub:a.sub,projects:['alpha'],scopes:[scope],enabled:true});
+ const [reg]=await registeredPaseoSessions(db,'drain-test-runner');
+ await observePaseoSession(db,'drain-test-runner',reg!,{status:'ready',online:true,archived:false});
+ await team('add',cloud);await team('add',native);
+ const old=await open(c1,'alpha','原在途本机会话'),fresh=await open(c1,'alpha','同账号两个独立执行槽');
+ await command(c1,old.taskId,1,'dispatch','待领取本机任务',{executorSessionId:native});
+ const result=await roster('set_draining',{sessionId:native,draining:true});expect(result).toMatchObject({draining:true,drainReason:'manual'});
+ await expect(command(c1,fresh.taskId,1,'dispatch','新本机任务',{executorSessionId:native})).rejects.toMatchObject({code:'executor_draining'});
+ await expect(team('recommend',native)).rejects.toMatchObject({code:'executor_draining'});
+ // No cross-slot deny: default selector by sub resolves to the *cloud* session.
+ await command(c1,fresh.taskId,1,'dispatch','应走云会话',{executorSub:a.sub});
+ const n=await call(a,'work_next',{claim:true,executorSessionId:native}),c=await claim(a,fresh.taskId);
+ expect(n.next.taskId).toBe(old.taskId);expect(n.next.leaseId).not.toBe(c.leaseId);
+ for(const l of [n.next,c]){
+   const r=await submit(a,l,'两个逻辑槽独立完成合成测试。');
+   await command(c1,r.taskId,r.version,'accept','通过',{reportId:r.reportId});
+ }
+ expect(await roster('set_draining',{sessionId:native,draining:false})).toMatchObject({changed:true,draining:false});
+ expect((await team('recommend',native) as any).sessions.map((r:any)=>r.sessionId)).toEqual([native]);
+ await team('remove',cloud);await team('remove',native);await roster('register',{sessionId:native,enabled:false});
+},90000);
+
 run('最终冲突诊断只含四个安全字段；真事务回滚、六次重试、幂等和权限保持不变',async()=>{
  const t=await open(c1,'alpha','diagnostic-fixture');
  const message='fixture-private-report-body', requestKey=key(), unexpectedAction='private-action-canary';

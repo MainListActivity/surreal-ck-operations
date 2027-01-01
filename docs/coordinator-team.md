@@ -51,3 +51,17 @@ sck owner mcp.session_roster.register '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97
 ```
 
 显式派给 Paseo 的 dispatch/supplement/rework/next 先提交 queued，再提交内部受控作业。仅向已登记、非归档、当前 idle/closed、无待确认项的既有 UUID 发送带四项定位字段的固定提示，不发送任务正文。结果 wake.status 可能为 sent/busy/needs_attention/archived/forbidden/offline/failed/pending，任务不因失败被回滚；普通 cloud Events 不收到 Native 目标的通知。生产验收必须用隔离合成会话，禁止触发私人会话；如果执行端未登记或没有现成合成会话则报告真实缺口。
+
+### 暂停接收新单（老板）
+
+按本租户的逻辑会话而非账号、项目或浏览器租约生效。只选老板已登记的云执行者或已确认且未归档的 Paseo 会话。例如，以下为合成会话示例；命令同时可从老板端 `/api/cmd` 调用：
+
+```sh
+sck owner mcp.session_roster.set_draining '{"sessionId":"cloud:synthetic-executor","draining":true,"drainReason":"quota_low"}'
+sck owner mcp.session_roster.list '{}'
+sck owner mcp.session_roster.set_draining '{"sessionId":"cloud:synthetic-executor","draining":false}'
+```
+
+`drainReason` 仅接受 `manual`（停接时默认）、`quota_low`、`maintenance`；恢复时省略。没有变更的重试不写新审计。名单带 `draining/drainReason/drainUpdatedAt/drainUpdatedBy`；未操作过的会话仍正常接单。协调者 discover 仍能看到，recommend 不推荐；在 recommend 按 `sessionId` 指定时，或 dispatch 按会话/默认云执行者直接指定时，返回 `executor_draining`。其他项目、团队之外的会话仍受原授权隔离。
+
+停接不会退役账号、停掉进程、撤销租约或订阅，也不会交接原任务；已分给原会话的队列任务和同单补充、报告、退回、催办、通过仍按原协议完成。新公共池任务由其他可接单会话领取；恢复只打开新单入口。仅在隔离项目的合成会话上做冒烟，结束后恢复接单、按原流程结案和清理；勿操作生产中在途的其他执行者。

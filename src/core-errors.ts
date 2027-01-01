@@ -1,6 +1,6 @@
 export type CompanyErrorCode =
   'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'invalid' |
-  'worktree_busy' | 'already_claimed' | 'lease_expired' | 'self_review' | 'temporarily_unavailable' | 'checkpoint_limit' |
+  'worktree_busy' | 'already_claimed' | 'executor_draining' | 'lease_expired' | 'self_review' | 'temporarily_unavailable' | 'checkpoint_limit' |
   'not_configured' | 'unavailable' | 'payment_approval_required' | 'upstream_error' | 'login_failed' | 'limit_reached' | 'response_too_large' | 'snapshot_gone' | 'retire_refused' |
   // A submit waits on CI that has not finished (queued, running, or not started yet): a normal wait, retryable.
   'ci_pending' |
@@ -12,7 +12,7 @@ export type CompanyErrorCode =
  * 所以列表必须与 CompanyErrorCode 一致；漏掉的码会被当成上游失败。下面的类型断言保证这一点。
  */
 export const CORE_ERROR_CODES = [
-  'unauthorized', 'forbidden', 'not_found', 'conflict', 'invalid', 'worktree_busy', 'already_claimed', 'lease_expired',
+  'unauthorized', 'forbidden', 'not_found', 'conflict', 'invalid', 'worktree_busy', 'already_claimed', 'executor_draining', 'lease_expired',
   'self_review', 'temporarily_unavailable', 'checkpoint_limit', 'not_configured', 'unavailable', 'payment_approval_required',
   'upstream_error', 'login_failed', 'limit_reached', 'response_too_large', 'snapshot_gone', 'retire_refused',
   'ci_pending', 'ci_failed',

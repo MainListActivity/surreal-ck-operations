@@ -1,3 +1,4 @@
+import { drainStates, drainDenied } from './dual-session-drain.ts';
 import { recommendAffinity } from './dual-team-affinity.ts';
 import { teamNoActiveLeaseSql } from './dual-team-lease.ts';
 /** Stage 1 is roster discovery and exclusive seat membership only. Never spin up a
@@ -14,7 +15,7 @@ import type { DualSeat } from './dual-seats.ts';
 type Input=Record<string,unknown>;
 type Status='ready'|'busy'|'needs_attention'|'offline';
 type Row={sessionId:string;kind:'cloud'|'paseo';projects:string[];scopes:McpScenarioScope[];status:Status;
-  online:boolean|null;pendingCount:number|null;observedAt:string|null;dispatchable?:boolean;title?:string;provider?:string;model?:string;reasoning?:string};
+  online:boolean|null;pendingCount:number|null;observedAt:string|null;dispatchable?:boolean;draining?:boolean;title?:string;provider?:string;model?:string;reasoning?:string};
 type Member={sessionId:string;coordinatorId:string;coordinatorSub:string};
 type Snapshot={rows:Row[];members:Member[]};
 const notAllowed=():never=>{throw new CompanyError('forbidden','会话不在当前席位可管理范围');};
@@ -105,7 +106,9 @@ async function snapshot(db:Surreal,tenant:string,subject?:string,scopes?:readonl
         pendingCount:!isCloud&&Number.isSafeInteger(r.pendingCount)&&Number(r.pendingCount)>=0?Number(r.pendingCount):null,dispatchable:isCloud||typeof r.executorSub==='string',...fields});
     }
   }
-  return {rows:rows.filter(r=>!badIds.has(r.sessionId)).sort((a,b)=>a.sessionId.localeCompare(b.sessionId)),members:state.members};
+  const filtered=rows.filter(r=>!badIds.has(r.sessionId)).sort((a,b)=>a.sessionId.localeCompare(b.sessionId));
+  const states=await drainStates(db,tenant,filtered.map(r=>r.sessionId));
+  return {rows:filtered.map(r=>({...r,...states.get(r.sessionId),dispatchable:r.dispatchable===true&&!states.get(r.sessionId)!.draining})),members:state.members};
 }
 export async function ownerCloudRoster(db:Surreal,tenant:string):Promise<object[]>{
   return (await snapshot(db,tenant)).rows;
@@ -140,7 +143,14 @@ export async function teamSummaries(db:Surreal,seats:DualSeat[]):Promise<Summary
 export async function readCoordinationTeam(db:Surreal,s:DualSeat,action:'discover'|'inspect'|'recommend',args:Record<string,unknown>={}){
   if(s.coordinatorId==='default')return bad();
   const data=await snapshot(db,s.tenantId,s.coordinatorSub,[s.scope],s.projects,[s.coordinatorId]);
-  const rows=visible(s,data,action!=='discover');
+  let rows=visible(s,data,action!=='discover');
+  if(action==='recommend'&&args.sessionId!==undefined){
+    if(!legalSessionId(args.sessionId))return bad();
+    const row=rows.find(r=>r.sessionId===args.sessionId&&(args.project===undefined||r.projects.includes(String(args.project))));
+    if(!row)return notAllowed();
+    if(row.draining)return drainDenied();
+    rows=[row];
+  }
   return {action,coordinatorId:s.coordinatorId,sessions:action==='recommend'?await recommendAffinity(db,s,rows.filter(r=>r.dispatchable===true),args):rows};
 }
 // Invoked from the existing guarded seat close/rebind transaction. An add/remove

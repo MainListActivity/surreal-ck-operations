@@ -93,6 +93,7 @@
 | 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
 | 查看本租户脱敏执行者名册（见[团队用法](coordinator-team.md)） | `sck owner mcp.session_roster.list '{}'` |
 | 登记已有、未归档的 Paseo 会话；可选 executorSub 绑定同租户既有执行者（详见团队文档），停用时只传 sessionId、enabled:false 及可选 expectedRevision | `sck owner mcp.session_roster.register '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab","runnerId":"mac-native","projects":["iteration_verify"],"scopes":["product.iterate"],"enabled":true,"title":"合成验收"}'` |
+| 按本租户逻辑会话暂停接收新任务或恢复（不撤当前租约） | `sck owner mcp.session_roster.set_draining '{"sessionId":"cloud:synthetic-executor","draining":true,"drainReason":"manual"}'` |
 | 释放席位的独占成员归属（不撤活动租约） | `sck owner mcp.session_roster.force_release '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab"}'` |
 | 设置某任务的 company_ops 次数预算覆盖（仅老板；工具名限白名单，值 0..20 整数，空对象清除） | `sck owner mcp.budget.set '{"taskId":"task-1","budget":{"ops_origin_status":5}}'` |
 | 查看/设置隔离合成验证账号映射（仅老板；别名须 `MCP_SYNTH_` 前缀；不含密码） | `sck owner mcp.verify_auth.get '{}'` / `sck owner mcp.verify_auth.set '{"project":"ops","alias":"MCP_SYNTH_VERIFY"}'` |

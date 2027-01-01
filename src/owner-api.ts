@@ -419,6 +419,7 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.coordination.seat.close':
     case 'mcp.session_roster.list':
     case 'mcp.session_roster.register':
+    case 'mcp.session_roster.set_draining':
     case 'mcp.session_roster.force_release':
     case 'mcp.playbook.get':
     case 'mcp.playbook.set':

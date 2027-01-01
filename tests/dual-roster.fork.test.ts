@@ -43,7 +43,7 @@ afterAll(async()=>{
 });
 test('老板硬锁、参数与审计不回显拒绝输入',async()=>{
   const none={} as Surreal;
-  for(const k of ['list','register','force_release']){
+  for(const k of ['list','register','force_release','set_draining']){
     const cmd='mcp.session_roster.'+k;
     for(const actorKind of ['runner','agent','automation'] as const){
       expect(judge({actorKind,actor:'other',command:cmd,now:1},{}).allow).toBe(false);

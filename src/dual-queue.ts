@@ -6,6 +6,7 @@ import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } f
 import { CompanyError } from './core-errors.ts';
 import { resolveDualSeat, dualSeatRecord, ownerResolveTaskSeat } from './dual-seats.ts';
 import { seatPlaybook } from './dual-playbook.ts';
+import { admissionSql, drainDenied, drainRef, drainStates } from './dual-session-drain.ts';
 import { teamMemberRef } from './dual-roster.ts';
 import { executorSession,seatSession,seatParticipantSessions,sessionChecksSql,sessionCheckVars } from './dual-session-access.ts';
 import { affinityDispatch,affinitySubmit,affinityTransition,type AffinityMemory } from './dual-team-affinity.ts';
@@ -36,7 +37,7 @@ interface Work {
   kind:'dual_task'; taskId:string; version:number; state:State; title:string;
   coordinatorSub:string; coordinatorId?:string; clientKind?:DualActor['clientKind']; project:string; scope:McpScenarioScope; tenantId:string;
   ownerMessage:string; ownerMessageVersion?:number; ownerReplyVersion?:number; lastCoordinatorReply?:string; instruction?:string; target?:string; lane?:string; participants:string[];
-  lease?:{id:string; sub:string; sid:string; expiresAt:number; executorSessionId?:string}; lastExecutor?:string; reportId?:string;
+  lease?:{id:string; sub:string; sid:string; expiresAt:number; executorSessionId?:string}; lastExecutor?:string; reportId?:string; lastReleasedSlot?:{sub:string;sessionId?:string};
   teamBindingRequired?:boolean;participantSessions?:string[];executorSessionId?:string;lastExecutorSessionId?:string;affinity?:AffinityMemory;
   parentTaskId?:string; stateEnteredAt?:unknown;
 }
@@ -121,7 +122,7 @@ const appendToolActivitySql=`LET $activity_key=type::record('company_meta','dual
 type Guard = 'normal'|'claim'|'held'|'expired'|'release';
 /** Only server constants are interpolated. One grant write also serializes revocation vs in-flight claims. */
 async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry, opts:{
-  checks?:Awaited<ReturnType<typeof checksFor>>;actor?:Who; ownerCoordinator?:string; targetExecutor?:string; guard?:Guard; endingActivity?:'task_submit'|'task_block'; receipt?:RecordId; signature?:string; result?:Output; assets?:{sql:string;vars:Record<string,unknown>};wake?:WakeSpec;nudge?:true;
+  admission?:string[]; canonicalTarget?:string; checks?:Awaited<ReturnType<typeof checksFor>>;actor?:Who; ownerCoordinator?:string; targetExecutor?:string; guard?:Guard; endingActivity?:'task_submit'|'task_block'; receipt?:RecordId; signature?:string; result?:Output; assets?:{sql:string;vars:Record<string,unknown>};wake?:WakeSpec;nudge?:true;
 }={}):Promise<Output>{
   const mode=opts.guard??'normal';
   const seq=next.version, eventKey=next.taskId+':'+String(seq).padStart(10,'0')+(opts.nudge?':n:'+opts.wake!.wakeId:'');
@@ -170,6 +171,8 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
         IF $parent.kind!='dual_task' OR $parent.state='done' OR $parent.coordinatorSub!=$coordinator OR $parent.tenantId!=$tenant OR $parent.scope!=$scope OR $parent.project!=$project_id OR ($parent.coordinatorId ?? 'default')!=$seat_id {THROW 'dual forbidden'};`:''}
       ${leaseGuard}
       ${opts.checks?sessionChecksSql:''}
+      ${opts.canonicalTarget?"IF ('cloud:'+$target_who[0].cloudAgent.identityKey)!=$canonical_target {THROW 'dual forbidden'};":''}
+      ${opts.admission?.length?admissionSql:''}
       ${opts.endingActivity?'LET $activity_at=<string>time::now(); '+appendToolActivitySql:''}
       ${opts.assets?.sql??''}
       ${opts.nudge?'':`${before ? 'UPDATE ONLY' : 'CREATE ONLY'} $record CONTENT $next;
@@ -185,7 +188,8 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
       ${opts.receipt ? `CREATE ONLY $receipt CONTENT {kind:"dual_receipt", digest:$signature, result:$committed_result, eventKey:$entry.eventKey ${opts.wake?',wakeId:$wake_spec.wakeId':''}};` : ''}
       RETURN $committed_result;
       COMMIT;`;
-    const arr=await db.query<unknown[]>(sql,{record:taskRef(next.taskId),event:new RecordId('audit','dual:'+eventKey),
+    const arr=await db.query<unknown[]>(sql,{...(opts.admission?.length?{admission_slots:opts.admission.map(sid=>({sid,ref:drainRef(next.tenantId,sid)}))}:{}),
+      ...(opts.canonicalTarget?{canonical_target:opts.canonicalTarget}:{}),record:taskRef(next.taskId),event:new RecordId('audit','dual:'+eventKey),
       seat_id:taskSeat(next),seat_key:dualSeatRecord(next.tenantId,next.coordinatorSub,taskSeat(next)),seat_grant:coordinationRecord('grant',next.coordinatorSub),parent_key:next.parentTaskId?taskRef(next.parentTaskId):undefined,
       entry:{...body,...(next.lastExecutorSessionId||next.executorSessionId||next.lease?.executorSessionId?{executorSessionId: next.lease?.executorSessionId??next.executorSessionId??next.lastExecutorSessionId}:{}),at:new Date().toISOString()},...(opts.checks??{}),next,result,expected:before?.version??0,receipt:opts.receipt,signature:opts.signature,
       ...(opts.wake?{wake_spec:opts.wake,wake_activity:new RecordId('company_meta','dual:activity:'+next.taskId),wake_record:wakeRef(opts.wake.wakeId),
@@ -202,6 +206,7 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
   } catch(e) {
     if(e instanceof CompanyError)throw e;
     const m=e instanceof Error?e.message:'';
+    if(m.includes('dual executor draining'))return drainDenied();
     if(/dual forbidden/.test(m))return denial();
     if(opts.receipt && opts.signature && !a && !opts.ownerCoordinator && !opts.targetExecutor){const prior=await replay(db,opts.receipt,opts.signature);if(prior)return prior;}
     if(/dual lease/.test(m))throw new CompanyError('lease_expired','执行会话或租约已过期');
@@ -391,7 +396,7 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
      action==='supplement' ? t.state!=='blocked'||reportId!==undefined : true)return conflict();
   if(action==='accept'&&(target||lane||args.executorSessionId!==undefined||args.modules!==undefined||args.taskType!==undefined))return invalid('通过不接受下一步派工参数');
   const next={...t,version:t.version+1};
-  let spec:WakeSpec|undefined;
+  let spec:WakeSpec|undefined,admission:string[]|undefined,canonicalTarget:string|undefined;
   let checks:Awaited<ReturnType<typeof checksFor>>|undefined;
   if(action==='accept'){next.state='done';next.affinity=affinityTransition(next.affinity,'accept',new Date().toISOString());}
   else {
@@ -423,16 +428,26 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
         if(action!=='dispatch')return denial();
         const ids=await seatParticipantSessions(db,{...t,lane:nextLane},next.participantSessions);
         if(!ids.length)return denial();
-        checks=await checksFor(db,{...t,lane:nextLane},ids);
+        const states=await drainStates(db,t.tenantId,ids);
+        admission=ids.filter(id=>!states.get(id)!.draining);
+        if(!admission.length)return drainDenied();
+        // Do not notify a stopped slot of this new pool task. The immutable open-time
+        // whitelist can only narrow; a previously directed task is never changed.
+        next.participantSessions=admission;
+        checks=await checksFor(db,{...t,lane:nextLane},admission);
         delete next.executorSessionId;
       }
     }
     if(to){const kind=await targetOK(db,t,to,nextLane);if(kind!=='pull_only'&&!next.executorSessionId?.startsWith('paseo:'))spec=wake(to,kind,action as WakeSpec['event'],next.version);}
+    if(to&&action==='dispatch'){
+      const id=next.executorSessionId??await executorSession(db,{...a,sub:to,identity:'executor'});
+      admission=[id];if(id.startsWith('cloud:'))canonicalTarget=id;
+    }
     if(to)next.target=to;else delete next.target;
     if(nextLane)next.lane=nextLane;else delete next.lane;
     next.state='queued';next.instruction=msg;delete next.reportId;
   }
-  return commit(()=>change(db,t,next,{action,actor:a.sub,message:msg,...((t.lastExecutor??next.target)?{executorSub:t.lastExecutor??next.target}:{}),...(next.target?{recipientSub:next.target}:{}),...(reportId?{reportId}:{})},{actor:a,...(action!=='accept'&&next.target?{targetExecutor:next.target}:{}),receipt,signature,wake:spec,checks}));
+  return commit(()=>change(db,t,next,{action,actor:a.sub,message:msg,...((t.lastExecutor??next.target)?{executorSub:t.lastExecutor??next.target}:{}),...(next.target?{recipientSub:next.target}:{}),...(reportId?{reportId}:{})},{actor:a,...(action!=='accept'&&next.target?{targetExecutor:next.target}:{}),receipt,signature,wake:spec,checks,admission,canonicalTarget}));
 }
 const eligible = `kind='dual_task' AND tenantId=$tenant AND scope=$scope AND project IN $projects
   AND ($project_id=NONE OR project=$project_id) AND ($chosen_lane=NONE OR lane=$chosen_lane)
@@ -533,7 +548,7 @@ export async function renewDualLease(db:Surreal,actor:DualActor,progress?:Progre
   return undefined;
 }
 async function release(db:Surreal,t:Work,reason:'lease_expired'|'lease_revoked'){
-  const n={...t,state:'queued' as const,version:t.version+1};delete n.lease;
+  const n={...t,state:'queued' as const,version:t.version+1,lastReleasedSlot:{sub:t.lease!.sub,...(t.lease!.executorSessionId?{sessionId:t.lease!.executorSessionId}:{})}};delete n.lease;
   await change(db,t,n,{action:reason,actor:'system',executorSub:t.lease!.sub},{guard:reason==='lease_expired'?'expired':'release'});
 }
 async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
@@ -542,7 +557,7 @@ async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
   const logical=await executorSession(db,a,args.executorSessionId);
   const member=await db.select<{kind:string;tenantId:string;sessionId:string;coordinatorSub:string;coordinatorId:string;executorSub:string}>(teamMemberRef(a.tenantId,logical));
   const validMember=member?.kind==='dual_team_member'&&member.tenantId===a.tenantId&&member.sessionId===logical&&member.executorSub===a.sub?member:undefined;
-  const vars={logical_session:logical,member_seat:validMember?.coordinatorId,member_coord:validMember?.coordinatorSub,projects:a.projects,scope:a.scope,tenant:a.tenantId,project_id:project,chosen_lane:lane,subject:a.sub,sid:a.sessionId,bound:a.coordinatorSub,lanes:a.lanes??[]};
+  const vars={logical_session:logical,drain_ref:drainRef(a.tenantId,logical),member_seat:validMember?.coordinatorId,member_coord:validMember?.coordinatorSub,projects:a.projects,scope:a.scope,tenant:a.tenantId,project_id:project,chosen_lane:lane,subject:a.sub,sid:a.sessionId,bound:a.coordinatorSub,lanes:a.lanes??[]};
   // A moved or removed member must not get another seat's queued task or starve its own queue.
   const pullEligible=eligible+" AND ((participantSessions=NONE AND executorSessionId=NONE AND teamBindingRequired!=true) OR ($member_seat!=NONE AND coordinatorId=$member_seat AND coordinatorSub=$member_coord))";
   for(let attempt=0;attempt<5;attempt++){
@@ -556,7 +571,14 @@ async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
       const [other]=await db.query<[string[]]>("SELECT VALUE taskId FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND state='claimed' AND lease.sub=$subject AND (lease.executorSessionId=$logical_session OR (lease.executorSessionId=NONE AND string::starts_with($logical_session,'cloud:'))) AND lease.expiresAt>time::unix(time::now()) LIMIT 1;",vars);
       if(other.length)return {status:'busy',next:null};
     }
-    const [available]=await db.query<[Work[]]>(`SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${pullEligible} AND (state='queued' OR (state='claimed' AND lease.expiresAt<=time::unix(time::now()))) ORDER BY updatedAt,taskId LIMIT 1;`,vars);
+    // A queued slot-specific instruction predates drain (new directs are fenced).
+    // A pool offer by itself is NOT assigned work. A released lease of this same
+    // slot, or the original author's same-task follow-up, may still finish.
+    const ownedBySlot=`(executorSessionId=$logical_session OR (executorSessionId=NONE AND target=$subject AND string::starts_with($logical_session,'cloud:'))
+      OR lastExecutorSessionId=$logical_session OR lastReleasedSlot.sessionId=$logical_session
+      OR (lastReleasedSlot.sub=$subject AND lastReleasedSlot.sessionId=NONE AND string::starts_with($logical_session,'cloud:'))
+      OR (lease.sub=$subject AND (lease.executorSessionId=$logical_session OR (lease.executorSessionId=NONE AND string::starts_with($logical_session,'cloud:')))))`;
+    const [available]=await db.query<[Work[]]>(`SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${pullEligible} AND ((SELECT VALUE draining FROM ONLY $drain_ref)!=true OR ${ownedBySlot}) AND (state='queued' OR (state='claimed' AND lease.expiresAt<=time::unix(time::now()))) ORDER BY updatedAt,taskId LIMIT 1;`,vars);
     if(!available[0])return {status:'idle',next:null};
     const t=omitRecord(available[0]);
     if(!claim){if(t.participantSessions!==undefined||t.executorSessionId!==undefined)await seatSession(db,t,logical);return {status:'available',next:null,guidance:'有可领取指令；调用 work_next(claim=true) 后获取正文。'};}
@@ -567,9 +589,11 @@ async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
       const n:Work={...t,state:'claimed',version:t.version+1,participants:[...new Set([...t.participants,a.sub])],
         lease:{id:uuid(),sub:a.sub,sid:a.sessionId,executorSessionId:logical,expiresAt:Number(stamp)+leaseSeconds},
         affinity:affinityTransition(t.affinity,'claim',new Date().toISOString())};
-      await change(db,t,n,{action:'claim',actor:a.sub,executorSub:a.sub},{actor:a,guard:'claim',checks});
+      const directed=t.executorSessionId===logical||(!t.executorSessionId&&t.target===a.sub&&logical.startsWith('cloud:'))||t.lastExecutorSessionId===logical
+        ||t.lastReleasedSlot?.sessionId===logical||(!t.lastReleasedSlot?.sessionId&&t.lastReleasedSlot?.sub===a.sub&&logical.startsWith('cloud:'));
+      await change(db,t,n,{action:'claim',actor:a.sub,executorSub:a.sub},{actor:a,guard:'claim',checks,admission:directed?undefined:[logical]});
       return heldView(n);
-    }catch(e){if(e instanceof CompanyError && e.code==='conflict')continue;throw e;}
+    }catch(e){if(e instanceof CompanyError && (e.code==='conflict'||e.code==='executor_draining'))continue;throw e;}
   }
   throw new CompanyError('conflict','队列正在并发变化，请重试领取',true);
 }
