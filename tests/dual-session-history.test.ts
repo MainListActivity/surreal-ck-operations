@@ -7,6 +7,8 @@ test('公司历史正文在生成预览/长度前脱敏：头整行及折行、�
    'Cookie: a='+marker+'; b='+marker,'SET-COOKIE: sid='+marker+'; SameSite=Lax',
    'Authorization: Basic '+marker,'Proxy-Authorization: Bearer '+marker,'cookie%253A id='+marker,
    'https://example.invalid/path?X-Amz-Signature='+marker,'/api/mcp/g/'+marker,
+   'AWS_SECRET_ACCESS_KEY='+marker,'R2_REPORTS_ACCESS_KEY_ID='+marker,'密钥：'+marker,'会话凭据='+marker,
+   'postgresql://synthetic:'+marker+'@example.invalid/db','cookies: '+marker,
    'private_key: '+marker,'token='+marker,'github_pat_'+marker,'sk-ant-'+marker,
    'https://who:'+marker+'@example.invalid/','https://example.invalid/api/agent-login?code='+marker,
  ]){

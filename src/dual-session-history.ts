@@ -32,7 +32,7 @@ export function historyText(value:string):string {
     }
     return n;
   };
-  const credential=/\b(?:proxy[-_]authorization|authorization|set[-_]cookie|cookie|session[-_]cookie|user[-_]session|(?:[a-z0-9]+[_-])*(?:api[_-]?key|client[_-]?secret|private[_-]?key|token|password|passwd|secret|credential|code[_-]?verifier|login[_-]?url))\b["']?\s*[:=]|\b(?:Bearer|Basic)\s+[\w.+/=-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY|\b(?:github_pat_|gh[pousr]_|sk-(?:ant-)?)[\w-]{8,}|[?&](?:code|ticket|x-amz-[\w-]+)=|\/api\/(?:agent-login|mcp\/g\/)/i;
+  const credential=/\b(?:proxy[-_]authorization|authorization|set[-_]cookie|cookies?|session[-_]cookie|user[-_]session|(?:[a-z0-9]+[_-])*(?:api[_-]?key|(?:access|secret)[_-]?key(?:[_-]?id)?|client[_-]?secret|private[_-]?key|session[_-]?(?:key|token)|signing[_-]?key|auth[_-]?key|encryption[_-]?key|token|password|passwd|secret|credential|code[_-]?verifier|login[_-]?url))\b["']?\s*[:=]|(?:密钥|私钥|口令|密码|令牌|会话凭据|授权码|登录票据)[\s"']*[:=]|\b(?:Bearer|Basic)\s+[\w.+/=-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY|\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|(?:github_pat_|gh[pousr]_|sk-(?:ant-)?|xox[abpsr]-|glpat-|npm_)[\w-]{8,})|\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]+:[^\s/@]+@|[?&](?:code|ticket|x-amz-[\w-]+)=|\/api\/(?:agent-login|mcp\/g\/)/i;
   const sensitive=(s:string)=>credential.test(s)||dualDisplayText(s)!==s;
   const normalized=inspect(value),mask='[redacted]';
   // Structured/multiline keys, encoded data with embedded newlines and a credential split
