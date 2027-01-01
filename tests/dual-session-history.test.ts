@@ -41,5 +41,6 @@ test('只改有值的凭证片段；摘要、全文可共用同一展示结果',
  expect(historyText(example)).toBe(example.replace('https://example.invalid/auth?code='+marker,'[redacted]'));
  const pem='-----BEGIN ENCRYPTED PRIVATE KEY-----\n'+marker+'\n-----END ENCRYPTED PRIVATE KEY-----';
  expect(historyText('前缀\n'+pem+'\n  后缀')).toBe('前缀\n[redacted]\n  后缀');
+ for(const sep of ['，','；','！','。'])expect(historyText('核对：https://fixture.invalid/cb?sig='+marker+sep+'后文完整。')).toBe('核对：[redacted]'+sep+'后文完整。');
  expect(historyText('/api/agent-login?code=')).toBe('/api/agent-login?code=');
 });

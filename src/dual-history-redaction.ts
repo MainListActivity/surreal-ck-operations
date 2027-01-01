@@ -62,7 +62,7 @@ function scan(s:string, mark:(lo:number,hi:number)=>void) {
     }
     if([...url.matchAll(/[?&#;]([\w.-]+)=([^&#;]+)/g)].some(x=>queryKey(x[1])))mark(i,i+url.length);
   });
-  group(/[?&#;]([\w.-]+)=/g,(m,i)=>{if(queryKey(m[1])){
+  group(/[?？&#;]([\w.-]+)=/g,(m,i)=>{if(queryKey(m[1])){
     const p=i+m[0].length;const v=/^[^\s&#;,<>"'`)}\]，。；、！？（）]+/.exec(s.slice(p))?.[0];
     if(v){mark(p,p+v.length);remember(v);}
   }});
@@ -117,7 +117,9 @@ export function historyText(input:string):string {
   scan(s,add);
   if(s.normalize('NFKC')!==s||/%[0-9a-f]{2}|&(?:amp|#38|#x26);/i.test(s)){
     let v:View={s,starts:Array.from({length:s.length},(_,i)=>i),ends:Array.from({length:s.length},(_,i)=>i+1)};
-    const nfkc=(view:View)=>transform(view,/[^\x00-\x7f]/gu,w=>w.normalize('NFKC'));
+    // Keep prose terminators as termini. Folding a Chinese comma into a legal URI
+    // comma would incorrectly swallow the explanatory sentence after a signed URL.
+    const nfkc=(view:View)=>transform(view,/[^\x00-\x7f]/gu,w=>/[，。；、！？（）]/u.test(w)?w:w.normalize('NFKC'));
     v=nfkc(v);
     for(let depth=0;depth<3;depth++){
       // Decode one UTF-8 scalar at a time to retain its exact source span.
