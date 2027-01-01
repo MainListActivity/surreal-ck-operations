@@ -4,6 +4,7 @@
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { drainReasons, drainRef, drainStates, type DrainReason } from './dual-session-drain.ts';
+import { sessionHistory } from './dual-session-history.ts';
 import { dailySafeProse } from './dual-display-text.ts';
 import { teamNoActiveLeaseSql } from './dual-team-lease.ts';
 import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
@@ -236,6 +237,10 @@ export async function ownerSessionRoster(db:Surreal,command:string,input:Input,o
     case 'mcp.session_roster.set_draining':return setDraining(db,input,owner);
     case 'mcp.session_roster.register':return register(db,input,owner);
     case 'mcp.session_roster.force_release':return forceRelease(db,input,owner);
+    case 'mcp.session_roster.history':{
+      fields(input,['sessionId','project','eventAction','eventKey','limit','cursor']);
+      return sessionHistory(db,{tenantId:owner.tenantId},input.sessionId,input);
+    }
     case 'mcp.session_roster.list':{
       fields(input,[]);
       const [rows]=await db.query<[unknown[]]>(`SELECT kind,tenantId,sessionId,runnerId,registrationRevision,confirmedActive,archived,enabled,projects,scopes,executorSub,

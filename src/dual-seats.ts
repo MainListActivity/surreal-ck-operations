@@ -6,6 +6,7 @@ import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } f
 import { CompanyError } from './core-errors.ts';
 import { coordinationRecord } from './coordination.ts';
 import { readCoordinationTeam, changeCoordinationTeam, teamSeatTransitionSql, teamSummaries } from './dual-team.ts';
+import { sessionHistory } from './dual-session-history.ts';
 import { dailySafeProse } from './dual-display-text.ts';
 import { seatPlaybook } from './dual-playbook.ts';
 import type { DualActor } from './dual-queue.ts';
@@ -327,10 +328,14 @@ export async function coordinationTeam(db:Surreal,p:SeatPrincipal,input:Input):P
   const req:RequestActor={kind:'coordinator',p},a=await authority(db,req);
   const op=input.action,id=newId(input.coordinatorId);
   const s=await resolve(db,a,id,true);
-  if(op==='discover'||op==='inspect'||op==='recommend'){
-    only(input,op==='recommend'?['action','coordinatorId','project','modules','taskType','message','sessionId']:['action','coordinatorId']);
-    const result=await readCoordinationTeam(db,s,op,input);
-    await resolve(db,await authority(db,req),id,true);
+  if(op==='discover'||op==='inspect'||op==='recommend'||op==='history'){
+    only(input,op==='history'?['action','coordinatorId','executorSessionId','project','eventAction','eventKey','limit','cursor']:
+      op==='recommend'?['action','coordinatorId','project','modules','taskType','message','sessionId']:['action','coordinatorId']);
+    // A seat grants project/scene access, not ownership of another seat; company outgoing
+    // instructions are shared across seats in that authorized slice, never with executors.
+    const result=op==='history'?await sessionHistory(db,s,input.executorSessionId,input):await readCoordinationTeam(db,s,op,input);
+    const current=await resolve(db,await authority(db,req),id,true);
+    if(current.scope!==s.scope||!subset(s.projects,current.projects))return denied();
     return result;
   }
   if(op!=='add'&&op!=='remove')return invalid('action');

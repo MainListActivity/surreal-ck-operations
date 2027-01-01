@@ -47,6 +47,13 @@ export function chromiumFixture(reportId,taskId) {
       const rows=tasks.filter(t=>(!input.taskId||t.taskId===input.taskId)&&(!input.coordinatorId||(t.coordinatorId??'default')===input.coordinatorId));
       return ok({tasks:rows,counts:{all:rows.length,done:rows.length,open:0,blocked:0,awaiting_reply:0,queued:0,claimed:0}});
     }
+    if(command==='mcp.session_roster.list')return ok({sessions:[{sessionId:'cloud:ui-history-fixture'}]});
+    if(command==='mcp.session_roster.history'&&input.sessionId==='cloud:ui-history-fixture'){
+      const row={eventKey:'fixture:0000000002',taskId,project:'fixture',taskTitle:'会话指令样本',coordinatorId:seat,coordinatorSub:'fixture-coord',action:'dispatch',at:stamp,messageLength:20,messagePreview:'合成指令摘要',hasFullMessage:true};
+      if(input.eventKey===row.eventKey)return ok({event:{...row,message:'只在展开后显示的合成正文 <img src=x onerror=unsafe>'}});
+      if(input.cursor==='fixture-page-2')return ok({events:[{...row,eventKey:'fixture:0000000001',messagePreview:'第二页合成指令'}],nextCursor:null});
+      return ok({events:[row],nextCursor:'fixture-page-2'});
+    }
     if(command==='mcp.coordination.audit')return ok({events:[]});
     if(command==='mcp.daily_report.list'){
       if(input.action==='get')return ok({report:reports.find(r=>r.reportId===input.reportId),revisions:[]});

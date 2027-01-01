@@ -78,6 +78,60 @@ async function call(subject:string,name:string,args:unknown,overrides:Partial<Mc
 function ok(body:any){expect(body.error).toBeUndefined();expect(body.result.isError).not.toBe(true);return body.result.structuredContent;}
 function denied(body:any){expect(body.error!==undefined||body.result?.isError===true).toBe(true);}
 
+run('会话已发指令：跨席位、实际领取、历史快照、游标、全文、推荐与拒绝均走真实 MCP/公司库',async()=>{
+ const slot='cloud:'+executor,seat='thread_fixture',paseo='paseo:11111111-1111-4111-8111-111111111111';
+ const heads:Record<string,string>={};
+ async function put(task:string,v:number,op:string,data:Record<string,unknown>={}){
+   const eventKey=task+':'+String(v).padStart(10,'0');
+   await company.db.query('CREATE ONLY $id CONTENT $body;', {id:new RecordId('audit','dual:'+eventKey),
+      body:{kind:'dual_event',eventKey,taskId:task,version:v,at:'2027-01-01T00:00:00.000Z',project:'alpha',scope,tenantId:tenant,
+        coordinatorSub:'historical-coord',coordinatorId:'historical-seat',action:op,actor:'historical-coord',message:'公司已发指令 '+task,state:'queued',...data}});
+   return eventKey;
+ }
+ const fixture='history-real-entry';
+ await company.db.query("CREATE ONLY $id CONTENT $body;",{id:new RecordId('company_meta','dual:task:'+fixture),
+   body:{kind:'dual_task',taskId:fixture,project:'alpha',tenantId:tenant,scope,title:'合成会话审计',affinity:{modules:['runner'],taskType:'test'}}});
+ heads.direct=await put(fixture,1,'dispatch',{executorSessionId:slot,message:'查'.repeat(170)});
+ heads.secret=await put(fixture,2,'nudge',{executorSessionId:slot,message:'historical\nCookie: id=fake-a; sid=fake-b\nAuthorization: Basic fake-c'});
+ await put(fixture,3,'report',{executorSessionId:slot,message:'不应出现在已发指令中的内部报告'});
+ heads.pool=await put(fixture,4,'next',{recipientSessions:[slot,paseo]});
+ await put(fixture,5,'claim',{actor:executor,executorSub:executor,executorSessionId:slot});
+ await put(fixture,6,'supplement',{recipientSessions:[slot,paseo],message:'已换另一执行者的池内下一指令'});
+ await put(fixture,7,'claim',{actor:executor,executorSub:executor,executorSessionId:paseo});
+ await put(fixture,8,'block',{actor:executor,executorSub:executor,executorSessionId:paseo});
+ heads.legacy=await put(fixture,9,'rework',{recipientSub:executor});
+ await put(fixture,10,'owner_message',{executorSessionId:slot});
+ await put(fixture,11,'reply_owner',{executorSessionId:slot});
+ await put('history-real-unclaimed',1,'dispatch',{recipientSessions:[slot]});
+ for(const data of [{tenantId:'other-tenant'},{project:'beta'},{scope:'product.ops'},{actor:'not-the-coordinator'}]){
+   await put('history-real-out-'+keyOf(),1,'dispatch',{executorSessionId:slot,...data,message:'outside-projection-never-display'});
+ }
+ const hist=async(input:Record<string,unknown>)=>call(coordinator,'coordination_team',{action:'history',coordinatorId:seat,executorSessionId:slot,...input});
+ const first=ok(await hist({limit:2}));expect(first.events.map((x:any)=>x.eventKey)).toEqual([heads.legacy,heads.pool]);
+ expect(first.events[0].taskTitle).toBe('合成会话审计');expect(first.events[1].modules).toEqual(['runner']);
+ expect(first.events[0]).not.toHaveProperty('message');expect(first.nextCursor).toBeTruthy();
+ const second=ok(await hist({limit:2,cursor:first.nextCursor}));expect(second.events.map((x:any)=>x.eventKey)).toEqual([heads.secret,heads.direct]);
+ expect(second.nextCursor).toBeNull();expect(second.events[0].messagePreview).toBe('historical\n[redacted]');expect(second.events[0].messageLength).toBe('historical\n[redacted]'.length);
+ expect(second.events[1].messageLength).toBe(170);expect(Array.from(second.events[1].messagePreview)).toHaveLength(144);
+ expect(ok(await hist({eventKey:heads.direct})).event.message).toBe('查'.repeat(170));
+ expect(ok(await hist({eventKey:heads.secret})).event.message).toBe('historical\n[redacted]');
+ expect(ok(await hist({executorSessionId:paseo})).events.map((x:any)=>x.eventKey)).toEqual([fixture+':0000000006']);
+ denied(await hist({executorSessionId:paseo,eventKey:heads.direct}));
+ denied(await hist({cursor:first.nextCursor,project:'alpha'}));denied(await hist({project:'beta'}));
+ denied(await call(executor,'coordination_team',{action:'history',coordinatorId:seat,executorSessionId:slot}));
+ const filtered=ok(await hist({eventAction:'nudge'}));expect(filtered.events.map((x:any)=>x.eventKey)).toEqual([heads.secret]);
+ const cli=await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.session_roster.history',{sessionId:slot,project:'alpha',eventAction:'nudge'})as any;
+ expect(cli.events).toEqual(filtered.events);
+ ok(await call(coordinator,'coordination_team',{action:'add',coordinatorId:seat,sessionId:slot}));
+ try{
+  const recommend=ok(await call(coordinator,'coordination_team',{action:'recommend',coordinatorId:seat,project:'alpha',sessionId:slot}));
+  const refs=recommend.sessions[0].recentEvidence;
+  expect(refs.map((x:any)=>x.eventKey)).toEqual([heads.legacy,heads.pool,heads.secret]);
+  expect(Object.keys(refs[0]).sort()).toEqual(['action','at','eventKey','messagePreview','project','taskId']);
+  expect(JSON.stringify(refs)).not.toMatch(/fake-a|fake-b|fake-c|outside-projection|不应出现在/);
+ }finally{ok(await call(coordinator,'coordination_team',{action:'remove',coordinatorId:seat,sessionId:slot}));}
+},90000);
+
 run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → report → paginated reply and done, with scoped helpers',async()=>{
  const task=await ownerOpen(company.db,{coordinatorSub:coordinator,coordinatorId:'thread_fixture',project:'alpha',title:'HTTP fixture',message:'老板合成任务说明',requestKey:keyOf()},'fixture-owner') as any;
  await legacyOwnerTask(company.db,task.taskId);

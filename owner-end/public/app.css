@@ -1184,6 +1184,15 @@ button:focus-visible, a.button:focus-visible, .filter-tab:focus-visible, .search
 .ct-card-foot time, .ct-event time { font-size: 12px; color: var(--muted); }
 .ct-card-foot a { margin-left: auto; font-size: 12px; }
 .ct-report-flag { border: 1px solid var(--border); border-radius: 5px; padding: 0 5px; color: var(--text-2); }
+.ct-history-list { list-style: none; padding: 0; margin: 0; }
+.ct-history-row { min-width: 0; border-top: 1px solid var(--border); padding: 14px 0; overflow-wrap: anywhere; }
+.ct-history-row header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.ct-history-row time, .ct-history-row > div:not(.ct-history-text) { color: var(--muted); font-size: 12px; }
+.ct-history-row p { margin: 8px 0; }
+.ct-history-text { margin-top: 10px; min-width: 0; }
+.ct-history-text pre { padding: 12px; margin: 0; max-width: 100%; box-sizing: border-box; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.6; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.ct-history-page .ct-filters { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+.ct-history-page .ct-filters .field { flex: 1 1 260px; min-width: 0; }
 .ct-more { padding-top: 16px; text-align: center; }
 .ct-summary-top { flex-wrap: wrap; }
 .ct-summary dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 12px; margin: 16px 0; }

@@ -76,6 +76,7 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
   c('mcp.coordination.seat.list','看板与状态','查看协调者席位和未结案数','coordinatorSub, includeClosed?, cursor?, limit?', {readOnly:true}),
   c('mcp.coordination.seat.rebind','员工与权限','交接未结任务到同一主体的新席位','coordinatorSub, fromCoordinatorId, coordinatorId, requestKey',{risk:'high'}),
   c('mcp.coordination.seat.close','员工与权限','显式关闭空闲协调席位','coordinatorSub, coordinatorId, requestKey',{risk:'high'}),
+  c('mcp.session_roster.history','看板与状态','只读查看本租户公司发给一个执行会话的指令，不含会话聊天','sessionId, project?, eventAction?, cursor?, limit?；或 sessionId, eventKey',{readOnly:true}),
   c('mcp.session_roster.list','看板与状态','只读查看本租户已启用云执行者与获准且确认未归档的本机会话','无',{readOnly:true}),
   c('mcp.session_roster.register','员工与权限','登记或停用对已有 Paseo 会话的观测许可；不会创建或启动会话','sessionId, enabled, runnerId/projects/scopes（启用必填）, title?, expectedRevision?',{risk:'high'}),
   c('mcp.session_roster.set_draining','员工与权限','按本租户逻辑会话停接或恢复新单；保留在途指令与租约','sessionId, draining, drainReason?（manual/quota_low/maintenance）',{risk:'high'}),

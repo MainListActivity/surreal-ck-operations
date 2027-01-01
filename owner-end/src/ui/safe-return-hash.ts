@@ -6,7 +6,7 @@ const WORDS = /^[\p{L}\p{N} _-]{1,100}$/u;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const FILTERS: Record<string, Record<string, RegExp>> = {
   'daily-reports': { dateFrom: DATE, dateTo: DATE, coordinatorSub: ID, project: ID, keyword: WORDS, version: /^[1-9]\d{0,8}$/ },
-  'coordination-tasks': { coordinatorId: SEAT, view: /^playbook$/, layer: /^(scene|project)$/, scope: /^(company\.self_upgrade|product\.iterate|product\.ops)$/, projectKey: ID, project: ID, coordinatorSub: ID, executorSub: ID, keyword: WORDS, state: /^(all|open|queued|claimed|blocked|awaiting_reply|done)$/ },
+  'coordination-tasks': { coordinatorId: SEAT, view: /^(?:playbook|session-history)$/, sessionId: /^(?:cloud:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}|paseo:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/, layer: /^(scene|project)$/, scope: /^(company\.self_upgrade|product\.iterate|product\.ops)$/, projectKey: ID, project: ID, coordinatorSub: ID, executorSub: ID, keyword: WORDS, state: /^(all|open|queued|claimed|blocked|awaiting_reply|done)$/ },
   overview: { project: ID },
   requirements: { p: ID, s: /^(all|confirm|active|release|released|paused|closed)$/, settings: /^1$/, view: /^feedback$/ },
   tasks: { s: /^(all|active|waiting|blocked|done|void)$/ },

@@ -1,6 +1,7 @@
 /** A bounded task-local memory. Only fixed vocabulary features, safe module IDs and
  * lifecycle facts are saved, never an additional copy of instructions or reports. */
 import type { Surreal } from 'surrealdb';
+import { recentSessionEvidence } from './dual-session-history.ts';
 import { CompanyError } from './core-errors.ts';
 import { dailySafeProse, dualDisplayText } from './dual-display-text.ts';
 import type { DualSeat } from './dual-seats.ts';
@@ -100,5 +101,7 @@ export async function recommendAffinity<T extends Candidate>(db:Surreal,seat:Dua
       AND (state='done' OR coordinatorId=$seat) AND project IN $projects AND (executorSessionId IN $sessions OR lastExecutorSessionId IN $sessions OR lease.executorSessionId IN $sessions)
     ORDER BY updatedAt DESC LIMIT 200; RETURN time::unix(time::now());`,{tenant:seat.tenantId,subject:seat.coordinatorSub,scope:seat.scope,seat:seat.coordinatorId,projects:raw.project?[raw.project]:seat.projects,sessions:candidates.map(r=>r.sessionId)});
   if(!Array.isArray(rows)||!Number.isFinite(now))throw new CompanyError('unavailable','亲和度投影不可用');
-  return rankAffinity(candidates,rows,raw,now);
+  const ranked=rankAffinity(candidates,rows,raw,now);
+  const refs=await recentSessionEvidence(db,seat,ranked.map(r=>({sessionId:r.sessionId,projects:r.projects})),raw.project as string|undefined);
+  return ranked.map((candidate,index)=>({...candidate,recentEvidence:refs[index]??[]}));
 }

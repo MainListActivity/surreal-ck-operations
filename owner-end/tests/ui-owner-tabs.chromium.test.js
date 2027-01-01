@@ -124,6 +124,20 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
     expect([authorizations,exchanges,meChecks]).toEqual([1,1,0]);
     expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
     await checkPlaybookBrowser({expect,wd,sid,waitFor,script,nav,origin,untilText,reportId,taskId,projected});
+    await nav(origin+'/#coordination-tasks');
+    await untilText('执行会话指令历史');
+    await script(`document.querySelector('a[href*="view=session-history"]').click()`);
+    await untilText('查询历史');
+    await nav(origin+'/#coordination-tasks?view=session-history&sessionId=cloud%3Aui-history-fixture');
+    await untilText('合成指令摘要');
+    expect(await script('return document.body.innerText.includes("只在展开后显示")')).toBe(false);
+    await script(`document.querySelector('button[aria-expanded="false"]').click()`);
+    await untilText('只在展开后显示的合成正文');
+    expect(await script('return document.querySelectorAll(".ct-history-text img").length')).toBe(0);
+    await script('document.querySelector(".ct-more button").click()');
+    await untilText('第二页合成指令');
+    expect(await script('return document.querySelectorAll(".ct-history-row").length')).toBe(2);
+    expect(await script('return window.__cspViolations')).toEqual([]);
     // Expired local access metadata must renew silently, without the login card.
     // Create two independent tabs, disable WebLocks in those tabs before app
     // boot, and overlap refresh requests. The fixture delays rotation 900ms,

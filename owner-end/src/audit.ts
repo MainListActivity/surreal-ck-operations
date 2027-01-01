@@ -32,6 +32,7 @@ const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: st
   ['mcp.coordination.open', [['协调者', 'coordinatorSub'], ['项目', 'project'], ['任务', 'taskId']]],
   // Rejected input is untrusted: do not echo a playbook, label, identifier or signed URL in generic audit summaries.
   ['mcp.session_roster.list', []],
+  ['mcp.session_roster.history', []],
   ['mcp.session_roster.register', []],
   ['mcp.session_roster.force_release', []],
   ['mcp.session_roster.set_draining', []],
