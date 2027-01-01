@@ -285,8 +285,9 @@ run('真HTTP：全体催报按主体独立满足，三处MCP回执只读提示�
  const lane='daily-hint-fixture-lane';
  const execHint:DualActor={identity:'executor',sub:'daily-hint-exec-sub',sessionId:'daily-hint-exec-sid',scope,projects:['alpha'],lanes:[lane]};
  await company.db.query('UPDATE ONLY $r SET principals += [$p]; CREATE ONLY $g CONTENT $grant;',{
-   r:MCP_PRINCIPALS_RECORD,p:{sub:execHint.sub,label:'提示夹具执行者',providers:['cloud-agent'],enabled:true,cloudAgent:{identityKey:'hint-executor',tenantId:tenant,scope,identity:'executor',lanes:[lane]}},
+   r:MCP_PRINCIPALS_RECORD,p:{sub:execHint.sub,label:'提示夹具执行者',providers:['cloud-agent'],enabled:true,cloudAgent:{identityKey:'hint-executor',coordinatorSub:coordinator.sub,tenantId:tenant,scope,identity:'executor',lanes:[lane]}},
    g:coordinationRecord('grant',execHint.sub),grant:{subject:execHint.sub,enabled:true,projects:['alpha'],tasks:[],roles:['engineering'],codeProjects:['alpha']}});
+ await tool(coordinator,'coordination_team',{action:'add',coordinatorId:coordinator.coordinatorId,sessionId:'cloud:hint-executor'});
  const open=await dualCall(company.db,coordinator,'coordination_create',{coordinatorId:coordinator.coordinatorId,project:'alpha',title:'日报提示回执实测',message:'完成真实隔离验收',requestKey:'hint-task-key'}) as any;
  await tool(coordinator,'coordination_dispatch',{taskId:open.taskId,action:'dispatch',message:'验证任务队列优先级',expectedVersion:open.version,requestKey:'hint-dispatch',executorSub:execHint.sub,lane});
  const claim=await tool(execHint,'work_next',{claim:true,project:'alpha',lane});
@@ -344,7 +345,13 @@ run('真HTTP：全体催报按主体独立满足，三处MCP回执只读提示�
  expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(0);
  const [auditRows]=await company.db.query<[any[]]>("SELECT kind,action,coordinatorSub,requestId FROM audit WHERE kind='dual_daily_request_event';");
  expect(auditRows.filter(r=>r.action==='requested')).toHaveLength(3);
- expect(auditRows.filter(r=>r.action==='fulfilled')).toHaveLength(4);
+ const fulfilled=auditRows.filter(r=>r.action==='fulfilled');
+ expect(fulfilled).toHaveLength(4);
+ const key=(id:string,sub:string)=>JSON.stringify([id,sub]);
+ expect(fulfilled.map(r=>key(r.requestId,r.coordinatorSub)).sort()).toEqual([
+   key(first.requestId,coordinator.sub),key(first.requestId,other.sub),
+   key(again.body.result.requestId,coordinator.sub),key(secondDate.body.result.requestId,other.sub),
+ ].sort());
  const [rows]=await company.db.query<[unknown[]]>("SELECT * FROM company_meta WHERE kind='dual_daily_request' OR kind='dual_daily_request_receipt';");
  expect(JSON.stringify([rows,auditRows])).not.toContain('synthetic-private-reminder');
 },30000);
@@ -358,6 +365,7 @@ run('真库并发：未发过日报的协调者可定向催报，默认UTC日期
  const options=await cloud({action:'requests'});
  expect(options.body.result.coordinators.some((x:any)=>x.sub===fresh.sub)).toBe(true);
  const request=(input:unknown)=>cloud(input,'daily-owner','mcp.daily_report.request');
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(0);
  const initial=await request({coordinatorSub:fresh.sub,requestKey:'owner-default-today'});
  expect(initial.status).toBe(200);
  const date=initial.body.result.date;
@@ -369,12 +377,14 @@ run('真库并发：未发过日报的协调者可定向催报，默认UTC日期
  let second=next;
  if(second.status===409)second=await request(nextBody); // legitimate transaction retry, same request key
  expect(second.status).toBe(200);
+ expect((await request(nextBody)).body.result).toEqual(second.body.result);
  const [publishAfterRequest]=await company.db.query<[boolean]>(
    'RETURN <datetime>$publish > <datetime>$request;',{publish:report.updatedAt,request:second.body.result.requestedAt});
  const [markers]=await company.db.query<[any[]]>("SELECT state,requestId,reportId FROM company_meta WHERE kind='dual_daily_request' AND coordinatorSub=$subject AND date=$date;",
    {subject:fresh.sub,date});
  expect(markers).toHaveLength(1);expect(markers[0].requestId).toBe(second.body.result.requestId);
  expect(markers[0].state).toBe(publishAfterRequest?'fulfilled':'pending');
+ expect((await cloud({action:'requests'})).body.result.pendingCount).toBe(publishAfterRequest?0:1);
  if(!publishAfterRequest){
    const latest=await d(fresh,{...publish,reportMarkdown:'请求之后真实更新',requestKey:'fresh-concurrent-revise',expectedVersion:1});
    expect(latest.version).toBe(2);

@@ -85,7 +85,8 @@ beforeAll(async () => {
   // 测试替身：与生产同一份 055（owner、gateway、viewer 等访问方式都由它提供），只把 JWKS 地址换成共享密钥。
   const access = readFileSync(join(import.meta.dir, '..', '..', 'schema', '055-access.surql'), 'utf8')
     .replaceAll("URL '{{COMPANY_JWKS_URL}}'", `ALGORITHM HS512 KEY '${SECRET}'`)
-    .replaceAll('{{COMPANY_ISSUER}}', ISS);
+    .replaceAll('{{COMPANY_ISSUER}}', ISS)
+    .replaceAll('{{OWNER_SUBJECTS}}', JSON.stringify(['owner-1','live-owner','live-projection-owner','dashboard-owner']));
   await company.db.query(access);
 });
 
@@ -202,6 +203,10 @@ run('新运行数据在真实 schema 可写可读，已发正文保存实际渲�
   await new OutboundMessageStore(company.db).markSent('runtime_sent','fixture-employee','实际渲染文本与工作目录');
   const [[row]] = await company.db.query<[Array<{body:string;sent_body:string}>]>('SELECT body, sent_body FROM outbound_message:runtime_sent;');
   expect(row).toEqual({body:'模板 {{employee}}',sent_body:'实际渲染文本与工作目录'});
+});
+
+run('未列入名单的合成主体即使携带 Owner 角色也不能登录', async () => {
+  await expect(session(tokenFor('owner', 'outside-list', { rl: ['Owner'] }))).rejects.toThrow();
 });
 
 run('gateway 令牌：ac 与签发方校验通过；签发方不符、签名错、带 id 声明都被拒', async () => {
