@@ -65,3 +65,5 @@ sck owner mcp.session_roster.set_draining '{"sessionId":"cloud:synthetic-executo
 `drainReason` 仅接受 `manual`（停接时默认）、`quota_low`、`maintenance`；恢复时省略。没有变更的重试不写新审计。名单带 `draining/drainReason/drainUpdatedAt/drainUpdatedBy`；未操作过的会话仍正常接单。协调者 discover 仍能看到，recommend 不推荐；在 recommend 按 `sessionId` 指定时，或 dispatch 按会话/默认云执行者直接指定时，返回 `executor_draining`。其他项目、团队之外的会话仍受原授权隔离。
 
 停接不会退役账号、停掉进程、撤销租约或订阅，也不会交接原任务；已分给原会话的队列任务和同单补充、报告、退回、催办、通过仍按原协议完成。新公共池任务由其他可接单会话领取；恢复只打开新单入口。仅在隔离项目的合成会话上做冒烟，结束后恢复接单、按原流程结案和清理；勿操作生产中在途的其他执行者。
+
+已发公司指令的跨席位只读查询、分页/全文与示例见[执行会话指令历史](./executor-session-history.md)。

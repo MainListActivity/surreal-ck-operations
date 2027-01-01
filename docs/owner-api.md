@@ -92,6 +92,7 @@
 | 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
 | 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
 | 查看本租户脱敏执行者名册（见[团队用法](coordinator-team.md)） | `sck owner mcp.session_roster.list '{}'` |
+| 按会话查已发公司指令（跨席位、同租户，支持分页或单条全文；见[执行会话指令历史](executor-session-history.md)） | `sck owner mcp.session_roster.history '{"sessionId":"cloud:exec-jiji-ops","project":"sck_company","limit":10}'` |
 | 登记已有、未归档的 Paseo 会话；可选 executorSub 绑定同租户既有执行者（详见团队文档），停用时只传 sessionId、enabled:false 及可选 expectedRevision | `sck owner mcp.session_roster.register '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab","runnerId":"mac-native","projects":["iteration_verify"],"scopes":["product.iterate"],"enabled":true,"title":"合成验收"}'` |
 | 按本租户逻辑会话暂停接收新任务或恢复（不撤当前租约） | `sck owner mcp.session_roster.set_draining '{"sessionId":"cloud:synthetic-executor","draining":true,"drainReason":"manual"}'` |
 | 释放席位的独占成员归属（不撤活动租约） | `sck owner mcp.session_roster.force_release '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab"}'` |

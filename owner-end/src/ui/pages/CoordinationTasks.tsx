@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { runCommand, outcomeText } from '../api.ts';
 import { Dialog, EmptyState, ErrorState, Field, Loading, PageHeader, timeText } from '../common.tsx';
+import { SessionHistoryPage } from '../SessionHistoryPage.tsx';
 import { PlaybookPage } from '../PlaybookPage.tsx';
 import { SeatTag } from '../SeatTag.tsx';
 import { CoordinationReport } from '../CoordinationReport.tsx';
@@ -118,6 +119,7 @@ function TaskIndex({ params }: { params:Record<string,string> }) {
     <input value={draft[key]} maxLength={128} placeholder={placeholder} onInput={e=>setDraft({...draft,[key]:e.currentTarget.value})}/></Field>;
   return <div class="page ct-page">
     <PageHeader crumbs={[{label:'老板端',href:hrefOf('today')},{label:'双身份协作'}]} title="协调任务" description="从派发到验收，查看协调者与执行者的指令、报告和回复。" actions={<>
+      <a class="button" href={hrefOf(PAGE,undefined,{view:'session-history'})}>执行会话指令历史</a>
       <a class="button" href={hrefOf(PAGE,undefined,{...selected,view:'playbook'})}>协调规范</a>
       <button type="button" onClick={()=>void list.refresh()} disabled={list.busy}>{refreshIcon} 刷新列表</button>
       <button type="button" class="primary" onClick={()=>setCreating(true)}><span aria-hidden="true">＋</span> 新建协调任务</button></>}/>
@@ -212,6 +214,7 @@ function TaskDetail({id,params}:{id:string;params:Record<string,string>}) {
 }
 
 export function CoordinationTasksPage({ route }: {route:Route}) {
+  if (!route.id && route.params.view==='session-history') return <SessionHistoryPage key={route.params.sessionId??''} sessionId={route.params.sessionId}/>;
   if (!route.id && route.params.view==='playbook') return <PlaybookPage initial={route.params} back={hrefOf(PAGE,undefined,filterArgs(filtersOf(route.params),readState(route.params.state)))}/>;
   return route.id ? <TaskDetail key={route.id} id={route.id} params={route.params}/> : <TaskIndex params={route.params}/>;
 }
