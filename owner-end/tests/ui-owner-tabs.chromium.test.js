@@ -131,7 +131,7 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
     await nav(origin+'/#coordination-tasks?view=session-history&sessionId=cloud%3Aui-history-fixture');
     await untilText('合成指令摘要');
     expect(await script('return document.body.innerText.includes("只在展开后显示")')).toBe(false);
-    await script(`document.querySelector('button[aria-expanded="false"]').click()`);
+    await script(`document.querySelector('.ct-history-row button[aria-expanded="false"]').click()`);
     await untilText('只在展开后显示的合成正文');
     expect(await script('return document.querySelectorAll(".ct-history-text img").length')).toBe(0);
     await script('document.querySelector(".ct-more button").click()');
