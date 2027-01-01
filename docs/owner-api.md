@@ -92,6 +92,7 @@
 | 列出已入职云 Agent 脱敏活跃会话 | `sck owner mcp.session.list '{}'` |
 | 按会话或主体即时联动 IdP 吊销 | `sck owner mcp.session.revoke '{"sessionId":"session-id"}'` |
 | 查看本租户脱敏执行者名册（见[团队用法](coordinator-team.md)） | `sck owner mcp.session_roster.list '{}'` |
+| 按会话查已发公司指令（跨席位、同租户，支持分页或单条全文；见[执行会话指令历史](executor-session-history.md)） | `sck owner mcp.session_roster.history '{"sessionId":"cloud:exec-jiji-ops","project":"sck_company","limit":10}'` |
 | 登记已有、未归档的 Paseo 会话；可选 executorSub 绑定同租户既有执行者（详见团队文档），停用时只传 sessionId、enabled:false 及可选 expectedRevision | `sck owner mcp.session_roster.register '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab","runnerId":"mac-native","projects":["iteration_verify"],"scopes":["product.iterate"],"enabled":true,"title":"合成验收"}'` |
 | 按本租户逻辑会话暂停接收新任务或恢复（不撤当前租约） | `sck owner mcp.session_roster.set_draining '{"sessionId":"cloud:synthetic-executor","draining":true,"drainReason":"manual"}'` |
 | 释放席位的独占成员归属（不撤活动租约） | `sck owner mcp.session_roster.force_release '{"sessionId":"paseo:6aa53eab-29fd-4c2d-97a1-69177e52e7ab"}'` |
@@ -213,5 +214,3 @@
 - 三个别名各自宣告独立受保护资源与 RFC 9728 metadata（`/.well-known/oauth-protected-resource/api/mcp/<alias>`，`scopes_supported` 精确单值），未鉴权 401 的 `WWW-Authenticate` 指向对应 metadata；令牌 `aud` 精确匹配本资源单值（规范端点仍是 `<origin>/api/mcp`，别名是 `<origin>/api/mcp/<alias>`），不接受多受众或跨资源令牌。规范端点 401 宣告标准 metadata 地址 `/.well-known/oauth-protected-resource/api/mcp`，旧嵌套及根地址继续返回原内容；未命中的 `/.well-known/*` 返回 JSON 404。`company.work` 工具清单、存量令牌保持原样。
 - `POST /api/mcp/authorization` 接受现有访问令牌 + 同一可信发行方签名的项目授权回执（`receipt_type=company.mcp.authorization.v1`，绑定 `iss/aud/sub/client_id/scope/exp/nbf/jti/approved_by/approval_ref` 与显式 `providers/projects/tasks/roles/codeProjects?`），以既有 `company_meta` 原子事务登记主体与 grant；无回执返回 202 `pending` 且不写入；已停用/撤销主体或 grant 硬锁优先，既有启用登记不覆盖、不扩大，回执重放/并发/跨主体/跨 client/过期/假签名一律拒绝。不新增工具、表或迁移（沿用 schema 078），不自动赋 owner/admin/codeProjects 或额外运维写权。
 - 完整合同、外部 `ma-auth`/`ma_hono` 已确认事实、拟新增最小配置与待确认项见 [docs/mcp-oauth-authorization.md](mcp-oauth-authorization.md)。外部配置与真实新 scope/回执签发未做，明确待验；本仓验证入口：`RUN_COORDINATION_FORK_TESTS=1 bun test owner-end/tests/mcp-scopes.fork.test.ts owner-end/tests/mcp-authorization.fork.test.ts`，单测 `cd owner-end && bun test tests/mcp-scopes.test.ts tests/mcp-authorization.test.ts tests/company-mcp.test.ts`。
-
-已发公司指令的跨席位只读查询、分页/全文与示例见[执行会话指令历史](./executor-session-history.md)。
