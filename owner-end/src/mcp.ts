@@ -907,7 +907,7 @@ function dualToolDefinitions(identity: DualActor['identity']) {
       requestKey:id.optional(),expectedRevision:z.number().int().positive().optional(),includeClosed:z.boolean().optional(),limit:z.number().int().min(1).max(100).optional(),cursor:z.string().max(500).optional(),
     }).strict()},
     {name:'coordination_team',description:'在本人活跃席位和实时场景/项目范围内发现或查看执行者名册、独占拉团或移出；只读已有会话，不新建、不启动；移出须无有效租约。',input:z.object({
-      action:z.enum(['discover','add','remove','inspect','recommend']),coordinatorId,sessionId:z.string().min(7).max(135).optional().describe('add/remove 必填：discover 返回的 cloud:<identityKey> 或 paseo:<完整已登记 UUID>'),project:id.optional(),modules:z.array(z.string().max(100)).max(32).optional(),taskType:z.string().max(64).optional(),message:z.string().max(20000).optional(),
+      action:z.enum(['discover','add','remove','inspect','recommend']),coordinatorId,sessionId:z.string().min(7).max(135).optional().describe('add/remove 必填；recommend 可选指定候选：discover 返回的 cloud:<identityKey> 或 paseo:<完整已登记 UUID>'),project:id.optional(),modules:z.array(z.string().max(100)).max(32).optional(),taskType:z.string().max(64).optional(),message:z.string().max(20000).optional(),
     }).strict()},
     workNext,
     { name:'coordination_create', description:'在本席位授权项目内创建协调任务（不进入旧员工队列），使用唯一 requestKey。', input:z.object({coordinatorId,project:id,title:z.string().min(3).max(200),message:z.string().min(1).max(20000),requestKey:id,parentTaskId:id.optional(),participantSessions:z.array(z.string().min(7).max(135)).max(100).optional()}).strict() },

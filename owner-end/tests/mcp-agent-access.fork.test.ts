@@ -406,11 +406,11 @@ run('owner wake channel: real fork + cloud /api/cmd + sck owner + dedicated coor
  expect(all).not.toContain('binding=synthetic-only');
 },60000);
 
-run('名册三命令真实 HTTP 和 sck owner CLI 双端互通，未确认/撤登后均不暴露，非老板确实 403',async()=>{
+run('名册命令真实 HTTP 和 sck owner CLI 双端互通，未确认/撤登后均不暴露，非老板确实 403',async()=>{
  const sessionId='paseo:'+crypto.randomUUID(),runnerId='mac-synthetic-roster';
  const args={sessionId,runnerId,enabled:true,projects:['prod'],scopes:['product.iterate'],title:'隔离测试会话'};
  try {
-   for(const name of ['list','register','force_release']){
+   for(const name of ['list','register','force_release','set_draining']){
      const denied=await cloud('mcp.session_roster.'+name,name==='register'?args:name==='list'?{}:{sessionId},'not-owner');
      expect(denied.status).toBe(403);
    }
@@ -422,9 +422,13 @@ run('名册三命令真实 HTTP 和 sck owner CLI 双端互通，未确认/撤�
    const registered=(await registeredPaseoSessions(db.db,runnerId)).find(r=>r.sessionId===sessionId);
    expect(registered).toBeDefined();
    await observePaseoSession(db.db,runnerId,registered!,{archived:false,online:true,status:'ready',provider:'synthetic',pendingCount:0});
+   const drain=await cloud('mcp.session_roster.set_draining',{sessionId,draining:true,drainReason:'quota_low'});
+   expect(drain.status).toBe(200);expect(drain.body.result).toMatchObject({sessionId,draining:true,changed:true});
    const cliList=await cli('mcp.session_roster.list',{});
    expect(cliList.code).toBe(0);
-   expect(cliList.body.sessions.find((s:any)=>s.sessionId===sessionId)).toMatchObject({kind:'paseo',status:'ready',online:true});
+   expect(cliList.body.sessions.find((s:any)=>s.sessionId===sessionId)).toMatchObject({kind:'paseo',status:'ready',online:true,draining:true,drainReason:'quota_low'});
+   const resume=await cli('mcp.session_roster.set_draining',{sessionId,draining:false});
+   expect(resume.code).toBe(0);expect(resume.body).toMatchObject({draining:false,drainReason:null});
    expect((await cloud('mcp.session_roster.force_release',{sessionId})).body.result.released).toBe(false);
    const free=await cli('mcp.session_roster.force_release',{sessionId});expect(free.code).toBe(0);expect(free.body.released).toBe(false);
  } finally {

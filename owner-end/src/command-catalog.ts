@@ -78,6 +78,7 @@ export const COMMAND_CATALOG: readonly CommandSpec[] = [
   c('mcp.coordination.seat.close','员工与权限','显式关闭空闲协调席位','coordinatorSub, coordinatorId, requestKey',{risk:'high'}),
   c('mcp.session_roster.list','看板与状态','只读查看本租户已启用云执行者与获准且确认未归档的本机会话','无',{readOnly:true}),
   c('mcp.session_roster.register','员工与权限','登记或停用对已有 Paseo 会话的观测许可；不会创建或启动会话','sessionId, enabled, runnerId/projects/scopes（启用必填）, title?, expectedRevision?',{risk:'high'}),
+  c('mcp.session_roster.set_draining','员工与权限','按本租户逻辑会话停接或恢复新单；保留在途指令与租约','sessionId, draining, drainReason?（manual/quota_low/maintenance）',{risk:'high'}),
   c('mcp.session_roster.force_release','员工与权限','老板解除指定会话的空闲团队归属；不撤活跃任务租约','sessionId',{risk:'high'}),
   c('mcp.playbook.get','看板与状态','查看当前协调规范、默认层与按席位拼装的预览','scope?, projects?',{readOnly:true}),
   c('mcp.playbook.set','员工与权限','按版本编辑一层规范或恢复默认，不改变授权','layer, key?, value, expectedVersion, requestKey, scope?, projects?',{risk:'high'}),

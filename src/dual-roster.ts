@@ -3,6 +3,7 @@
  * Reads and mutations below are scoped to trusted dispatch context, not a request-supplied tenant. */
 import { RecordId, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
+import { drainReasons, drainRef, drainStates, type DrainReason } from './dual-session-drain.ts';
 import { dailySafeProse } from './dual-display-text.ts';
 import { teamNoActiveLeaseSql } from './dual-team-lease.ts';
 import { isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
@@ -198,10 +199,41 @@ async function forceRelease(db:Surreal,input:Input,owner:Owner){
     {member:teamMemberRef(tenant,id),record:paseoRosterRef(tenant,id),lock:physicalRef(id),
       roster_sid:id,session_id:id,paseo_id:id.startsWith('paseo:')?id.slice(6):undefined,tenant,actor:owner.sub,audit:event()});
 }
+async function setDraining(db:Surreal,input:Input,owner:Owner){
+  fields(input,['sessionId','draining','drainReason']);
+  const {sessionId:id,draining,drainReason}=input;
+  if(!valid(id,PASEO)&&!valid(id,CLOUD))return fail('sessionId');
+  if(typeof draining!=='boolean')return fail('draining');
+  if(drainReason!==undefined&&(!draining||!drainReasons.includes(drainReason as DrainReason)))return fail('drainReason');
+  const tenant=owner.tenantId,cloud=id.startsWith('cloud:');
+  return write(db,`BEGIN;
+    ${cloud?`LET $matches=((SELECT VALUE principals FROM ONLY $registry) ?? []).filter(|$p| $p.cloudAgent.tenantId=$tenant AND $p.cloudAgent.identityKey=$identity_key);
+      LET $p=$matches[0];
+      IF array::len($matches)!=1 OR $p.enabled!=true OR $p.cloudAgent.identity!='executor' {THROW 'roster bad executor'};
+      LET $g=SELECT subject,enabled,projects FROM ONLY type::record('company_meta','coordination:grant:'+$p.sub);
+      LET $f=SELECT subject,state FROM ONLY type::record('company_meta','mcp_agent_revoke:sub:'+$p.sub);
+      IF $g.subject!=$p.sub OR $g.enabled!=true OR array::len($g.projects ?? [])=0 OR ($f!=NONE AND ($f.state!='confirmed' OR $f.subject!=$p.sub)) {THROW 'roster bad executor'};`:
+    `LET $r=SELECT kind,tenantId,sessionId,enabled,confirmedActive,archived FROM ONLY $native;
+      IF $r.kind!='dual_paseo_roster' OR $r.tenantId!=$tenant OR $r.sessionId!=$roster_sid OR $r.enabled!=true OR $r.confirmedActive!=true OR $r.archived!=false {THROW 'roster bad executor'};`}
+    LET $old=SELECT * FROM ONLY $record;
+    IF $old!=NONE AND ($old.kind!='dual_session_drain' OR $old.tenantId!=$tenant OR $old.sessionId!=$roster_sid) {THROW 'roster conflict'};
+    LET $changed=($old.draining ?? false)!=$draining OR $old.drainReason!=$reason;
+    LET $at=<string>time::now();
+    IF $changed {
+      UPSERT ONLY $record SET kind='dual_session_drain',tenantId=$tenant,sessionId=$roster_sid,draining=$draining,drainReason=$reason,drainUpdatedAt=$at,drainUpdatedBy=$actor RETURN NONE;
+      CREATE ONLY $audit CONTENT {kind:'dual_session_roster_event',action:'set_draining',tenantId:$tenant,sessionId:$roster_sid,actor:$actor,
+        previousDraining:($old.draining ?? false),previousDrainReason:$old.drainReason,draining:$draining,drainReason:$reason,at:$at} RETURN NONE;
+    };
+    RETURN {rosterAck:{sessionId:$roster_sid,changed:$changed,draining:$draining,drainReason:($reason ?? NULL),
+      drainUpdatedAt:(IF $changed {$at} ELSE {$old.drainUpdatedAt} ?? NULL),drainUpdatedBy:(IF $changed {$actor} ELSE {$old.drainUpdatedBy} ?? NULL)}}; COMMIT;`,
+    {actor:owner.sub,tenant,registry:MCP_PRINCIPALS_RECORD,identity_key:id.slice(6),native:paseoRosterRef(tenant,id),record:drainRef(tenant,id),
+      roster_sid:id,draining,reason:draining?(drainReason??'manual'):undefined,audit:event()});
+}
 type CloudList=(db:Surreal,tenant:string)=>Promise<object[]>;
 export async function ownerSessionRoster(db:Surreal,command:string,input:Input,owner:Owner,cloud:CloudList):Promise<object>{
   if(owner?.kind!=='owner'||!valid(owner.tenantId,IDENT)||!valid(owner.sub,IDENT))return denied();
   switch(command){
+    case 'mcp.session_roster.set_draining':return setDraining(db,input,owner);
     case 'mcp.session_roster.register':return register(db,input,owner);
     case 'mcp.session_roster.force_release':return forceRelease(db,input,owner);
     case 'mcp.session_roster.list':{
@@ -210,7 +242,8 @@ export async function ownerSessionRoster(db:Surreal,command:string,input:Input,o
         status,online,observedAt,ownerTitle,title,provider,model,reasoning,pendingCount FROM ${range}
         WHERE kind='dual_paseo_roster' AND tenantId=$tenant AND enabled=true AND archived!=true ORDER BY sessionId;`,{tenant:owner.tenantId});
       const paseo=rows.map(r=>paseoRosterView(r)).filter(s=>s!==undefined);
-      return {sessions:[...await cloud(db,owner.tenantId),...paseo]};
+      const states=await drainStates(db,owner.tenantId,paseo.map(r=>r.sessionId));
+      return {sessions:[...await cloud(db,owner.tenantId),...paseo.map(r=>({...r,...states.get(r.sessionId)}))]};
     }
     default:return fail('command');
   }
