@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { RecordId, Surreal } from 'surrealdb';
 import { CompanyDatabase } from '../../src/database.ts';
-import { COORDINATION_LIVE_FIELDS, COORDINATION_TASK_FIELDS, CoordinationDesk, buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, coordinationTaskOf, readCoordinationSeats, readCoordinationSnapshot } from '../../src/coordination.ts';
+import { COORDINATION_LIVE_FIELDS, COORDINATION_TASK_FIELDS, CoordinationDesk, summarizeCoordinationCosts, buildCoordinationSnapshot, coordinationFactOf, coordinationLiveOf, coordinationTaskOf, readCoordinationSeats, readCoordinationSnapshot } from '../../src/coordination.ts';
 import { OutboundMessageStore } from '../../src/outbound-messages.ts';
 import { isoDateTimeOf } from '../../src/iso-time.ts';
 import { mcpPrincipalUpsert } from '../../src/mcp-principals.ts';
@@ -386,9 +386,30 @@ run('SQL 快照与对全部审计和活动事实的完整重放一致；同一�
     ...(liveRows ?? []).flatMap(row => { const fact = coordinationLiveOf(taskKey(row.task), row); return fact ? [fact] : []; }),
   ];
   const tasks = (taskRows ?? []).map(coordinationTaskOf);
-  const replay = buildCoordinationSnapshot(tasks, facts, now, scope);
+  // SQL 快照还读取成本和处理原因。用独立全表读取补全相同的重放输入。
+  const [costs, resolutions] = await company.db.query<[
+    Array<{ task: unknown; cost: Record<string, unknown> }>,
+    Array<{ task: unknown; reason: string }>,
+  ]>("SELECT task, cost FROM task_cost; SELECT task, reason FROM company_meta WHERE kind = 'coordination_resolution';");
+  const replayWithCosts = (events: typeof facts) => {
+    const snapshot = buildCoordinationSnapshot(tasks, events, now, scope);
+    for (const row of snapshot.tasks) {
+      const cost = costs.find(item => taskKey(item.task) === row.id)?.cost;
+      if (cost) {
+        row.task_cost = cost;
+        row.elapsed_seconds = typeof cost.elapsedSeconds === 'number' ? cost.elapsedSeconds : null;
+      }
+      for (const item of resolutions.filter(item => taskKey(item.task) === row.id)) {
+        const reason = item.reason ?? 'unknown';
+        row.block_reasons[reason] = (row.block_reasons[reason] ?? 0) + 1;
+      }
+    }
+    snapshot.cost_summary = summarizeCoordinationCosts(snapshot.tasks);
+    return snapshot;
+  };
+  const replay = replayWithCosts(facts);
   expect(fromSql).toEqual(replay);
-  expect(buildCoordinationSnapshot(tasks, [...facts].reverse(), now, scope)).toEqual(replay);
+  expect(replayWithCosts([...facts].reverse())).toEqual(replay);
   // 时间先于版本：较早时间的版本 9 不胜出；同一时间的版本 6 胜出；运行时活动更晚，成为最近进展。
   expect(fromSql.tasks.find(t => t.id === id)).toMatchObject({ holder: 'synthetic-replay', lease: 'active',
     progressAt: new Date(clock * 1000).toISOString(), progress: { action: 'agent_activity' }, activity: { action: 'agent_activity' },
