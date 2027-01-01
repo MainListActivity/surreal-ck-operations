@@ -9,7 +9,7 @@ import { redactDiagnosticLog } from './diagnostic-log-redaction.ts';
 import { retryAfterSessionRecovery, type SessionRecovery } from '../db-session-error.ts';
 import type { HostExecInput } from './host-exec.ts';
 import { MCP_EXECUTOR_WAKE_JOB,MCP_CLOUD_ASSET_JOB,parseMcpCloudAssetJobInput } from '../mcp-bound-jobs.ts';
-import { PASEO_WAKE_JOB,parsePaseoWakeEnvelope } from '../dual-paseo-wake.ts';
+import { PASEO_WAKE_JOB,matchesPaseoNativeRunner,parsePaseoWakeEnvelope,paseoWakeSettlement } from '../dual-paseo-wake.ts';
 import { resolveComputeAsset } from './compute-assets.ts';
 import { cloudAssetNeedOf } from '../mcp-cloud-diagnose.ts';
 
@@ -329,7 +329,7 @@ export class OpsJobRunner {
     // Retired jobs may still arrive from a rolling-release peer. Claim only to mark
     // them failed; never invoke a host, browser, or webhook through the runner.
     if(row.command===MCP_EXECUTOR_WAKE_JOB)return true;
-    if(row.command===PASEO_WAKE_JOB){try{const envelope=parsePaseoWakeEnvelope(jobInput(row.input)); if(!envelope)return true; if(envelope.runnerId===this.deps.runner)return true; const [stamp]=await this.deps.db.query<[string]>('RETURN <string>time::now();'); return Date.parse(stamp)>createdAtMs(row.created_at)+20000;}catch{return false;}}
+    if(row.command===PASEO_WAKE_JOB){try{const envelope=parsePaseoWakeEnvelope(jobInput(row.input)); if(!envelope)return true; if(matchesPaseoNativeRunner(envelope.runnerId,this.deps.runner))return true; const [stamp]=await this.deps.db.query<[string]>('RETURN <string>time::now();'); return Date.parse(stamp)>createdAtMs(row.created_at)+20000;}catch{return false;}}
     if(row.command===MCP_CLOUD_ASSET_JOB){
       try{
         const job=parseMcpCloudAssetJobInput(jobInput(row.input));
@@ -373,6 +373,10 @@ export class OpsJobRunner {
 
     // 写回按原条件重发：`WHERE state = 'running' AND runner = $runner` 保证幂等——
     // 若副作用已执行而写回丢失（生产 dbd9adb9 等卡在 running 的根因），恢复后只补写状态，不重跑真实作业。
+    if(row.command===PASEO_WAKE_JOB){
+      const settle=paseoWakeSettlement(db,row.id,runner,row.actor,row.input,outcome);
+      if(settle)return await settle().catch((error:unknown)=>this.writeWithScopeRecovery(settle,error));
+    }
     const [written] = outcome.state === 'done'
       ? await db.query<[unknown[]]>(DONE_SQL, { id: row.id, runner, result: outcome.result })
           .catch((error: unknown) => this.writeWithScopeRecovery(

@@ -14,10 +14,16 @@ export type WakeState=typeof states[number];
 export interface WakeFact {at:string;kind:WakeKind;status:WakeState;reason?:string}
 const internalReasons=new Set(['wake_channel_retired','wake_timeout','bridge_unavailable','binding_unavailable','delivery_unconfirmed','delivery_refused','webhook_unavailable','target_changed','session_revoked','permission_denied','release_unconfirmed','already_in_flight']);
 const publicReason=(value:unknown):string|undefined=> typeof value==='string'&&internalReasons.has(value)?value:safeWakeResult({reason:value}).reason;
+// An observation of an explicitly selected, owner-opted-in Paseo session, NOT an account wake-channel setting.
+const paseoStates=['sent','busy','needs_attention','archived','forbidden','offline','failed','pending'] as const;
+export type PaseoWakeStatus=typeof paseoStates[number];
+export const isPaseoWakeStatus=(s:unknown):s is PaseoWakeStatus=>paseoStates.includes(s as PaseoWakeStatus);
+type PaseoFact={at:string;kind:'paseo';status:PaseoWakeStatus};
 /** Allowlist before publishing observations, even when reading an old/malformed record. */
-export function safeWakeFact(value:unknown):WakeFact|undefined{
+export function safeWakeFact(value:unknown):WakeFact|PaseoFact|undefined{
  if(!value||typeof value!=='object')return;
  const r=value as Record<string,unknown>,at=isoDateTimeOf(r.at),kind=r.kind,status=r.status;
+ if(at&&kind==='paseo'&&isPaseoWakeStatus(status))return {at,kind,status};
  if(!at||(kind!=='pull_only'&&kind!=='webhook'&&kind!=='runner_web_bridge')||!states.includes(status as WakeState))return;
  return {at,kind,status:status as WakeState,...(publicReason(r.reason)?{reason:publicReason(r.reason)}:{})};
 }
