@@ -11,14 +11,16 @@ import { ownerSessionRoster } from './dual-roster.ts';
 import { ownerCloudRoster } from './dual-team.ts';
 import { ownerDualSeat } from './dual-seats.ts';
 import { ownerCoordinationList } from './owner-coordination-list.ts';
-import { ownerDailyReport, requestDailyReport } from './daily-report.ts';
+import { ownerDailyReport } from './daily-report.ts';
+import { ownerDailyReporterConfig } from './daily-reporter.ts';
+import { listTenantDailyRequests, requestTenantDailyReport } from './daily-report-schedule.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
 
 import { executorWakeChannelView, parseExecutorWakeChannel, hasRetiredExecutorWakeChannel } from './executor-wake-channel.ts';
 import { canonicalJson } from './command-guard.ts';
 import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.set_enabled', 'mcp.coordination.cancel', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.session_roster.list', 'mcp.session_roster.history', 'mcp.session_roster.register', 'mcp.session_roster.force_release', 'mcp.session_roster.set_draining', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request']);
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.set_enabled', 'mcp.coordination.cancel', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.session_roster.list', 'mcp.session_roster.history', 'mcp.session_roster.register', 'mcp.session_roster.force_release', 'mcp.session_roster.set_draining', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request', 'mcp.daily_report.config.get', 'mcp.daily_report.config.set']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
@@ -293,8 +295,22 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
     return ownerCancel(db,agentInput,{kind:'owner',sub:actor,tenantId:trustedTenant});
   }
   if (command === 'mcp.coordination.list') return ownerCoordinationList(db,input,trustedTenant);
-  if (command === 'mcp.daily_report.list') return ownerDailyReport(db,agentInput,trustedTenant);
-  if (command === 'mcp.daily_report.request') return requestDailyReport(db,agentInput,actor,undefined,trustedTenant);
+  if(command.startsWith('mcp.daily_report.')){
+    if(!trustedTenant)throw new CompanyError('not_configured','老板端未配置公司租户');
+    if(command==='mcp.daily_report.config.get'||command==='mcp.daily_report.config.set')return ownerDailyReporterConfig(db,command,agentInput,trustedTenant,actor);
+    if(command==='mcp.daily_report.request'){
+      if(Object.keys(agentInput).some(k=>!['requestKey','note'].includes(k))||typeof agentInput.requestKey!=='string'||!MCP_PRINCIPAL_SUB.test(agentInput.requestKey)||
+         (agentInput.note!==undefined && (typeof agentInput.note!=='string'||agentInput.note.length>200)))throw new CompanyError('invalid','需要 requestKey，可选简短 note；不得指定其他主体、日期或租户');
+      return requestTenantDailyReport(db,trustedTenant,agentInput.note as string|undefined,agentInput.requestKey);
+    }
+    if(command==='mcp.daily_report.list'&&agentInput.action==='requests'){
+      if(Object.keys(agentInput).some(k=>k!=='action'&&k!=='limit')||(agentInput.limit!==undefined&&
+        (!Number.isSafeInteger(agentInput.limit)||Number(agentInput.limit)<1||Number(agentInput.limit)>50)))throw new CompanyError('invalid','仅能读取当前租户待报');
+      const requests=await listTenantDailyRequests(db,trustedTenant);
+      return {...requests,items:requests.items.slice(0,Number(agentInput.limit??50))};
+    }
+    if(command==='mcp.daily_report.list')return ownerDailyReport(db,agentInput,trustedTenant);
+  }
   if (command === 'mcp.coordination.audit') return ownerAudit(db,input,reportStore,trustedTenant);
   if (command === 'mcp.coordination.open') {
     if (input.coordinator === undefined) return ownerOpen(db,input,actor,trustedTenant);

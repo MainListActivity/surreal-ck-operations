@@ -44,7 +44,8 @@ run('默认模板和稳定预览：全局六条红线；公司三端、自然 dr
   const a=await get(tenant,{scope:'product.iterate',projects:['sck_company','alpha']});
   expect(a.version).toBe(0);expect(a.updatedAt).toBeNull();expect(a.updatedBy).toBeNull();expect(a.current).toEqual(a.defaults);
   expect(a.projectIds).toEqual(['alpha','beta','sck_company']);expect(a.hash).toBe(isoHash(a.preview.playbookMarkdown));
-  for(const x of ['协调者','commit','push','nudge','accept','证据','凭据','24h','VPS','Worker','Mac','confirmed','自然 drain','MCP Events','云端 Webhook','游标轮询','pull_only','严禁通过浏览器操作给云端执行者发消息'])expect(a.preview.playbookMarkdown).toContain(x);
+  for(const x of ['协调者','commit','push','nudge','accept','证据','凭据','结案无需另写席位日报','老板指定的主笔','VPS','Worker','Mac','confirmed','自然 drain','MCP Events','云端 Webhook','游标轮询','pull_only','严禁通过浏览器操作给云端执行者发消息'])expect(a.preview.playbookMarkdown).toContain(x);
+  expect(a.preview.playbookMarkdown).not.toContain('收到日报提示后及时发布');
   expect(await seatPlaybook(second,{tenantId:tenant,scope:'product.iterate',projects:['alpha','sck_company','alpha']})).toEqual(a.preview);
   const [rows]=await db.query<[unknown[]]>("SELECT id FROM company_meta WHERE kind='dual_playbooks';");expect(rows).toHaveLength(0);
 });
@@ -113,7 +114,7 @@ run('双身份模板：旧头兼容、按租户/项目选文、同文同指纹�
   const d=await executorPlaybook(db,t,'product.iterate','sck_company',undefined);
   if(typeof d.markdown!=='string')throw new Error('首次领取必须包含执行规范正文');
   expect(e.playbookHash).toBe(d.hash);expect(e.preview.playbookMarkdown).toBe(d.markdown);
-  for(const text of ['touchedModules','公司 fork','强杀 Mac native-runner','VPS','Worker','Claude'])expect(d.markdown).toContain(text);
+  for(const text of ['touchedModules','公司 fork','强杀 Mac native-runner','VPS','Worker','Claude','daily_report.due','不用 work_next','ISO-8601','区分已验收、待回复'])expect(d.markdown).toContain(text);
   const args={identity:'executor',layer:'project',key:'alpha',value:'工程专用 A，不是协调规则',expectedVersion:0,requestKey:'exec-edit-a'};
   const a=await edit(second,t,args);expect(a.current.executor.projects.alpha).toBe(args.value);
   expect((await edit(second,t,args)).version).toBe(1);

@@ -11,7 +11,6 @@ import { teamMemberRef } from './dual-roster.ts';
 import { executorSession,executorSlot,seatSession,seatParticipantSessions,sessionChecksSql,sessionCheckVars } from './dual-session-access.ts';
 import { affinityDispatch,affinitySubmit,affinityTransition,type AffinityMemory } from './dual-team-affinity.ts';
 import { queuePaseoWake } from './dual-paseo-wake.ts';
-import { dailyReportHint } from './daily-report.ts';
 import { coordinationRecord } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, mcpPrincipalsOf } from './mcp-principals.ts';
 import { cloudAgentScopes, isMcpScenarioScope, type McpScenarioScope } from './mcp-scopes.ts';
@@ -825,17 +824,6 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
     if(tool==='task_submit'||tool==='task_block')return stillAuthorized(await receive(db,a,tool,args,store));
     return denial();
   }
-  const withDailyHint=async(result:Output):Promise<Output>=>{
-    try{return {...result,dailyReportHint:await dailyReportHint(db,actor)};}
-    catch(error){
-      // A hint is not the write receipt. An accept may already have committed; do not
-      // report it as unexecuted solely because this supplementary read failed, and
-      // never manufacture an up_to_date result without facts. stillAuthorized below
-      // continues to enforce any identity/grant change before returning the receipt.
-      if(error instanceof CompanyError&&error.code==='forbidden')throw error;
-      return {...result,dailyReportHintUnavailable:true,dailyReportHintRetry:'请重读 work_next 或 coordination_progress 获取日报提示；原操作回执有效。'};
-    }
-  };
   if(tool==='coordination_create')return stillAuthorized(await open(db,args,a.sub,a));
   if(tool==='coordination_dispatch'){
     const trace={attempts:0}; // Actual business-write attempts; preflight conflicts have zero.
@@ -849,7 +837,7 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
       if(!w&&result.state==='queued'&&['dispatch','supplement','rework','next'].includes(String(args.action))){
         return await stillAuthorized({...result,deliveryHint:'工作已入队，未收到主动通知回执；请按派单项目、已授权场景和逻辑会话拉取。'});
       }
-      return await stillAuthorized(args.action==='accept'?await withDailyHint(result):result);
+      return await stillAuthorized(result);
     } catch(error){
       if(error instanceof CompanyError && error.code==='conflict')logDispatchConflict(error,args.action,trace.attempts);
       throw error;
@@ -858,12 +846,11 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   if(['coordination_progress','coordination_task','work_next'].includes(tool)){
     if(args.claim===true)return denial();
     const result=await desk(db,a,tool,args,store);
-    // Read-only hint preserves task queue status/next and the existing blocked/awaiting_reply priority.
     if(tool==='coordination_progress'){
       const p=await seatPlaybook(db,a);
       result.playbook={version:p.playbookVersion,hash:p.playbookHash};
     }
-    return stillAuthorized(tool==='coordination_task'?result:await withDailyHint(result));
+    return stillAuthorized(result);
   }
   return denial();
 }

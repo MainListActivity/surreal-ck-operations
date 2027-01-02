@@ -12,6 +12,8 @@
 
 dual.task.available 的过滤参数仅为获准项目和可选泳道。事件只含 taskId、version、project、eventKind、可选 lane、at；正文必须由执行者调用 work_next(claim=true) 领取。Poll 使用不透明受绑定的 cursor、maxEvents，null 从当前水位开始；不领取任务、不续租。日志每租户有界保留。Webhook 支持有界 TTL、取消订阅、回放和去重。换密钥时遵循 SDK 2.6 的 300000ms 双签宽限且不超过订阅授权有效期；同一主体、URL、会话、权限修订和密钥的成功验证缓存最长 1 小时且不超过原验证授权有效期，同时限制验证请求洪泛；密封值由云端已有高熵代理密钥独立派生的 AES-GCM 子键保护，密钥轮换不会向数据库或日志暴露订阅秘密。
 
+另有独立的 `daily_report.due` 事件，仅开放给老板指定的日报主笔。它使用同一连接，但需单独发现和订阅（项目固定为 `sck_company`）；既不改变既有 `dual.task.available` 订阅，也不调用 `work_next`。权限、事件、游标、订阅和送达均分别校验；收到通知不等于已归档。见[全公司日报](tenant-daily-report.md)。
+
 派工提交后优先尝试匹配的活跃 Events 订阅；匹配项投递失败不回滚或改用第二条运输路径。无活跃匹配时，仅对已配置的静态 wakeChannel:webhook 由 VPS 直接使用许可配置投递；pull_only 执行者按自身周期领取。若原静态配置引用了授权头秘密，VPS 必须经老板授权具备对应的 SCK_WAKE_WEBHOOK_AUTH_<REF> 配置；缺失即 fail-closed，不向 Mac 取密钥或回退 Mac 投递。
 
 ## 验证顺序（仅合成隔离主体）

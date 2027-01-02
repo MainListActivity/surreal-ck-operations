@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {reportWindowText} from '../src/ui/local-time.ts';
+import {reportLocalText,reportWindowText} from '../src/ui/local-time.ts';
 // Bun caches its local timezone after initializing Date/Intl. Separate cold processes
 // exercise the real client-local time helpers and rendered shared window component.
 function probe(zone:string){
@@ -15,7 +15,8 @@ test('timestamps on UTC- and UTC+ clients use local calendar and clock',()=>{
  expect(la.clock).toBe('17:02');expect(la.date).toBe('2026-12-29');
  const tokyo=probe('Asia/Tokyo');
  expect(tokyo.zone).toBe('Asia/Tokyo');expect(tokyo.localTime).toBe('2026-12-30 10:02');
- expect(tokyo.clock).toBe('10:02');expect(tokyo.defaultRequestDate).toBe('2026-12-31');
+ expect(tokyo.clock).toBe('10:02');expect(tokyo.inlineProse).toBe('事件：2026-12-30 10:02:03.456123 UTC+09:00，另记 2026-12-30 10:02:03 UTC+09:00。');
+ expect(la.inlineProse).toContain('2026-12-29 17:02:03.456123 UTC-08:00');
 });
 test('rolling window stays 24 exact hours over spring forward and fall back, with each actual offset',()=>{
  const ny=probe('America/New_York');
@@ -30,4 +31,9 @@ test('actual shared report window view has local generation time and exact bound
  expect(reportWindowText(undefined,'2026-12-30T00:00:00Z',24)).toBeUndefined();
  expect(reportWindowText('invalid','2026-12-30T00:00:00Z',24)).toBeUndefined();
  expect(reportWindowText('2026-12-29T01:00:00Z','2026-12-30T00:00:00Z',24)).toBeUndefined();
+});
+
+test('日报显示层只转换完整时刻，不改地址、日期键、无时区值和无效日期',()=>{
+ for(const raw of ['2026-12-30','2026-12-30T01:02:03','2027-02-30T10:00:00Z','https://example.test/2026-12-30T01:02:03Z',
+   'ref_2026-12-30T01:02:03Z','2027-01-01T24:59:59Z'])expect(reportLocalText(raw)).toBe(raw);
 });

@@ -12,6 +12,9 @@ import {CompanyDatabase} from '../../src/database.ts';
 import {installNodeHost} from '../../src/host-node.ts';
 import {coordinationRecord} from '../../src/coordination.ts';
 import {MCP_PRINCIPALS_RECORD} from '../../src/mcp-principals.ts';
+import {ownerDailyReporterConfig} from '../../src/daily-reporter.ts';
+import {dailyReportWindow,dailyDbNow,DAILY_DUE_EVENT,dailyJournalRef} from '../../src/daily-report-clock.ts';
+import {tickTenantDailyReport,requestTenantDailyReport,listTenantDailyRequests} from '../../src/daily-report-schedule.ts';
 import {ownerOpen} from '../../src/dual-queue.ts';
 import {manageAgentPermissions} from '../../src/mcp-agent-permissions.ts';
 import {mcpAgentOwnerCommand} from '../../src/mcp-agent-access.ts';
@@ -33,6 +36,8 @@ const subjects=[
  {sub:'executor-static-webhook',identity:'executor',projects:[project],lanes:['red']},
  {sub:'executor-ttl',identity:'executor',projects:[project],lanes:['red']},
  {sub:'executor-rotation',identity:'executor',projects:[project],lanes:['red']},
+ {sub:'executor-daily-fixture',identity:'executor',projects:['sck_company']},
+ {sub:'executor-daily-peer',identity:'executor',projects:['sck_company']},
 ];
 const c=subjects[0].sub, e1=subjects[1].sub, e2=subjects[2].sub, x=subjects[3].sub, y=subjects[4].sub;
 let db:Surreal,company:CompanyDatabase,proc:ReturnType<typeof Bun.spawn>,dir:string,url:string,key:KeyFixture,origin:string;
@@ -418,3 +423,122 @@ run('HTTP refresh challenge cache exact binding, secret rotate dual-sign, reject
    result(await unsubscribe(subject,u));
  }finally{deps.eventsHost=original;}
 },60000);
+
+test('daily scheduling uses fixed UTC−8 across US DST, year rollover and independent manual window',()=>{
+  for(const [now,date] of [['2027-03-15T08:00:00.000Z','2027-03-14'],['2027-11-08T08:00:00.000Z','2027-11-07'],['2027-01-01T08:00:00.000Z','2026-12-31'],['2028-03-01T08:00:09.000Z','2028-02-29']]){
+    const w=dailyReportWindow(new Date(now!));expect(w.date).toBe(date!);expect(w.windowStart).toBe(date+'T08:00:00.000Z');expect(Date.parse(w.windowEnd)-Date.parse(w.windowStart)).toBe(86_400_000);
+  }
+  expect(dailyReportWindow(new Date('2027-01-03T07:59:59.999Z')).date).toBe('2027-01-01');
+  expect(dailyReportWindow(new Date('2027-01-03T08:00:00Z')).date).toBe('2027-01-02');
+  expect(dailyReportWindow(new Date('2027-01-03T08:00:00Z'),0,'manual')).toMatchObject({date:'2027-01-03',windowEnd:'2027-01-03T08:00:00.000Z'});
+  expect(dailyReportWindow(new Date('2027-01-03T09:29:59.999Z'),90).date).toBe('2027-01-01');
+  expect(dailyReportWindow(new Date('2027-01-03T09:30:00Z'),90).date).toBe('2027-01-02');
+});
+
+run('separate opt-in, real fork scheduler and HTTP MCP daily due: silent day, same-day recovery, one receipt, expiry and revoke',async()=>{
+ const reporter='executor-daily-fixture',peer='executor-daily-peer',p='sck_company';
+ const delivery={mode:'webhook',url:syntheticURL('daily-only'),secret:fixtureSecret};
+ const params={name:DAILY_DUE_EVENT,arguments:{project:p},delivery};
+ const ordinary={...params,name};
+ const first=received.length;
+ expect((await tickTenantDailyReport(db,tenant,host)).scheduled.status).toBe('no_reporter');
+ expect(result(await rpc(reporter,'events/list')).events.map((x:any)=>x.name)).toEqual([name]);
+ expectDenied(await rpc(reporter,'events/subscribe',params));
+ const taskSub=result(await rpc(reporter,'events/subscribe',ordinary)); // explicit, prior coding subscription must remain intact
+ const grant=await ownerDailyReporterConfig(db,'mcp.daily_report.config.set',{reporterSub:reporter,expectedRevision:0,requestKey:nowKey()},tenant,'fixture-owner');
+ expect(grant.bindingRevision).toBe(1);
+ expect(result(await rpc(reporter,'events/list')).events.map((x:any)=>x.name)).toContain(DAILY_DUE_EVENT);
+ expect(result(await rpc(peer,'events/list')).events.map((x:any)=>x.name)).not.toContain(DAILY_DUE_EVENT);
+ expectDenied(await rpc(peer,'events/subscribe',params));expectDenied(await rpc(reporter,'events/subscribe',{...params,arguments:{project:p,lane:'red'}}));
+ const pollQ={name:DAILY_DUE_EVENT,arguments:{project:p}};
+ const reportStart=result(await rpc(reporter,'events/poll',pollQ)).cursor, codeStart=result(await rpc(reporter,'events/poll',{name,arguments:{project:p}})).cursor;
+ expectDenied(await rpc(reporter,'events/poll',{...pollQ,cursor:codeStart}));
+ expectDenied(await rpc(reporter,'events/poll',{name,arguments:{project:p},cursor:reportStart}));
+ const scheduled=dailyReportWindow(await dailyDbNow(db));
+ const stamp=new Date(Date.parse(scheduled.windowStart)+60_000).toISOString();
+ const seed=async(action:string,at:string)=>db.query('CREATE ONLY $ref CONTENT $row;',{
+  ref:new RecordId('audit','dual:synthetic-due:'+nowKey()),row:{kind:'dual_event',tenantId:tenant,project:p,taskId:'synthetic-daily-fixture',action,at}});
+ await seed('nudge',stamp);await seed('heartbeat',stamp);
+ expect((await tickTenantDailyReport(db,tenant,host)).scheduled.status).toBe('quiet');
+ expect(received.slice(first).filter(x=>x.body.name===DAILY_DUE_EVENT)).toHaveLength(0);
+ // Move the fixture only into a new evaluation window after an empty day.
+ await db.query('UPDATE ONLY $ref UNSET quietCut;', {ref:dailyJournalRef(tenant)});
+ await seed('claim',stamp);
+ const [l,r]=await Promise.all([tickTenantDailyReport(db,tenant,host),tickTenantDailyReport(db,tenant,host)]);
+ expect(l.scheduled.idempotencyKey).toBe(r.scheduled.idempotencyKey);
+ expect(l.scheduled.status).toBe('pending');expect(r.scheduled.status).toBe('pending');
+ expect(received.slice(first).filter(x=>x.body.name===DAILY_DUE_EVENT)).toHaveLength(0); // code-only subscriber never woke
+ expect((await listTenantDailyRequests(db,tenant)).items).toHaveLength(1);
+ const dailySub=result(await rpc(reporter,'events/subscribe',params));
+ expect(dailySub.id).not.toBe(taskSub.id);
+ const verify=received.slice(first).filter(x=>x.endpoint==='/daily-only'&&x.body.type==='verification');
+ expect(verify.length).toBe(2); // same endpoint/key; separate confirmation for a new event type
+ expect(verify.every(x=>x.sigOK)).toBe(true);
+ await tickTenantDailyReport(db,tenant,host);
+ const receipts=received.slice(first).filter(x=>x.body.name===DAILY_DUE_EVENT);
+ expect(receipts).toHaveLength(1);
+ expect(receipts[0]!.subscription).toBe(dailySub.id);expect(receipts[0]!.sigOK).toBe(true);
+ expect(receipts[0]!.body.data).toEqual({project:p,eventKind:DAILY_DUE_EVENT,mode:'scheduled',date:scheduled.date,windowStart:scheduled.windowStart,
+   windowEnd:scheduled.windowEnd,idempotencyKey:l.scheduled.idempotencyKey});
+ const state=(await listTenantDailyRequests(db,tenant)).items;
+ expect(state[0]?.status).toBe('delivered');
+ const duePoll=result(await rpc(reporter,'events/poll',{...pollQ,cursor:reportStart}));expect(duePoll.events).toHaveLength(1);
+ const codePoll=result(await rpc(reporter,'events/poll',{name,arguments:{project:p},cursor:codeStart}));expect(codePoll.events).toHaveLength(0);
+ const again=await tickTenantDailyReport(db,tenant,host);expect(again.scheduled.status).toBe('delivered');
+ expect(received.slice(first).filter(x=>x.body.name===DAILY_DUE_EVENT)).toHaveLength(1);
+ await seed('dispatch',new Date(Date.now()-1000).toISOString());
+ const id=nowKey(),man=await requestTenantDailyReport(db,tenant,undefined,id),dup=await requestTenantDailyReport(db,tenant,undefined,id);
+ expect(man).toEqual(dup);expect(man.mode).toBe('manual');expect(man.status).toBe('pending');
+ // Simulate downtime past its deadline in the private test DB; expired events
+ // are never sent/replayed, including via a later refresh/poll.
+ await db.query(`UPDATE ONLY $ref SET entries=entries.map(|$e| IF $e.key=$key {
+   object::extend($e,{expiresAt:'2001-01-01T00:00:00.000Z'}) } ELSE { $e });`,{ref:dailyJournalRef(tenant),key:man.idempotencyKey});
+ expect((await listTenantDailyRequests(db,tenant)).items.some(x=>x.idempotencyKey===man.idempotencyKey)).toBe(false);
+ await tickTenantDailyReport(db,tenant,host);expect(received.slice(first).filter(x=>x.body.name===DAILY_DUE_EVENT)).toHaveLength(1);
+ const next=await requestTenantDailyReport(db,tenant,undefined,nowKey());expect(next.status).toBe('pending');
+ await ownerDailyReporterConfig(db,'mcp.daily_report.config.set',{reporterSub:null,expectedRevision:grant.revision,requestKey:nowKey()},tenant,'fixture-owner');
+ expectDenied(await rpc(reporter,'events/poll',pollQ));expectDenied(await rpc(reporter,'events/subscribe',params));
+ expect((await tickTenantDailyReport(db,tenant,host)).scheduled.status).toBe('no_reporter');
+ expect(received.slice(first).filter(x=>x.body.name===DAILY_DUE_EVENT)).toHaveLength(1);
+ expect(result(await rpc(reporter,'events/subscribe',ordinary)).id).toBe(taskSub.id);
+ // Transfer a delivered-but-not-archived round to a new writer. Its coding
+ // subscription and the former writer's acknowledgement do not authorize delivery.
+ const active=await ownerDailyReporterConfig(db,'mcp.daily_report.config.set',{reporterSub:peer,expectedRevision:grant.revision+1,requestKey:nowKey()},tenant,'fixture-owner');
+ const changed=await tickTenantDailyReport(db,tenant,host);
+ expect(changed.scheduled.status).toBe('pending');expect(changed.scheduled.idempotencyKey).not.toBe(l.scheduled.idempotencyKey);
+ expect(changed.scheduled.windowEnd).toBe(l.scheduled.windowEnd);expect(changed.delivered).toBe(0);
+ const peerId=result(await rpc(peer,'events/subscribe',params)).id;expect(peerId).not.toBe(dailySub.id);
+ expect((await tickTenantDailyReport(db,tenant,host)).delivered).toBe(1);
+ const last=()=>received.filter(x=>x.body.name===DAILY_DUE_EVENT).at(-1)!;
+ expect(last().subscription).toBe(peerId);expect(last().body.data.idempotencyKey).toBe(changed.scheduled.idempotencyKey);
+ // Revoke then restore the *same subject*. The previous grant's opt-in does not
+ // become live again. New confirmation is required at the exact same HTTPS endpoint.
+ const cleared=await ownerDailyReporterConfig(db,'mcp.daily_report.config.set',{reporterSub:null,expectedRevision:active.revision,requestKey:nowKey()},tenant,'fixture-owner');
+ const renewed=await ownerDailyReporterConfig(db,'mcp.daily_report.config.set',{reporterSub:peer,expectedRevision:cleared.revision,requestKey:nowKey()},tenant,'fixture-owner');
+ const againChanged=await tickTenantDailyReport(db,tenant,host);expect(againChanged.delivered).toBe(0);expect(againChanged.scheduled.status).toBe('pending');
+ expect(againChanged.scheduled.idempotencyKey).not.toBe(changed.scheduled.idempotencyKey);
+ const renewedId=result(await rpc(peer,'events/subscribe',params)).id;expect(renewedId).not.toBe(peerId);
+ await tickTenantDailyReport(db,tenant,host);expect(last().subscription).toBe(renewedId);expect(last().body.data.idempotencyKey).toBe(againChanged.scheduled.idempotencyKey);
+ // Reassign *during* delivery: an old recipient's in-flight 2xx cannot mark the
+ // new idempotency key/sequence delivered, even for the very same manual slot.
+ const collision=nowKey(),oldDue=await requestTenantDailyReport(db,tenant,undefined,collision);
+ let replacement:string|undefined,swapped=false;
+ const racingHost:typeof host={...host,deliverAttempt:async(...args)=>{
+   const outcome=await host.deliverAttempt!(...args);
+   const sent=args[4] as {data?:{idempotencyKey:string}};
+   if(sent.data?.idempotencyKey===oldDue.idempotencyKey&&!swapped){
+    swapped=true;
+    await ownerDailyReporterConfig(db,'mcp.daily_report.config.set',{reporterSub:reporter,expectedRevision:renewed.revision,requestKey:nowKey()},tenant,'fixture-owner');
+    replacement=(await requestTenantDailyReport(db,tenant,undefined,collision)).idempotencyKey;
+   }
+   return outcome;
+ }};
+ await tickTenantDailyReport(db,tenant,racingHost);
+ expect(swapped).toBe(true);expect(replacement).toBeString();expect(replacement).not.toBe(oldDue.idempotencyKey);
+ expect((await listTenantDailyRequests(db,tenant)).items.find(e=>e.idempotencyKey===replacement)?.status).toBe('pending');
+ expect((await tickTenantDailyReport(db,tenant,host)).delivered).toBe(0);
+ const newId=result(await rpc(reporter,'events/subscribe',params)).id;expect(newId).not.toBe(dailySub.id);
+ await tickTenantDailyReport(db,tenant,host);
+ expect((await listTenantDailyRequests(db,tenant)).items.find(e=>e.idempotencyKey===replacement)?.status).toBe('delivered');
+ expect(received.filter(x=>x.body.name===DAILY_DUE_EVENT&&x.body.data.idempotencyKey===replacement).map(x=>x.subscription)).toEqual([newId]);
+},90_000);

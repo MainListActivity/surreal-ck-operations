@@ -22,6 +22,22 @@ export function clientTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区';
 }
 
+// Only a complete timezone-qualified instant denotes an instant. Date keys and
+// unspecified wall times are not converted. Keep opaque addresses/IDs unchanged.
+const inlineInstant = /(?:https?:\/\/[^\s<>]+)|(?<![A-Za-z0-9_./-])(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))(?![A-Za-z0-9_])/g;
+export function reportLocalText(source: string): string {
+  return source.replace(inlineInstant, (original, instant: string | undefined) => {
+    if (!instant) return original;
+    const d = parsedDate(instant);
+    const civilDate = instant.slice(0,10), midnight = new Date(civilDate+'T00:00:00Z');
+    if (!d || !Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0,10)!==civilDate ||
+        Number(instant.slice(11,13))>23 || Number(instant.slice(14,16))>59 || Number(instant.slice(17,19))>59) return original;
+    const fractional = /\.\d+/.exec(instant)?.[0] ?? '';
+    const offset = -d.getTimezoneOffset(), abs = Math.abs(offset);
+    return `${timeText(d)}:${pad(d.getSeconds())}${fractional} UTC${offset<0?'-':'+'}${pad(Math.floor(abs/60))}:${pad(abs%60)}`;
+  });
+}
+
 /** Window bounds include milliseconds and the actual offset at each instant
  * so that a repeated/skipped local hour at a DST transition is unambiguous. */
 function preciseLocalTime(d: Date): string {

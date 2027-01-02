@@ -411,6 +411,12 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
       return { principals: (await mcpPrincipalUpsert(db, parseMcpPrincipal(input), grant, a)).map(displayMcpPrincipal) };
     }
     case 'mcp.principal.pending': return { pending: await mcpPendingPrincipals(db) };
+    case 'mcp.daily_report.list':
+    case 'mcp.daily_report.request':
+    case 'mcp.daily_report.config.get':
+    case 'mcp.daily_report.config.set':
+      // Report commands use only this process' configured tenant. No IdP admin secret is needed.
+      return mcpAgentOwnerCommand(db, command, input, undefined, a, undefined, ctx.db.config?.cloud?.idpTenantId ?? ctx.mcpAgent?.tenantId);
     case 'mcp.coordination.cancel':
     case 'mcp.agent.set_enabled':
     case 'mcp.coordination.open':
@@ -426,8 +432,6 @@ export async function ownerApi(ctx: OwnerApiContext, input: Record<string, unkno
     case 'mcp.session_roster.force_release':
     case 'mcp.playbook.get':
     case 'mcp.playbook.set':
-    case 'mcp.daily_report.list':
-    case 'mcp.daily_report.request':
     case 'mcp.agent.onboard':
     case 'mcp.agent.update':
     case 'mcp.agent.audit':

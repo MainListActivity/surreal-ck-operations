@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { jwtVerify, SignJWT } from 'jose';
+import { checkTenantDailyBrowser } from './fixtures/tenant-daily-chromium.js';
 import { chromiumFixture, checkPlaybookBrowser } from './fixtures/playbook-chromium.js';
 
 const live = process.env.SCK_UI_CHROMIUM === '1' ||
@@ -124,6 +125,7 @@ new MutationObserver(records=>{check();for(const r of records)for(const n of r.a
     expect([authorizations,exchanges,meChecks]).toEqual([1,1,0]);
     expect(projected.some(([k,i])=>k==='mcp.daily_report.list'&&i.action==='list')).toBe(false);
     await checkPlaybookBrowser({expect,wd,sid,waitFor,script,nav,origin,untilText,reportId,taskId,projected});
+    await checkTenantDailyBrowser({expect,wd,sid,waitFor,script,nav,origin,untilText,taskId,projected});
     await nav(origin+'/#coordination-tasks');
     await untilText('执行会话指令历史');
     await script(`document.querySelector('a[href*="view=session-history"]').click()`);

@@ -44,6 +44,13 @@ describe('老板端日报 · 路由、过滤、修订',()=>{
     for(const key of ['reworked','done','dispatched'])expect(chips.find(s=>s.key===key)?.count).toBeUndefined();
     expect(chips.find(s=>s.key==='stale_queued')?.count).toBe(2);
   });
+  test('公司版验收与取消、待回复独立计数，未记录项仍非零填充',()=>{
+    const chips=dailyStatEntries({done:1,owner_cancel:2,awaiting_reply:4},true);
+    expect(chips.find(s=>s.key==='done')).toMatchObject({label:'验收通过',count:1});
+    expect(chips.find(s=>s.key==='owner_cancel')?.count).toBe(2);
+    expect(chips.find(s=>s.key==='awaiting_reply')?.count).toBe(4);
+    expect(chips.find(s=>s.key==='supplement')?.count).toBeUndefined();
+  });
   test('关联任务只读已存任务 ID，缺快照也可点旧审计，不混入额外任务',()=>{
     const report={taskIds:['t1','t2','t1'],tasks:[{taskId:'t1',title:'验证',state:'done'},{taskId:'outside',title:'不得展示'}]} as DailyReport;
     expect(reportTasks(report)).toEqual([{taskId:'t1',title:'验证',state:'done'},{taskId:'t2'}]);

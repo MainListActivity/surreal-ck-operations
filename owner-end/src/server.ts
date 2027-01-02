@@ -8,6 +8,7 @@ import { readServerEnvironment, type ServerEnvironment } from './server-env.ts';
 import { createMcpJobRunners, retireQueuedNativeWakes } from './mcp-job-runners.ts';
 import { installMcpRunners } from './mcp-runner-host.ts';
 import { createOAuthIncidentRunner, parseOAuthIncidentGrant } from '../../src/mcp-oauth-incident.ts';
+import { tickTenantDailyReport } from '../../src/daily-report-schedule.ts';
 import { createMcpEventsHost } from './mcp-events-host.ts';
 import { readReportStore } from './r2-report-host.ts';
 import { sessionsOf } from './db.ts';
@@ -141,7 +142,31 @@ if (import.meta.main) {
       const db=await sessionsOf(cfg).gateway();
       try{await retireQueuedNativeWakes(db);}finally{await db.close().catch(()=>undefined);}
     })().catch(()=>console.warn('retired native wake cleanup unavailable'));
+    // The one existing VPS gateway and Events host own this bounded pulse. No
+    // cron worker, secondary credential reader or local Mac scheduler is needed.
+    let dailyBusy=false, dailyStopped=false;
+    const pulse=async()=>{
+      if(dailyBusy||dailyStopped)return;
+      dailyBusy=true;
+      try{
+        const db=await sessionsOf(cfg).gateway();
+        try{if(!dailyStopped)await tickTenantDailyReport(db,cfg.idp.tenantId,eventsHost);}
+        finally{await db.close().catch(()=>undefined);}
+      }catch{console.warn('daily report scheduling temporarily unavailable');}
+      finally{dailyBusy=false;}
+    };
+    // Align to the next UTC minute, not process start + N minutes. The DB
+    // clock inside the tick still decides the exact day/window; this clock only
+    // wakes the VPS. Recalculate on every pulse to avoid drift after sleep.
+    let dailyTimer:ReturnType<typeof setTimeout>;
+    const arm=()=>{
+      if(dailyStopped)return;
+      dailyTimer=setTimeout(()=>{arm();void pulse();},60_000-(Date.now()%60_000));
+      dailyTimer.unref();
+    };
+    arm();void pulse();
     const stop = () => {
+      dailyStopped=true;clearTimeout(dailyTimer);
       // 清理数据库或供应商连接也不能让进程跨越服务管理器的退出窗口。
       const deadline = setTimeout(() => process.exit(1), 6500);
       deadline.unref();

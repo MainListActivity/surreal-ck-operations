@@ -29,7 +29,22 @@ export function chromiumFixture(reportId,taskId) {
   ];
   const reports=[{reportId,date:'2026-12-30',title:'合成席位日报',reportMarkdown:'合成正文独有标记',taskIds:[],version:2,updatedAt:stamp,taskCount:0,coordinatorId:seat,coordinatorSub:'coord-fixture'},
     {reportId:'report-older-fixture',date:'2026-12-29',title:'合成历史日报',reportMarkdown:'合成历史记录',taskIds:[],version:1,updatedAt:stamp,taskCount:0,coordinatorSub:'coord-fixture'}];
+  const day={date:'2027-01-02',windowStart:'2027-01-02T08:00:00.000Z',windowEnd:'2027-01-03T08:00:00.000Z'};
+  const moment='2027-01-03T07:15:20Z';
+  reports.push({...day,reportKind:'tenant',reportId:'tenant-day',title:'合成全公司日报',version:2,generatedAt:day.windowEnd,
+    updatedAt:'2027-01-03T08:11:12Z',windowHours:24,
+    reportMarkdown:['## 项目：fixture','工程事件 **'+moment+'**','<b data-report-probe>原样文字</b>',
+      '`'+moment+'` · [固定地址](https://example.invalid/'+moment+')','## 项目：fixture-b','第二项目正文'].join('\n'),
+    projects:projectIds,stats:{done:1,owner_cancel:1,awaiting_reply:2},stateCounts:{done:1,cancelled:1},taskCount:2,taskIds:[taskId,'fixture-older-task'],
+    byProject:[{project:'fixture',stats:{done:1,owner_cancel:0,awaiting_reply:1},stateCounts:{done:1},taskIds:[taskId]},
+      {project:'fixture-b',stats:{done:0,owner_cancel:1,awaiting_reply:1},stateCounts:{cancelled:1},taskIds:['fixture-older-task']}],
+    tasks:[{taskId,project:'fixture',title:'日报中的验收任务',state:'done',version:3,latestAction:'accept',latestAt:moment},
+      {taskId:'fixture-older-task',project:'fixture-b',title:'日报中的取消任务',state:'done',resolution:'cancelled',latestAction:'owner_cancel',latestAt:moment}]});
   return function project(command,input){
+    if(command==='mcp.daily_report.request'){
+      if(typeof input.requestKey!=='string'||Object.keys(input).length!==1)return new Response('unexpected fixture args',{status:400});
+      return ok({...day,status:'quiet'});
+    }
     if(command==='mcp.playbook.get')return ok(projection(input.scope,input.projects,input.identity));
     if(command==='mcp.playbook.set'){
       if(input.expectedVersion!==version)return Response.json({ok:false,error:{code:'conflict',message:'synthetic revision conflict'}},{status:409});
