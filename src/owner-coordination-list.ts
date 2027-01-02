@@ -1,8 +1,9 @@
 /** Boss-only, bounded projection of dual-identity tasks. Never query the employee task table.
- * Count in the DB and return just a page; no report body, lease ID, session or signed URL leaves
+ * Count in the DB and return just a page; no report body, lease ID, OAuth session or signed URL leaves
  * this endpoint. The existing owner audit command renders one requested task's report on demand. */
 import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
+import { isLogicalSessionId } from './dual-session-access.ts';
 import { dualDisplayText } from './dual-display-text.ts';
 import { MCP_PRINCIPALS_RECORD } from './mcp-principals.ts';
 import { sha256Hex } from './sha256.ts';
@@ -10,7 +11,7 @@ import { sha256Hex } from './sha256.ts';
 const states = ['blocked','awaiting_reply','claimed','queued','open','done'] as const;
 type State = typeof states[number];
 type Task = {taskId:string; title:string; state:State; version:number; project:string; scope:string; resolution?:string;
-  coordinatorId?:string; clientKind?:string; coordinatorSub:string; executorSub?:string; updatedAtText:string; reportId?:string};
+  coordinatorId?:string; clientKind?:string; coordinatorSub:string; executorSub?:string; executorSessionId?:string; updatedAtText:string; reportId?:string};
 type Latest = {taskId:string; action:string; chars:number; at?:string};
 type Profile = {sub:string; label?:string; identityKey?:string};
 const id = /^[\w.:-]{1,128}$/;
@@ -72,7 +73,7 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
     ${executor?identities('executor','exec_subs'):''}
     RETURN {
       counts:(SELECT state,count() AS n FROM $tasks WHERE ${predicate} GROUP BY state),
-      tasks:(SELECT taskId,title,state,resolution,version,project,scope,coordinatorSub,coordinatorId,clientKind,(lease.sub ?? target ?? lastExecutor) AS executorSub,reportId,
+      tasks:(SELECT taskId,title,state,resolution,version,project,scope,coordinatorSub,coordinatorId,clientKind,(lease.sub ?? target ?? lastExecutor) AS executorSub,executorSessionId,reportId,
         updatedAt,<string>updatedAt AS updatedAtText FROM $tasks WHERE ${pageWhere} ORDER BY updatedAt DESC,taskId ASC LIMIT $page_limit)
     };
     COMMIT;`,{tasks:taskId?new RecordId('company_meta','dual:task:'+taskId):taskRange,states:[...states],project_id:project,
@@ -104,7 +105,7 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
     const c=people.get(r.coordinatorSub),e=r.executorSub?people.get(r.executorSub):undefined,last=latest.get(r.taskId);
     return {taskId:r.taskId,title:dualDisplayText(r.title),state:r.state,...(r.resolution==='cancelled'?{resolution:r.resolution}:{}),version:r.version,project:r.project,projectLabel:label(projects.get(r.project)),
       scope:r.scope,coordinatorId:r.coordinatorId??'default',...(r.clientKind?{clientKind:r.clientKind}:{}),coordinatorSub:r.coordinatorSub,coordinatorLabel:label(c?.label),coordinatorIdentityKey:label(c?.identityKey),
-      executorSub:r.executorSub,executorLabel:label(e?.label),executorIdentityKey:label(e?.identityKey),updatedAt:r.updatedAtText,
+      executorSub:r.executorSub,...(isLogicalSessionId(r.executorSessionId)?{executorSessionId:r.executorSessionId}:{}),executorLabel:label(e?.label),executorIdentityKey:label(e?.identityKey),updatedAt:r.updatedAtText,
       latestAction:last?{action:last.action,...(last.at?{at:last.at}:{}),
         ...(last.chars?{message:(last.action==='report'?'已交测试报告':'已记录正文')+' · '+last.chars+' 字，点击查看详情'}:{})}:null,
       hasReport:!!r.reportId||older.has(r.taskId)};
