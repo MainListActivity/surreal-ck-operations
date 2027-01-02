@@ -220,5 +220,5 @@
 在云端 `/api/cmd` 或本机 `sck owner` 使用同一命令，以下值均为待替换占位：
 
 - `sck owner mcp.coordination.cancel '{"taskId":"TASK_ID","expectedVersion":2,"reason":"废止未领取冒烟任务","requestKey":"cleanup-task-001"}'`。仅本租户 open/queued 且无租约；原子结为 done，标记 resolution=cancelled，保留 owner_cancel 审计（不是 accept）。旧版本、在途或已结案拒绝。
-- `sck owner mcp.agent.set_enabled '{"sub":"EXACT_AGENT_SUB","enabled":false,"requestKey":"disable-agent-001"}'`。仅已登记、本租户、非老板的云 Agent；按单一 sub，不能传前缀或批量。先本地封锁、释放该主体的租约、吊销上游会话/登录链接；不确定时保持本地停用，用同一请求键重试。启用传 true 和新请求键；只解本命令的停用锁，不扩大项目/角色，旧会话不会复活，需要重新登录。
+- `sck owner mcp.agent.set_enabled '{"sub":"EXACT_AGENT_SUB","enabled":false,"requestKey":"disable-agent-001"}'`。仅已登记、本租户、非老板的云 Agent；按单一 sub，不能传前缀或批量。先本地封锁、释放该主体的租约、吊销上游会话/登录链接；不确定时保持本地停用，用同一请求键重试。启用传 true 和新请求键；只解本命令的停用锁，不扩大项目/角色，旧会话不会复活，需要重新登录。停用前入队或正在交付的绑定作业不会在重新启用后继续执行或返回结果；已在执行的外部副作用不能倒撤。
 - 分别用 `mcp.coordination.audit` 按任务、`mcp.agent.audit` 按 sub 查不可变审计；用 `mcp.session_roster.list`、`mcp.session.list` 核实结果。

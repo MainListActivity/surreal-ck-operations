@@ -35,6 +35,7 @@ const PRIORITIES = ['err', 'warning', 'info'] as const;
 
 export interface CloudDiagnoseContext {
   subject: string;
+  authRevision?:number;
   enabled: boolean;
   projects: readonly string[];
   roles: readonly string[];
@@ -64,6 +65,7 @@ export interface CloudDiagnoseRunner {
     opsTool: (typeof CLOUD_DIAGNOSE_ACTIONS)[CloudDiagnoseAction];
     args: Record<string, unknown>;
     subject: string;
+  authRevision?:number;
     roles: readonly string[];
   }): Promise<{
     env: string;
@@ -236,7 +238,7 @@ export async function runCloudDiagnose(
       action,
       opsTool,
       args,
-      subject: ctx.subject,
+      subject: ctx.subject, ...(ctx.authRevision?{authRevision:ctx.authRevision}:{}),
       roles: ctx.roles,
     });
   } catch (error) {
@@ -286,7 +288,7 @@ export interface CloudAssetAuth extends CloudDiagnoseContext {
   tokenExpiresAt:number; // ms
 }
 export interface CloudAssetJobRequest {
-  subject:string;
+  subject:string;authRevision?:number;
   projects:readonly string[];
   roles:readonly string[];
   expiresAt:string;
@@ -373,7 +375,7 @@ export async function runCloudAssetAction(raw:Record<string,unknown>,ctx:CloudAs
   deps.onDeadline?.(expiresAt);
   // The queue never sees a private search literal, raw path or pipeline. Only
   // apply the original filters to the already-safe bounded returned projection.
-  const result=await deps.exec.runAsset({subject:ctx.subject,projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
+  const result=await deps.exec.runAsset({subject:ctx.subject,...(ctx.authRevision?{authRevision:ctx.authRevision}:{}),projects:[project],roles:[...ctx.roles],sessionId:ctx.sessionId,
     tenantId:ctx.tenantId,scope:ctx.scope,expiresAt:new Date(expiresAt).toISOString(),project,assetId:asset.assetId,
     plan:cloudAssetJobPlan(project,asset.assetId,ctx.scope,{...plan,pipeline:[]}),timeoutSec});
   if(expiresAt<=clock())throw new CompanyError('forbidden','asset_authorization_expires');

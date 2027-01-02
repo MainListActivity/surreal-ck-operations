@@ -50,7 +50,7 @@ test('asset admission: 60s queue buffer; token expiry clips window and does not 
 // Synthetic authorizations drive the actual runner function. No host commands
 // are invoked; the separate real-fork suite exercises DB and HTTP boundaries.
 function runnerAt(start:number){
-  let clock=start,revoked=false,allowed=true,principalEnabled=true,lifecycleDisabled=false;
+  let clock=start,revoked=false,allowed=true,principalEnabled=true,lifecycleDisabled=false,epoch=0;
   const budgets:number[]=[],auditReasons:string[]=[];
   let onAudit:(reason:string)=>void=()=>{},onExecute:()=>void=()=>{};
   const db={
@@ -62,13 +62,14 @@ function runnerAt(start:number){
       if(sql.includes('record::exists($sid)')&&vars?.sub===subject&&
         (vars.fence as {id?:string})?.id==='mcp_agent_revoke:sub:'+subject&&
         (vars.sid as {id?:string})?.id==='mcp_agent_revoke:session:'+sessionId&&
-        (vars.mode as {id?:string})?.id==='agent:enabled:'+sha256Hex(subject))return [{blocked:revoked||lifecycleDisabled}];
+        (vars.mode as {id?:string})?.id==='agent:enabled:'+sha256Hex(subject))return [{blocked:revoked||lifecycleDisabled||(vars.check_epoch===true&&vars.epoch!==epoch)}];
       if(sql.startsWith('CREATE ops_audit')){
         auditReasons.push(String(vars?.reason));onAudit(String(vars?.reason));return [[]];
       }
       throw new Error('unexpected fixture query');
     },
     select:async(record:{id:string})=>{
+      if(String(record.id).startsWith('agent:enabled:'))return lifecycleDisabled?{kind:'agent_enabled',sub:subject,enabled:false,phase:'pending',revision:1}:epoch?{kind:'agent_enabled',sub:subject,enabled:true,phase:'complete',revision:epoch}:undefined;
       if(String(record.id).includes('mcp_agent_revoke:session:'))return revoked?{state:'revoked'}:undefined;
       if(String(record.id).includes('mcp_agent_revoke:sub:'))return undefined;
       return {enabled:true,subject,projects:allowed?[project]:['other'],roles:['engineering']};
@@ -80,7 +81,7 @@ function runnerAt(start:number){
       budgets.push(budget);onExecute();return result;
     }}
   });
-  return {run,budgets,auditReasons,
+  return {run,budgets,auditReasons,rotate:()=>{epoch+=2;},
     setClock:(v:number)=>{clock=v;},advance:(v:number)=>{clock+=v;},revoke:()=>{revoked=true;},removeGrant:()=>{allowed=false;},
     disable:()=>{principalEnabled=false;},disableLifecycle:()=>{lifecycleDisabled=true;},onAudit:(fn:(reason:string)=>void)=>{onAudit=fn;},onExecute:(fn:()=>void)=>{onExecute=fn;}};
 }
@@ -126,4 +127,18 @@ test('shrinking deadline does not bypass grant, principal or session fences, inc
   const auditLag=runnerAt(now+65_000);
   auditLag.onAudit(reason=>{if(reason.endsWith(':completed'))auditLag.setClock(now+90_001);});
   await expect(auditLag.run(job(now+90_000))).rejects.toMatchObject({code:'forbidden'});
+});
+
+test('runner generation is locked at admission through delivery; untouched legacy rows remain compatible',async()=>{
+  const r=runnerAt(now),original=job(now+90_000);
+  r.rotate();
+  await expect(r.run(original)).rejects.toMatchObject({code:'forbidden'});
+  expect(r.budgets).toHaveLength(0);
+  await expect(r.run({...original,authRevision:2})).resolves.toMatchObject(result);
+  r.onExecute(r.rotate);
+  await expect(r.run({...original,authRevision:2})).rejects.toMatchObject({code:'forbidden'});
+  const afterAudit=runnerAt(now);
+  afterAudit.onAudit(x=>{if(x.endsWith(':completed'))afterAudit.rotate();});
+  await expect(afterAudit.run(original)).rejects.toMatchObject({code:'forbidden'});
+  await expect(runnerAt(now).run(original)).resolves.toMatchObject(result);
 });

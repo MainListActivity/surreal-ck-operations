@@ -32,7 +32,7 @@ export async function executeCloudWake(raw:unknown,db:Surreal,deliver:(channel:C
     const [ps,coordGrant,execGrant,liveSid,csf,esf,t,r,[stamp]]=await Promise.all([
       mcpPrincipalsOf(db),
       db.select<Row>(coordinationRecord('grant',job.subject)),db.select<Row>(coordinationRecord('grant',job.executorSub)),
-      mcpAgentSessionAllowed(db,job.subject,job.sessionId),
+      mcpAgentSessionAllowed(db,job.subject,job.sessionId,job.authRevision??0),
       db.select<Row>(meta('mcp_agent_revoke:sub:',job.subject)),db.select<Row>(meta('mcp_agent_revoke:sub:',job.executorSub)),
       db.select<Row>(meta('dual:task:',job.taskId)),db.select<Row>(reservation),
       db.query<[string]>('RETURN <string>time::now();'),

@@ -450,6 +450,10 @@ run('启停与取消：真实 HTTP、公司 fork、CLI，共享老板边界、�
  const onboard={identityKey:toggleId,identity:'executor',scope:'product.iterate',projects:['prod'],roles:['engineering']};
  expect((await cloud('mcp.agent.onboard',onboard)).status).toBe(200);
  const old=await token(toggleId,'openid product.iterate',false,'toggle-session-a');
+ const {assertMcpBoundStillAuthorized}=await import('../../src/mcp-bound-exec.ts');
+ const {loginEnableEpoch}=await import('../../src/mcp-agent-enabled.ts');
+ const bound={subject:toggleId,projects:['prod'],roles:['engineering'],expiresAt:new Date(Date.now()+100_000).toISOString()};
+ expect(await assertMcpBoundStillAuthorized(db.db,bound,'prod')).toMatchObject({role:'engineering'});
  expect((await rpc(old,'tools/list')).status).toBe(200);
  for(const cmd of [action,cancel])expect((await cloud(cmd,{},'not-owner')).status).toBe(403);
  for(const forbidden of ['fixture-owner','unknown-fixture'])expect((await cloud(action,{...make(false),sub:forbidden})).status).toBeGreaterThanOrEqual(400);
@@ -465,6 +469,12 @@ run('启停与取消：真实 HTTP、公司 fork、CLI，共享老板边界、�
  const cliNoop=await cli(action,make(false));expect(cliNoop.code).toBe(0);expect(cliNoop.body.changed).toBe(false);
  expect((await cloud('mcp.session_roster.list',{})).body.result.sessions.some((x:any)=>x.sessionId==='cloud:'+toggleId)).toBe(false);
  const on=make(true);expect((await cloud(action,on)).body.result).toMatchObject({enabled:true,changed:true});
+ // A previously admitted job has not expired. Re-enabling can't authorize the queued copy or an
+ // already-running result even if both grants look identical again. A newly authenticated job can run.
+ await expect(assertMcpBoundStillAuthorized(db.db,bound,'prod')).rejects.toMatchObject({code:'forbidden'});
+ const epoch=await loginEnableEpoch(db.db,(await mcpPrincipalsOf(db.db)).find(p=>p.sub===toggleId)!.cloudAgent!.tenantId,toggleId);
+ expect(epoch).toBeGreaterThan(0);
+ expect(await assertMcpBoundStillAuthorized(db.db,{...bound,authRevision:epoch},'prod')).toMatchObject({role:'engineering'});
  expect((await rpc(old,'tools/list')).status).toBe(401);
  expect((await rpc(await token(toggleId,'openid product.iterate',false,'toggle-new-session'),'tools/list')).status).toBe(200);
  expect((await cloud('mcp.session_roster.list',{})).body.result.sessions.some((x:any)=>x.sessionId==='cloud:'+toggleId)).toBe(true);

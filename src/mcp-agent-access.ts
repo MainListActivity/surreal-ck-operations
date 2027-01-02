@@ -71,15 +71,15 @@ async function subjectBlocked(db:Surreal,sub:string):Promise<boolean> {
   const row=await db.select<Record<string,unknown>>(fenceRecord('sub',sub));
   return !!row && (row.subject!==sub || row.state!=='confirmed');
 }
-export async function mcpAgentSessionAllowed(db:Surreal,sub:string,sessionId:string|undefined):Promise<boolean> {
+export async function mcpAgentSessionAllowed(db:Surreal,sub:string,sessionId:string|undefined,expectedEpoch?:number):Promise<boolean> {
   if (!sessionId || !KEY.test(sessionId)) return false;
   try {
     // Fence the three local checks to one snapshot; SID only comes from trusted issuer introspection.
     const states=await db.query<unknown[]>(`BEGIN; LET $f=SELECT subject,state FROM ONLY $fence;
-      LET $m=SELECT kind,sub,enabled,phase FROM ONLY $mode;
+      LET $m=SELECT kind,sub,enabled,phase,revision FROM ONLY $mode;
       RETURN {blocked:($f!=NONE AND ($f.subject!=$sub OR $f.state!='confirmed')) OR
-        ($m!=NONE AND ($m.kind!='agent_enabled' OR $m.sub!=$sub OR $m.enabled!=true OR $m.phase!='complete')) OR record::exists($sid)}; COMMIT;`,
-      {sub,fence:fenceRecord('sub',sub),mode:agentModeRecord(sub),sid:fenceRecord('session',sessionId)});
+        ($m!=NONE AND ($m.kind!='agent_enabled' OR $m.sub!=$sub OR $m.enabled!=true OR $m.phase!='complete')) OR ($check_epoch AND ($m.revision ?? 0)!=$epoch) OR record::exists($sid)}; COMMIT;`,
+      {sub,check_epoch:expectedEpoch!==undefined,epoch:expectedEpoch??0,fence:fenceRecord('sub',sub),mode:agentModeRecord(sub),sid:fenceRecord('session',sessionId)});
     return states.some(x=>obj(x).blocked===false);
   } catch { return false; }
 }

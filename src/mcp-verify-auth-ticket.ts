@@ -40,6 +40,7 @@ export interface VerifyAuthConfig {
 
 export interface VerifyAuthIssueContext {
   subject: string;
+  authRevision?:number;
   enabled: boolean;
   /** 主体已批准项目。 */
   projects: readonly string[];
@@ -77,6 +78,7 @@ export interface VerifyAuthTicketRunner {
     env?: string;
     alias: string;
     subject: string;
+  authRevision?:number;
     roles: readonly string[];
   }): Promise<{
     env: string;
@@ -240,7 +242,7 @@ export async function issueVerifyAuthTicket(
     project,
     env,
     alias,
-    subject: ctx.subject,
+    subject: ctx.subject, ...(ctx.authRevision?{authRevision:ctx.authRevision}:{}),
     roles: ctx.roles,
   });
 

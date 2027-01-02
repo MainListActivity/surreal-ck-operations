@@ -72,6 +72,7 @@ export interface DeviceVerifyConfig {
 
 export interface DeviceVerifyContext {
   subject: string;
+  authRevision?:number;
   enabled: boolean;
   projects: readonly string[];
   roles: readonly string[];
@@ -114,6 +115,7 @@ export interface DeviceVerifyRunner {
     release: DeviceVerifyRelease;
     device: DeviceVerifyDevice;
     subject: string;
+  authRevision?:number;
     roles: readonly string[];
   }): Promise<{
     env: string;
@@ -337,7 +339,7 @@ export async function runDeviceVerify(
       action,
       release: mapping.release,
       device: mapping.device,
-      subject: ctx.subject,
+      subject: ctx.subject, ...(ctx.authRevision?{authRevision:ctx.authRevision}:{}),
       roles: ctx.roles,
     });
   } catch (error) {

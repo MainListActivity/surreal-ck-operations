@@ -26,6 +26,7 @@ import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { isMcpGrantPath } from '../../src/mcp-grants.ts';
 import { mcpAccessActive, mcpIntrospection, mcpAgentSessionAllowed, mcpExecutorManage } from '../../src/mcp-agent-access.ts';
+import { boundEpochAllowed, loginEnableEpoch } from '../../src/mcp-agent-enabled.ts';
 import { executorManagerEnabled, auditExecutorManagementDenial } from '../../src/mcp-agent-permissions.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
@@ -77,6 +78,8 @@ const BEARER = /^Bearer\s+(\S+)$/i;
 
 /** 已验签的 MCP 令牌声明。 */
 export interface McpToken {
+  /** Server-only lifecycle generation; never accepted from claims or MCP arguments. */
+  authRevision?:number;
   sub: string;
   scopes: string[];
   exp: number;
@@ -554,6 +557,10 @@ function guard<T extends Record<string, unknown>>(
       const { actor, task, value } = await run(args);
       await recordSuccessfulTool(lease,value);
       await auditCall(ctx, { actor, task, command: name, args, outcome: 'ok', result: value });
+      // Even a result already committed by the native runner must not be delivered
+      // after disable/re-enable between the wait, audit and gateway response.
+      if(['mcp.verify_auth_ticket','mcp.device_verify','mcp.cloud_diagnose'].includes(name)&&
+        !await boundEpochAllowed(ctx.db,ctx.token.sub,ctx.token.authRevision))throw forbidden('作业交付代次已失效');
       return toolSuccess(value);
     } catch (error) {
       if(name==='mcp.cloud_diagnose'&&isCloudAssetAttempt(args)){
@@ -1374,6 +1381,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     const grant = await workGrantOf(ctx);
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
     const value = await issueVerifyAuthTicket(ctx.db, args, {
+      ...(ctx.token.authRevision?{authRevision:ctx.token.authRevision}:{}),
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
       projects: grant.projects,
@@ -1392,10 +1400,10 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
     if(isCloudAssetAttempt(args)){
       const a=ctx.dualActor;
-      if(!a||ctx.access.mode!=='scenario'||ctx.access.scenarioScopes.length!==1||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+      if(!a||ctx.access.mode!=='scenario'||ctx.access.scenarioScopes.length!==1||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0))
         throw forbidden('asset_session_denied');
       let assetDeadline:number|undefined;
-      const value=await runCloudAssetAction(args,{subject:a.sub,enabled:principal.enabled&&grant.enabled,
+      const value=await runCloudAssetAction(args,{subject:a.sub,...(a.authRevision?{authRevision:a.authRevision}:{}),enabled:principal.enabled&&grant.enabled,
         projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,tenantId:ctx.deps.cfg.idp.tenantId,
         scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},{db:ctx.db,exec:ctx.deps.cloudAssetExec,
         now:()=>(ctx.deps.now?.()??new Date()).getTime(),onDeadline:deadline=>{assetDeadline=deadline;},
@@ -1406,7 +1414,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
         !cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||!liveGrant||
         !grant.roles.some(role=>liveGrant.roles.includes(role))||
         (typeof args.project==='string'?!liveGrant.projects.includes(args.project):!grant.projects.every(p=>liveGrant.projects.includes(p)))||
-        !await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId)||
+        !await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0)||
         Math.min(ctx.token.exp*1000,assetDeadline??Infinity)<=(ctx.deps.now?.()??new Date()).getTime())
         throw forbidden('asset_authorization_changed');
       return {actor:`mcp:${ctx.token.sub}`,value};
@@ -1426,7 +1434,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     if(ctx.dualActor&&args.action==='health'&&args.project==='sck_company'&&(args.env===undefined||args.env==='production')&&
         Object.keys(args).every(k=>['project','action','env'].includes(k))){
       const a=ctx.dualActor;
-      if(!grant.enabled||!grant.projects.includes('sck_company')||!grant.roles.length||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+      if(!grant.enabled||!grant.projects.includes('sck_company')||!grant.roles.length||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0))
         throw forbidden('asset_health_denied');
       const observation=await registeredComputeHealth(ctx.db,'sck_company',a.scope);
       const probes=[];
@@ -1436,7 +1444,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
         // The URL and operation are derived exclusively from the registry, not the caller.
         const params={project:'sck_company',action:'exec',asset:entry.assetId,command:'health',timeoutSec:10};
         try {
-          const probe=await runCloudAssetAction(params,{subject:a.sub,enabled:true,projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,
+          const probe=await runCloudAssetAction(params,{subject:a.sub,...(a.authRevision?{authRevision:a.authRevision}:{}),enabled:true,projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,
             tenantId:ctx.deps.cfg.idp.tenantId,scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},
             {db:ctx.db,exec:ctx.deps.cloudAssetExec,now:()=>(ctx.deps.now?.()??new Date()).getTime(),
               beforeExec:v=>auditCloudAsset(ctx,params,'ok','health_probe_authorized',v)});
@@ -1453,13 +1461,14 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
       if(!livePrincipal.cloudAgent||livePrincipal.cloudAgent.identity!==a.identity||
         livePrincipal.cloudAgent.tenantId!==ctx.deps.cfg.idp.tenantId||!cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||
         !liveGrant?.projects.includes('sck_company')||!grant.roles.some(role=>liveGrant.roles.includes(role))||
-        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))throw forbidden('asset_health_denied');
+        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0))throw forbidden('asset_health_denied');
       // A recent runner heartbeat is not a successful application probe.
       return {actor:`mcp:${ctx.token.sub}`,value:{project:'sck_company',env:'production',action:'health',opsTool:'ops_health',
         status:probes.length&&probes.every(p=>p.status==='probe_succeeded')?'ok':'unknown',
         summary:{...observation,probes,coverage:'真实资产心跳/观测 + 已登记固定健康探针；未配置或未成功的应用不宣称健康'}}};
     }
     const value = await runCloudDiagnose(args, {
+      ...(ctx.token.authRevision?{authRevision:ctx.token.authRevision}:{}),
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
       projects: grant.projects,
@@ -1481,6 +1490,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     const grant = await workGrantOf(ctx);
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
     const value = await runDeviceVerify(args, {
+      ...(ctx.token.authRevision?{authRevision:ctx.token.authRevision}:{}),
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
       projects: grant.projects,
@@ -1605,14 +1615,16 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
       if(!principal.enabled||principal.cloudAgent.tenantId!==deps.cfg.idp.tenantId)return unauthorized(resource);
       try{ access=resolveOnboardedMcpAccess(token.scopes,url.pathname,principal.cloudAgent); }
       catch{return unauthorized(resource);}
+      let admission:number;try{admission=await loginEnableEpoch(db,principal.cloudAgent.tenantId,token.sub);}catch{return unauthorized(resource);}
       const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
-      if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
+      if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId,admission)) return unauthorized(resource);
+      if(admission) token={...token,authRevision:admission};
       const identity = principal.cloudAgent.identity;
       if (identity === 'coordinator' || identity === 'executor') {
         const grant = await workGrantOf({db,deps,token,nowSeconds,access});
         if (!grant || !introspection.sessionId) return unauthorized(resource);
         dualActor = {sub:token.sub,tenantId:principal.cloudAgent.tenantId,sessionId:introspection.sessionId,identity,projects:grant.projects,
-          scope:access.scenarioScopes[0]!,tokenExp:token.exp,
+          scope:access.scenarioScopes[0]!,tokenExp:token.exp,...(token.authRevision?{authRevision:token.authRevision}:{}),
           ...(identity==='coordinator'?{seatScopes:access.pathScope?[access.pathScope]:token.scopes.filter(isMcpScenarioScope)}:{}),
           ...(principal.cloudAgent.coordinatorSub ? {coordinatorSub:principal.cloudAgent.coordinatorSub} : {}),
           ...(principal.cloudAgent.lanes ? {lanes:principal.cloudAgent.lanes} : {})};

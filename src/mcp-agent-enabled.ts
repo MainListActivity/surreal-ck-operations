@@ -21,6 +21,16 @@ export async function loginEnableEpoch(db:Surreal,tenant:string,sub:string):Prom
   if(r.kind!=='agent_enabled'||r.tenantId!==tenant||r.sub!==sub||r.enabled!==true||r.phase!=='complete'||!Number.isSafeInteger(r.revision))return denied();
   return r.revision;
 }
+// A delayed operation may only execute/deliver in the lifecycle that admitted it.
+// Legacy rows have generation zero. A missing generation is never grandfathered after an owner transition.
+export async function boundEpochAllowed(db:Surreal,sub:string,revision:number|undefined):Promise<boolean>{
+  try {
+    const m=await db.select<{kind:string;sub:string;enabled:boolean;phase:string;revision:number}>(modeRef(sub));
+    const expected=revision===undefined?0:revision;
+    if(!Number.isSafeInteger(expected)||expected<0)return false;
+    return m==null?expected===0:m.kind==='agent_enabled'&&m.sub===sub&&m.enabled===true&&m.phase==='complete'&&m.revision===expected;
+  }catch{return false;}
+}
 export async function ownerSetAgentEnabled(db:Surreal,input:Args,owner:Owner,
   revoke:(sub:string,identityKey:string,permit:()=>Promise<void>)=>Promise<void>):Promise<Result>{
   if(owner?.kind!=='owner'||!owner.sub||!owner.tenant)return denied();

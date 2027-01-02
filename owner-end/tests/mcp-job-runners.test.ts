@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import type { Surreal } from 'surrealdb';
+import type { RecordId, Surreal } from 'surrealdb';
 import { installLandscapeSource } from '../../src/landscape.ts';
 import type { CloudAssetJobRequest } from '../../src/mcp-cloud-diagnose.ts';
 import { sealMcpTicket } from '../../src/mcp-ticket-seal.ts';
 import { createMcpJobRunners } from '../src/mcp-job-runners.ts';
 import { installMcpRunners, mcpRunnersOf } from '../src/mcp-runner-host.ts';
+
+// These legacy subjects have never been enabled/disabled; all other reads must be explicit.
+async function noLifecycle(id: RecordId) {
+  if (id.table.name === 'company_meta' && String(id.id).startsWith('agent:enabled:')) return undefined;
+  throw new Error('unexpected fixture record');
+}
 
 describe('mcp-job-runners / host', () => {
   test('installMcpRunners 登记后可被 mcpRunnersOf 读出；未登记为空', () => {
@@ -27,6 +33,7 @@ describe('mcp-job-runners / host', () => {
     const jobs = new Map<string, { state: string; result?: unknown; error?: unknown; command?: string }>();
     const idOf = (vars?: Record<string, unknown>) => String((vars?.job as { id?: string })?.id ?? '');
     const db = {
+      select: noLifecycle,
       query: async (sql: string, vars?: Record<string, unknown>) => {
         if (sql.includes('CREATE $job')) {
           jobs.set(idOf(vars), { state: 'queued' });
@@ -61,6 +68,7 @@ describe('mcp-job-runners / host', () => {
     const idOf = (vars?: Record<string, unknown>) => String((vars?.job as { id?: string })?.id ?? '');
     let scrubbed: unknown;
     const db = {
+      select: noLifecycle,
       query: async (sql: string, vars?: Record<string, unknown>) => {
         if (sql.includes('CREATE $job')) {
           const id = idOf(vars);
@@ -120,6 +128,7 @@ describe('mcp-job-runners / host', () => {
     const jobs = new Map<string, { state: string; result?: unknown }>();
     const idOf = (vars?: Record<string, unknown>) => String((vars?.job as { id?: string })?.id ?? '');
     const db = {
+      select: noLifecycle,
       query: async (sql: string, vars?: Record<string, unknown>) => {
         if (sql.includes('CREATE $job')) {
           const id = idOf(vars);
@@ -171,7 +180,7 @@ test('asset polling respects the absolute authorization deadline, not a new wind
       tenantId:'fixture-tenant',scope:'product.iterate',project,assetId:'mac-native',plan:{kind:'os-version',pipeline:[]},
       timeoutSec:30,expiresAt:new Date(start+90_000).toISOString()};
     let afterEnqueue=65_000,afterRead=70_000;
-    const db={query:async(sql:string)=>{
+    const db={select:noLifecycle,query:async(sql:string)=>{
       if(sql.startsWith('CREATE $job')){created++;clock=start+afterEnqueue;return [[]];}
       if(sql.startsWith('SELECT * FROM $job')){clock=start+afterRead;return [[{state:'done',result:JSON.stringify({
         asset:'mac-native',exitCode:0,timedOut:false,truncated:false,stdout:'fixture receipt',stderr:''})}]];}

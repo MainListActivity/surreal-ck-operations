@@ -12,7 +12,7 @@ export type { PaseoWakeStatus } from './dual-wake.ts';
 import { sha256Hex } from './sha256.ts';
 export const PASEO_WAKE_JOB='mcp.paseo_wake.run';
 type Row=Record<string,unknown>;
-export type PaseoWakeInput={taskId:string;version:number;project:string;executorSessionId:string;subject:string;sessionId:string;tenantId:string;scope:McpScenarioScope;coordinatorId:string;executorSub:string;tokenExp?:number};
+export type PaseoWakeInput={taskId:string;version:number;project:string;executorSessionId:string;subject:string;sessionId:string;authRevision?:number;tenantId:string;scope:McpScenarioScope;coordinatorId:string;executorSub:string;tokenExp?:number};
 export type PaseoWakeResult={status:PaseoWakeStatus;jobId?:string};
 export interface PaseoWakePorts {
  inspect(id:string):Promise<{status:'ready'|'busy'|'needs_attention'|'offline';online:boolean;archived?:boolean;pendingCount?:number}>;
@@ -34,10 +34,10 @@ const result=(status:PaseoWakeStatus,jobId?:string):PaseoWakeResult=>({status,..
 function parse(x:unknown):PaseoWakeInput|undefined{
  if(!x||typeof x!=='object'||Array.isArray(x))return;
  const r=x as PaseoWakeInput;
- if(Object.keys(r).some(k=>!['taskId','version','project','executorSessionId','subject','sessionId','tenantId','scope','coordinatorId','executorSub','tokenExp'].includes(k))||
+ if(Object.keys(r).some(k=>!['taskId','version','project','executorSessionId','subject','sessionId','authRevision','tenantId','scope','coordinatorId','executorSub','tokenExp'].includes(k))||
   !is(r.taskId,uuid)||!Number.isSafeInteger(r.version)||r.version<1||!is(r.project,project)||!is(r.executorSessionId,paseoid)||
   ![r.subject,r.sessionId,r.tenantId,r.coordinatorId,r.executorSub].every(v=>is(v,id))||!isMcpScenarioScope(r.scope)||r.coordinatorId==='default'||
-  !Number.isSafeInteger(r.tokenExp)||r.tokenExp!<=0)return;
+  (r.authRevision!==undefined&&(!Number.isSafeInteger(r.authRevision)||r.authRevision<0))||!Number.isSafeInteger(r.tokenExp)||r.tokenExp!<=0)return;
  return r;
 }
 const jobIdOf=(r:PaseoWakeInput)=>'paseo-wake-'+digest([r.tenantId,r.taskId,r.version]);
@@ -50,7 +50,7 @@ async function check(db:Surreal,r:PaseoWakeInput,created?:number):Promise<Check|
   db.select<Row>(dualSeatRecord(r.tenantId,r.subject,r.coordinatorId)),
   db.select<Row>(ref('dual:task:',r.taskId)),mcpPrincipalsOf(db),
   db.select<Row>(coordinationRecord('grant',r.subject)),db.select<Row>(coordinationRecord('grant',r.executorSub)),
-  mcpAgentSessionAllowed(db,r.subject,r.sessionId),
+  mcpAgentSessionAllowed(db,r.subject,r.sessionId,r.authRevision??0),
   db.select<Row>(ref('mcp_agent_revoke:sub:',r.subject)),db.select<Row>(ref('mcp_agent_revoke:sub:',r.executorSub)),
   db.query<[string]>('RETURN <string>time::now();')
  ]);

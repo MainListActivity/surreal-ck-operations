@@ -28,7 +28,7 @@ import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAss
 
 type Input = Record<string, unknown>;
 export interface DualActor {
-  sub: string; sessionId: string; /** Gateway's verified tenant (never caller supplied). */ tenantId?:string; identity:'coordinator'|'executor'; projects:string[];
+  sub: string; sessionId: string; authRevision?:number; /** Gateway's verified tenant (never caller supplied). */ tenantId?:string; identity:'coordinator'|'executor'; projects:string[];
   scope:McpScenarioScope; /** Verified OAuth scope ceiling (canonical), or singleton on a scene alias. */ seatScopes?:readonly McpScenarioScope[]; coordinatorId?:string; clientKind?:'antigravity'|'claude_code'|'codex'|'other'; coordinatorSub?:string; lanes?:string[]; /** verified bearer expiry, never a tool argument */ tokenExp?:number;
 }
 type Who = DualActor & {tenantId:string;roles:string[]};
@@ -91,7 +91,7 @@ async function caller(db:Surreal,a:DualActor):Promise<Who>{
   const [verified,subFence,sidFence]=await Promise.all([registered(db,a.sub),db.select<{state:string}>(fenceRef('sub',a.sub)),db.select(fenceRef('session',a.sessionId))]);
   if((a.tenantId!==undefined&&a.tenantId!==verified.tenantId)||!verified.allowedScopes.includes(a.scope) || verified.identity!==a.identity || (subFence && subFence.state!=='confirmed') || sidFence) return denial();
   // The registered grant is authoritative; never expand a narrower context supplied by the verified gateway.
-  return {...verified,coordinatorId:a.coordinatorId,clientKind:a.clientKind,seatScopes:a.seatScopes,scope:a.scope,sessionId:a.sessionId,tokenExp:a.tokenExp,projects:verified.projects.filter(p=>a.projects.includes(p))};
+  return {...verified,coordinatorId:a.coordinatorId,clientKind:a.clientKind,seatScopes:a.seatScopes,scope:a.scope,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tokenExp:a.tokenExp,projects:verified.projects.filter(p=>a.projects.includes(p))};
 }
 function inScope(a:Who,t:Work){return a.tenantId===t.tenantId && a.scope===t.scope && a.projects.includes(t.project);}
 function executorScope(a:Who,t:Work){return inScope(a,t) && (!a.coordinatorSub || a.coordinatorSub===t.coordinatorSub) && (!t.lane || a.lanes?.includes(t.lane)) && (!t.target || t.target===a.sub);}
@@ -341,7 +341,7 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
         const now=await get(db,t.taskId).catch(()=>undefined);
         if(now?.state==='queued'&&now.version===out.version&&now.executorSessionId===sid&&now.target){
           const wake=await queuePaseoWake(db,{taskId:now.taskId,version:now.version,project:now.project,executorSessionId:sid,
-            subject:a.sub,sessionId:a.sessionId,tenantId:a.tenantId,scope:a.scope,coordinatorId:a.coordinatorId!,executorSub:now.target,tokenExp:a.tokenExp});
+            subject:a.sub,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tenantId:a.tenantId,scope:a.scope,coordinatorId:a.coordinatorId!,executorSub:now.target,tokenExp:a.tokenExp});
           return {...out,wake};
         }
         return out;
@@ -368,7 +368,7 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
   const prior=await replay(db,receipt,signature);if(prior)return finish(prior);
   if(t.version!==expected)return conflict('expected_version_mismatch');
   const wake=(executorSub:string,wakeKind:WakeSpec['wakeKind'],event:WakeSpec['event'],n:number):WakeSpec=>({
-    subject:a.sub,sessionId:a.sessionId,tenantId:a.tenantId,scope:a.scope,taskId:t.taskId,project:t.project,
+    subject:a.sub,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tenantId:a.tenantId,scope:a.scope,taskId:t.taskId,project:t.project,
     version:n,executorSub,wakeId:uuid(),wakeKind,event,at:new Date().toISOString(),
   });
   const commit=async(call:()=>Promise<Output>)=>{
