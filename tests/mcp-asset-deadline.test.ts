@@ -4,6 +4,7 @@ import {installLandscapeSource} from '../src/landscape.ts';
 import {runCloudAssetAction,type CloudAssetAuth,type CloudAssetJobRequest} from '../src/mcp-cloud-diagnose.ts';
 import {MCP_CLOUD_ASSET_JOB} from '../src/mcp-bound-jobs.ts';
 import {executeMcpBoundJob} from '../src/mcp-bound-exec.ts';
+import {sha256Hex} from '../src/sha256.ts';
 
 const subject='fixture-agent',project='sck_company',asset='mac-native',scope='product.iterate' as const;
 const sessionId='fixture-session',tenantId='fixture-tenant',now=Date.parse('2026-01-01T00:00:00Z');
@@ -49,13 +50,19 @@ test('asset admission: 60s queue buffer; token expiry clips window and does not 
 // Synthetic authorizations drive the actual runner function. No host commands
 // are invoked; the separate real-fork suite exercises DB and HTTP boundaries.
 function runnerAt(start:number){
-  let clock=start,revoked=false,allowed=true,principalEnabled=true;
+  let clock=start,revoked=false,allowed=true,principalEnabled=true,lifecycleDisabled=false;
   const budgets:number[]=[],auditReasons:string[]=[];
   let onAudit:(reason:string)=>void=()=>{},onExecute:()=>void=()=>{};
   const db={
     query:async(sql:string,vars?:Record<string,unknown>)=>{
       if(sql.startsWith('SELECT principals'))return [[{principals:[{sub:subject,enabled:principalEnabled,providers:['cloud-agent'],
         label:'fixture',cloudAgent:{identityKey:subject,tenantId,scope,identity:'executor'}}]}]];
+      // Synthetic clock adapter for the production atomic subject + lifecycle + session read.
+      // Validate every scope key; unknown transactions remain fail-closed.
+      if(sql.includes('record::exists($sid)')&&vars?.sub===subject&&
+        (vars.fence as {id?:string})?.id==='mcp_agent_revoke:sub:'+subject&&
+        (vars.sid as {id?:string})?.id==='mcp_agent_revoke:session:'+sessionId&&
+        (vars.mode as {id?:string})?.id==='agent:enabled:'+sha256Hex(subject))return [{blocked:revoked||lifecycleDisabled}];
       if(sql.startsWith('CREATE ops_audit')){
         auditReasons.push(String(vars?.reason));onAudit(String(vars?.reason));return [[]];
       }
@@ -75,7 +82,7 @@ function runnerAt(start:number){
   });
   return {run,budgets,auditReasons,
     setClock:(v:number)=>{clock=v;},advance:(v:number)=>{clock+=v;},revoke:()=>{revoked=true;},removeGrant:()=>{allowed=false;},
-    disable:()=>{principalEnabled=false;},onAudit:(fn:(reason:string)=>void)=>{onAudit=fn;},onExecute:(fn:()=>void)=>{onExecute=fn;}};
+    disable:()=>{principalEnabled=false;},disableLifecycle:()=>{lifecycleDisabled=true;},onAudit:(fn:(reason:string)=>void)=>{onAudit=fn;},onExecute:(fn:()=>void)=>{onExecute=fn;}};
 }
 test('queue longer than old allowance: runner computes floor budget and never extends deadline',async()=>{
   // An admitted 90s window has already spent 65.501s (rather than the
@@ -106,7 +113,7 @@ test('1s inclusive refusal at entry and after audit; 1001ms permits only one sec
 });
 
 test('shrinking deadline does not bypass grant, principal or session fences, including delivery and post-audit time',async()=>{
-  for(const deny of ['removeGrant','revoke','disable'] as const){
+  for(const deny of ['removeGrant','revoke','disable','disableLifecycle'] as const){
     const r=runnerAt(now+65_000);r.onAudit(reason=>{if(reason.endsWith(':authorized'))r[deny]();});
     await expect(r.run(job(now+90_000))).rejects.toMatchObject({code:'forbidden'});
     expect(r.budgets).toEqual([]);
