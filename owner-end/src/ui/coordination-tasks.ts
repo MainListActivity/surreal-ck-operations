@@ -9,7 +9,7 @@ export const stateNames: Record<StatusFilter, string> = {
 export const actionNames: Record<string, string> = {
   coordinator_open: '协调者新建', owner_open: '老板新建', owner_message: '老板留言', dispatch: '派发指令',
   claim: '领取指令', block: '上报阻塞', supplement: '补充指令', report: '提交报告', rework: '退回重做', next: '下一指令',
-  accept: '验收通过', reply_owner: '回复老板', lease_expired: '租约到期', session_revoked: '会话吊销',
+  accept: '验收通过', owner_cancel:'老板已取消', reply_owner: '回复老板', lease_expired: '租约到期', session_revoked: '会话吊销',
 };
 
 export interface TaskRow {

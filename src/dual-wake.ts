@@ -28,7 +28,7 @@ export function safeWakeFact(value:unknown):WakeFact|PaseoFact|undefined{
  return {at,kind,status:status as WakeState,...(publicReason(r.reason)?{reason:publicReason(r.reason)}:{})};
 }
 export type WakeSpec={
- wakeId:string;subject:string;sessionId:string;scope:McpScenarioScope;tenantId:string;executorSub:string;taskId:string;version:number;project:string;
+ wakeId:string;subject:string;sessionId:string;authRevision?:number;scope:McpScenarioScope;tenantId:string;executorSub:string;taskId:string;version:number;project:string;
  wakeKind:Exclude<WakeKind,'runner_web_bridge'>;event:'dispatch'|'supplement'|'rework'|'next'|'nudge';at:string;
 };
 export const wakeRef=(id:string)=>new RecordId('company_meta','dual:wake:'+id);
@@ -116,7 +116,7 @@ async function finishStoredWake(db:Surreal,receipt:RecordId,result:Output,roles:
    else if(!(stop>performance.now()))reason='wake_deadline';
    else if(!runner){reason='webhook_unavailable';}
    else{
-     const job:McpExecutorWakeJobInput={subject:r.subject,projects:[r.project],roles:[...roles],expiresAt:new Date(dbDeadline).toISOString(),
+     const job:McpExecutorWakeJobInput={subject:r.subject,...(r.authRevision?{authRevision:r.authRevision}:{}),projects:[r.project],roles:[...roles],expiresAt:new Date(dbDeadline).toISOString(),
        sessionId:r.sessionId,tenantId:r.tenantId,scope:r.scope,executorSub:r.executorSub,taskId:r.taskId,version:r.version,
        project:r.project,wakeKind:r.wakeKind,wakeId:r.wakeId};
      let timer:ReturnType<typeof setTimeout>|undefined;

@@ -6,7 +6,7 @@ import { installLandscapeSource } from '../../src/landscape.ts';
 import { installPrivateLandscapeReader } from '../../src/landscape-private-node.ts';
 import { intersectionTools, MCP_LEGACY_TOOLS, MCP_SCENARIO_SCOPES } from '../../src/mcp-scopes.ts';
 import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
-import { fakeDb, fakeSessions, keyFixture, signToken, testConfig } from './_support.ts';
+import { installSessionFenceProjection, fakeDb, fakeSessions, keyFixture, signToken, testConfig } from './_support.ts';
 
 const origin='https://company.test.invalid', resource=origin+'/api/mcp', subject='dual-fixture', tenant='dual-tenant';
 const fullScope='openid company.work company.self_upgrade product.iterate product.ops';
@@ -23,6 +23,7 @@ async function fixture(identity?:string,scope='product.iterate',opts:{enabled?:b
     if(String(id).includes('mcp_agent_revoke')&&opts.revoked) return {state:'pending',subject};
     return undefined;
   };
+  installSessionFenceProjection(db);
   const deps:McpDeps={cfg,sessions:fakeSessions(db),keys:key.keys,
     fetch:(async()=>Response.json({active:!opts.inactive,...(opts.missingSession?{}:{session_id:'fixture-session'})})) as unknown as typeof fetch};
   const credentials=new Map<string,string>();

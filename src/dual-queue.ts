@@ -5,7 +5,7 @@
 import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
 import { resolveDualSeat, dualSeatRecord, ownerResolveTaskSeat } from './dual-seats.ts';
-import { seatPlaybook } from './dual-playbook.ts';
+import { seatPlaybook, executorPlaybook } from './dual-playbook.ts';
 import { admissionSql, drainDenied, drainRef, drainStates } from './dual-session-drain.ts';
 import { teamMemberRef } from './dual-roster.ts';
 import { executorSession,seatSession,seatParticipantSessions,sessionChecksSql,sessionCheckVars } from './dual-session-access.ts';
@@ -28,13 +28,13 @@ import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAss
 
 type Input = Record<string, unknown>;
 export interface DualActor {
-  sub: string; sessionId: string; /** Gateway's verified tenant (never caller supplied). */ tenantId?:string; identity:'coordinator'|'executor'; projects:string[];
+  sub: string; sessionId: string; authRevision?:number; /** Gateway's verified tenant (never caller supplied). */ tenantId?:string; identity:'coordinator'|'executor'; projects:string[];
   scope:McpScenarioScope; /** Verified OAuth scope ceiling (canonical), or singleton on a scene alias. */ seatScopes?:readonly McpScenarioScope[]; coordinatorId?:string; clientKind?:'antigravity'|'claude_code'|'codex'|'other'; coordinatorSub?:string; lanes?:string[]; /** verified bearer expiry, never a tool argument */ tokenExp?:number;
 }
 type Who = DualActor & {tenantId:string;roles:string[]};
 type State = 'open'|'queued'|'claimed'|'blocked'|'awaiting_reply'|'done';
 interface Work {
-  kind:'dual_task'; taskId:string; version:number; state:State; title:string;
+  kind:'dual_task'; taskId:string; version:number; state:State; resolution?:'cancelled'; title:string;
   coordinatorSub:string; coordinatorId?:string; clientKind?:DualActor['clientKind']; project:string; scope:McpScenarioScope; tenantId:string;
   ownerMessage:string; ownerMessageVersion?:number; ownerReplyVersion?:number; lastCoordinatorReply?:string; instruction?:string; target?:string; lane?:string; participants:string[];
   lease?:{id:string; sub:string; sid:string; expiresAt:number; executorSessionId?:string}; lastExecutor?:string; reportId?:string; lastReleasedSlot?:{sub:string;sessionId?:string};
@@ -74,7 +74,7 @@ const prose = (v:unknown,field:string,max=20000):string => {
       /(?:[?&](?:code|access_token|X-Amz-Credential|X-Amz-Signature)=)[^\s&#]+/i.test(v)) return invalid(field+' 为空、超长或含敏感材料');
   return v;
 };
-const view = (t:Work):Output => ({taskId:t.taskId,coordinatorId:t.coordinatorId??'default',version:t.version,state:t.state,...(t.participantSessions?{participantSessions:t.participantSessions}:{}),...(t.executorSessionId?{executorSessionId:t.executorSessionId}:{}),...(t.reportId ? {reportId:t.reportId}:{})});
+const view = (t:Work):Output => ({taskId:t.taskId,coordinatorId:t.coordinatorId??'default',version:t.version,state:t.state,...(t.resolution?{resolution:t.resolution}:{}),...(t.participantSessions?{participantSessions:t.participantSessions}:{}),...(t.executorSessionId?{executorSessionId:t.executorSessionId}:{}),...(t.reportId ? {reportId:t.reportId}:{})});
 const omitRecord = (t:Work):Work => { const {id:_,...work}=t as Work & {id?:unknown}; return work; };
 const get = async(db:Surreal,id:string) => {const t=await db.select<Work>(taskRef(id));return t?.kind==='dual_task'?omitRecord(t):undefined;};
 const digest = (operation:string, fields:unknown[]) => sha256Hex(JSON.stringify([operation,...fields]));
@@ -91,7 +91,7 @@ async function caller(db:Surreal,a:DualActor):Promise<Who>{
   const [verified,subFence,sidFence]=await Promise.all([registered(db,a.sub),db.select<{state:string}>(fenceRef('sub',a.sub)),db.select(fenceRef('session',a.sessionId))]);
   if((a.tenantId!==undefined&&a.tenantId!==verified.tenantId)||!verified.allowedScopes.includes(a.scope) || verified.identity!==a.identity || (subFence && subFence.state!=='confirmed') || sidFence) return denial();
   // The registered grant is authoritative; never expand a narrower context supplied by the verified gateway.
-  return {...verified,coordinatorId:a.coordinatorId,clientKind:a.clientKind,seatScopes:a.seatScopes,scope:a.scope,sessionId:a.sessionId,tokenExp:a.tokenExp,projects:verified.projects.filter(p=>a.projects.includes(p))};
+  return {...verified,coordinatorId:a.coordinatorId,clientKind:a.clientKind,seatScopes:a.seatScopes,scope:a.scope,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tokenExp:a.tokenExp,projects:verified.projects.filter(p=>a.projects.includes(p))};
 }
 function inScope(a:Who,t:Work){return a.tenantId===t.tenantId && a.scope===t.scope && a.projects.includes(t.project);}
 function executorScope(a:Who,t:Work){return inScope(a,t) && (!a.coordinatorSub || a.coordinatorSub===t.coordinatorSub) && (!t.lane || a.lanes?.includes(t.lane)) && (!t.target || t.target===a.sub);}
@@ -119,7 +119,7 @@ const appendToolActivitySql=`LET $activity_key=type::record('company_meta','dual
   UPSERT $activity_key SET kind='dual_activity',taskId=$old.taskId,project=$old.project,tenantId=$old.tenantId,
     scope=$old.scope,coordinatorSub=$old.coordinatorSub,lastActivityAt=$activity_at,lastActivityTool=$activity_tool,
     recentActivity=array::slice($items,$offset,array::len($items)) RETURN NONE;`;
-type Guard = 'normal'|'claim'|'held'|'expired'|'release';
+type Guard = 'cancel'|'normal'|'claim'|'held'|'expired'|'release';
 /** Only server constants are interpolated. One grant write also serializes revocation vs in-flight claims. */
 async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry, opts:{
   admission?:string[]; canonicalTarget?:string; checks?:Awaited<ReturnType<typeof checksFor>>;actor?:Who; ownerCoordinator?:string; targetExecutor?:string; guard?:Guard; endingActivity?:'task_submit'|'task_block'; receipt?:RecordId; signature?:string; result?:Output; assets?:{sql:string;vars:Record<string,unknown>};wake?:WakeSpec;nudge?:true;
@@ -151,6 +151,7 @@ async function change(db:Surreal, before:Work|undefined, next:Work, entry:Entry,
   };
   const guardActor=(a?grantGuard('actor'):'')+(opts.ownerCoordinator?grantGuard('owner'):'')+(opts.targetExecutor?grantGuard('target'):'');
   const leaseGuard=mode==='claim' ? `IF array::len((SELECT VALUE taskId FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE kind='dual_task' AND state='claimed' AND lease.sub=$subject AND (lease.executorSessionId=$logical_session OR (lease.executorSessionId=NONE AND string::starts_with($logical_session ?? 'cloud:','cloud:'))) AND lease.expiresAt>time::unix(time::now()) LIMIT 1)) > 0 { THROW 'dual race' };`
+    : mode==='cancel' ? `IF $old.kind!='dual_task' OR $old.tenantId!=$tenant OR $old.state NOT IN ['open','queued'] OR $old.lease!=NONE { THROW 'dual race' };`
     : mode==='held' ? `IF $old.state != 'claimed' OR $old.lease.sub != $subject OR $old.lease.sid != $sid OR $old.lease.id != $lease_id OR $old.lease.expiresAt <= time::unix(time::now()) { THROW 'dual lease' };`
     : mode==='expired' ? `IF $old.state != 'claimed' OR $old.lease.expiresAt > time::unix(time::now()) { THROW 'dual race' };`
     : mode==='release' ? `IF $old.state != 'claimed' OR $old.lease.id != $lease_id { THROW 'dual race' };`:'';
@@ -264,6 +265,19 @@ async function open(db:Surreal, input:Input, actor:string, a?:Who, trustedTenant
     }
   }
 }
+export async function ownerCancel(db:Surreal,input:Input,owner:{kind:string;sub:string;tenantId:string}):Promise<Output>{
+  if(owner?.kind!=='owner'||!owner.tenantId||!owner.sub)return denial();
+  if(Object.keys(input).some(k=>!['taskId','expectedVersion','requestKey','reason'].includes(k)))return invalid('参数无效');
+  const id=key(input.taskId,'taskId'),expected=version(input.expectedVersion),reason=prose(input.reason,'reason',500);
+  if(dualDisplayText(reason)!==reason)return invalid('原因含敏感材料');
+  const t=await get(db,id);if(!t||t.tenantId!==owner.tenantId)return denial();
+  const receipt=receiptRef(JSON.stringify(['owner_cancel',owner.tenantId,owner.sub]),key(input.requestKey,'requestKey'));
+  const signature=digest('owner_cancel',[id,expected,reason]),previous=await replay(db,receipt,signature);
+  if(previous)return previous;
+  if(t.version!==expected||!['open','queued'].includes(t.state)||t.lease)return conflict();
+  return change(db,t,{...t,state:'done',resolution:'cancelled',version:t.version+1},
+    {action:'owner_cancel',actor:owner.sub,message:reason},{guard:'cancel',receipt,signature});
+}
 export const ownerOpen = (db:Surreal,input:Input,actor:string,trustedTenant?:string) => open(db,input,actor,undefined,trustedTenant);
 
 // Match an active Events subscription before attempting the legacy channel.
@@ -327,7 +341,7 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
         const now=await get(db,t.taskId).catch(()=>undefined);
         if(now?.state==='queued'&&now.version===out.version&&now.executorSessionId===sid&&now.target){
           const wake=await queuePaseoWake(db,{taskId:now.taskId,version:now.version,project:now.project,executorSessionId:sid,
-            subject:a.sub,sessionId:a.sessionId,tenantId:a.tenantId,scope:a.scope,coordinatorId:a.coordinatorId!,executorSub:now.target,tokenExp:a.tokenExp});
+            subject:a.sub,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tenantId:a.tenantId,scope:a.scope,coordinatorId:a.coordinatorId!,executorSub:now.target,tokenExp:a.tokenExp});
           return {...out,wake};
         }
         return out;
@@ -354,7 +368,7 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
   const prior=await replay(db,receipt,signature);if(prior)return finish(prior);
   if(t.version!==expected)return conflict('expected_version_mismatch');
   const wake=(executorSub:string,wakeKind:WakeSpec['wakeKind'],event:WakeSpec['event'],n:number):WakeSpec=>({
-    subject:a.sub,sessionId:a.sessionId,tenantId:a.tenantId,scope:a.scope,taskId:t.taskId,project:t.project,
+    subject:a.sub,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tenantId:a.tenantId,scope:a.scope,taskId:t.taskId,project:t.project,
     version:n,executorSub,wakeId:uuid(),wakeKind,event,at:new Date().toISOString(),
   });
   const commit=async(call:()=>Promise<Output>)=>{
@@ -752,6 +766,7 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   };
   if(a.identity==='executor'){
     if(tool==='work_next'){
+      if(args.knownPlaybookHash!==undefined&&(typeof args.knownPlaybookHash!=='string'||!/^[a-f0-9]{16}$/.test(args.knownPlaybookHash)))return invalid('knownPlaybookHash 无效');
       const logical=await executorSession(db,a,args.executorSessionId);
       const progress=progressInput(args);
       let result:Output;
@@ -774,6 +789,10 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
         const renewal=await renewDualLease(db,actor,progress,'work_next',next);
         if(!renewal)throw new CompanyError('lease_expired','执行会话或租约已过期');
         result={...result,next:{...next,expiresAt:renewal.expiresAt}};
+        if(args.claim===true&&!progress){
+          result.playbook=await executorPlaybook(db,a.tenantId,a.scope,next.project,args.knownPlaybookHash);
+          await stillAuthorized(result);
+        }
       }
       return acceptances.length ? {...result,recentAcceptances:acceptances} : result;
     }

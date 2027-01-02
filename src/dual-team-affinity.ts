@@ -97,7 +97,7 @@ export async function recommendAffinity<T extends Candidate>(db:Surreal,seat:Dua
   const candidates=team.filter(r=>r.member&&(raw.project===undefined||r.projects.includes(String(raw.project))));
   // DB returns only bounded metadata projections, not task/instruction/report text.
   const [rows,now]=await db.query<[Fact[],number]>(`SELECT project,executorSessionId,lastExecutorSessionId,{executorSessionId:lease.executorSessionId,expiresAt:lease.expiresAt} AS lease,state,affinity,version,updatedAt FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩
-    WHERE kind='dual_task' AND tenantId=$tenant AND coordinatorSub=$subject AND scope=$scope
+    WHERE kind='dual_task' AND (resolution=NONE OR resolution!='cancelled') AND tenantId=$tenant AND coordinatorSub=$subject AND scope=$scope
       AND (state='done' OR coordinatorId=$seat) AND project IN $projects AND (executorSessionId IN $sessions OR lastExecutorSessionId IN $sessions OR lease.executorSessionId IN $sessions)
     ORDER BY updatedAt DESC LIMIT 200; RETURN time::unix(time::now());`,{tenant:seat.tenantId,subject:seat.coordinatorSub,scope:seat.scope,seat:seat.coordinatorId,projects:raw.project?[raw.project]:seat.projects,sessions:candidates.map(r=>r.sessionId)});
   if(!Array.isArray(rows)||!Number.isFinite(now))throw new CompanyError('unavailable','亲和度投影不可用');

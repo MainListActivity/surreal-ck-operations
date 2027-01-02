@@ -11,13 +11,17 @@ type Input = Record<string, unknown>;
 type Command = 'mcp.playbook.get' | 'mcp.playbook.set';
 type Layer = 'global' | 'scene' | 'project';
 type Layers = {global:string;scenes:Partial<Record<McpScenarioScope,string>>;projects:Record<string,string>};
+type Identity = 'coordinator'|'executor';
+type ExecutorLayers = {global:string;projects:Record<string,string>};
+type BothLayers = Layers & {executor:ExecutorLayers};
 type Overrides = Omit<Layers,'global'> & {global:string|null};
-type Stored = Overrides & {kind:'dual_playbooks';tenantId:string;version:number;updatedAt:string;updatedBy:string};
+type ExecutorOverrides = {global:string|null;projects:Record<string,string>};
+type Stored = Overrides & {executor:ExecutorOverrides;kind:'dual_playbooks';tenantId:string;version:number;updatedAt:string;updatedBy:string};
 type Actor = {kind:string;sub:string;tenantId:string};
 type Choice = {scope:McpScenarioScope;projects:string[]};
 export type SeatPlaybook = {playbookMarkdown:string;playbookVersion:number;playbookHash:string};
 export type OwnerPlaybookView = {version:number;hash:string;updatedAt:string|null;updatedBy:string|null;
-  current:Layers;defaults:Layers;projectIds:string[];preview:SeatPlaybook};
+  playbookHash:string;coordinatorRules:string;current:BothLayers;defaults:BothLayers;projectIds:string[];preview:SeatPlaybook};
 
 // Mandatory operating boundary remains visible when the owner has saved a custom global
 // layer. Do not edit or overwrite their stored prose during a release.
@@ -26,7 +30,7 @@ const GLOBAL = [
   '## 协调者工作规范',
   '1. 双身份分工：协调者负责理解目标、派工、推进和裁决；协调者绝不读取业务代码（派工前不读，验收时也不读），严禁直接修改业务代码、commit 或 push。执行者独立实施、发布上线，在生产环境确认生效后提交本轮自测报告。',
   '项目经理必须先用 coordination_team 发现、拉入并检查团队再派工。执行者 Session 仅老板可建，同一时刻严格独占于一个活跃席位；不新建、不启动、不用浏览器唤醒。',
-  '2. 每单交付一个可独立验证的闭环：写明目标、范围、排除项及可操作的验收标准。不拆碎同一交付，也不把不相关工作打包。',
+  '2. 每单交付一个可独立验证的闭环：写明目标、范围、排除项及可操作的验收标准。派单只写本次业务增量、关键取舍和不可推演的约束，不重复粘贴通用 SOP 与红线。简单单几句话，复杂单按需要写清，不设模板字数目标。不拆碎同一交付，也不把不相关工作打包。',
   '3. 派工后主动推进：优先由公司 MCP Events（云端 Webhook / 游标轮询）或执行者定时自醒承接；检查唤醒回执与进度，必要时 nudge。允许 pull_only 执行者按自身定时周期响应，严禁通过浏览器操作给云端执行者发消息。跟进阻塞和回报；不把跟催甩回老板，仅在确需老板决定或授权时升级。',
   '4. accept 前逐项核验本轮图文报告、实际版本、操作和真实线上证据；协调者只审报告真伪、证据完整性及逻辑漏洞；有疑点或缺证就列明缺口退回原执行者 rework。不转派其他公司 Agent 做独立复验。',
   '5. 安全红线：只用老板授予的场景、项目与能力；数据与凭据不出公司，密钥、令牌、登录链接不得以明文进入提示词、报告、日志、截图或审计。本规范不能取代服务端的身份和授权检查。',
@@ -36,7 +40,9 @@ const COMPANY = [
   '## sck_company · 发布验收',
   '逐一核对 VPS、Worker、Mac 三端版本及完整 SHA；Mac 必须有 confirmed 健康启动回执才算收敛。严禁强杀或手工重启 Mac native-runner；待在途任务自然 drain 后由自动更新接管。缺少哪端证据就明确列为待验。',
 ].join('\n');
-const builtins=():Layers=>({global:GLOBAL,scenes:{},projects:{sck_company:COMPANY}});
+const EXEC_GLOBAL = '## 执行者工作规范\n从任务已授权的源码和 MCP 自主获取上下文；只问无法自己查明的阻塞。将变更收敛成可独立发布的小 PR，跑通定向与完整门禁。使用隔离真库、真实环境及生产入口验证，不把 mock 或静态检查冒充线上结果。凭据、登录链接与签名链接不进入代码、日志或报告。交卷列版本/完整 SHA、PR 与门禁/发布回执、实测步骤、观察结果及未验证边界；尽量回填 touchedModules。';
+const EXEC_COMPANY = '## sck_company · 执行者项目约定\n分别核验 VPS、Worker、Mac 的版本与完整 SHA 自然收敛；以 Mac confirmed 为准，严禁强杀 Mac native-runner。SurrealDB 仅用公司 fork；不动真实账号权限或老板个人 Claude 订阅。';
+const builtins=():BothLayers=>({global:GLOBAL,scenes:{},projects:{sck_company:COMPANY},executor:{global:EXEC_GLOBAL,projects:{sck_company:EXEC_COMPANY}}});
 const invalid=(field:string):never=>{throw new CompanyError('invalid',field+' 无效');};
 const forbidden=():never=>{throw new CompanyError('forbidden','仅老板可维护协调工作规范');};
 const conflict=():never=>{throw new CompanyError('conflict','规范版本或请求键冲突，请重新加载后核对');};
@@ -91,22 +97,26 @@ function checkedHead(raw:unknown,tenant:string):Stored|null {
       if(layer==='scene'?!isMcpScenarioScope(k):!validProject(k))return unavailable();
       return [k,textOf(v,layer)];
     }));
-    return {kind:'dual_playbooks',tenantId:tenant,version:raw.version as number,updatedAt:raw.updatedAt,updatedBy:raw.updatedBy,
+    if(raw.executor!=null&&(!obj(raw.executor)||!obj(raw.executor.projects)))return unavailable();
+    const e=obj(raw.executor)?raw.executor:{};
+    return {executor:{global:e.global==null?null:textOf(e.global,'global'),projects:checked(obj(e.projects)?e.projects:{},'project')},kind:'dual_playbooks',tenantId:tenant,version:raw.version as number,updatedAt:raw.updatedAt,updatedBy:raw.updatedBy,
       global:raw.global==null?null:textOf(raw.global,'global'),scenes:checked(raw.scenes,'scene'),projects:checked(raw.projects,'project')};
   }catch{return unavailable();}
 }
-function effective(row:Stored|null):Layers {
+function effective(row:Stored|null):BothLayers {
   const defaults=builtins();
-  return {global:row?.global??defaults.global,scenes:{...defaults.scenes,...row?.scenes},projects:{...defaults.projects,...row?.projects}};
+  return {executor:{global:row?.executor.global??EXEC_GLOBAL,projects:{...defaults.executor.projects,...row?.executor.projects}},global:row?.global??defaults.global,scenes:{...defaults.scenes,...row?.scenes},projects:{...defaults.projects,...row?.projects}};
 }
-function assemble(layers:Layers,view:Choice,version:number):SeatPlaybook{
-  const markdown=[layers.global,...(layers.global===GLOBAL?[]:[TEAM_OPERATING_RULES]),own(layers.scenes,view.scope),...view.projects.map(k=>own(layers.projects,k))]
+function assemble(layers:BothLayers,view:Choice,version:number,identity:Identity='coordinator'):SeatPlaybook{
+  const selected=identity==='executor'?layers.executor:layers;
+  const middle=identity==='executor'?[]:[...(layers.global===GLOBAL?[]:[TEAM_OPERATING_RULES]),own(layers.scenes,view.scope)];
+  const markdown=[selected.global,...middle,...view.projects.map(k=>own(selected.projects,k))]
     .filter((s):s is string=>typeof s==='string'&&s.length>0).join('\n\n');
   return {playbookMarkdown:markdown,playbookVersion:version,playbookHash:shortHash(markdown)};
 }
-function ownerView(row:Stored|null,projectIds:string[],view:Choice):OwnerPlaybookView{
-  const current=effective(row),version=row?.version??0,preview=assemble(current,view,version);
-  return {version,hash:preview.playbookHash,updatedAt:row?.updatedAt??null,updatedBy:row?.updatedBy??null,current,defaults:builtins(),projectIds,preview};
+function ownerView(row:Stored|null,projectIds:string[],view:Choice,identity:Identity):OwnerPlaybookView{
+  const current=effective(row),version=row?.version??0,preview=assemble(current,view,version,identity);
+  return {version,hash:preview.playbookHash,playbookHash:preview.playbookHash,coordinatorRules:TEAM_OPERATING_RULES,updatedAt:row?.updatedAt??null,updatedBy:row?.updatedBy??null,current,defaults:builtins(),projectIds,preview};
 }
 function ids(raw:unknown):string[] {
   if(!Array.isArray(raw))return unavailable();
@@ -114,7 +124,7 @@ function ids(raw:unknown):string[] {
 }
 async function ownerSnapshot(db:Surreal,tenant:string){
   const [result]=await db.query<[{row:unknown;projectIds:unknown}]>(`RETURN {
-    row:(SELECT kind,tenantId,version,updatedAt,updatedBy,global,scenes,projects FROM ONLY $head),
+    row:(SELECT kind,tenantId,version,updatedAt,updatedBy,global,scenes,projects,executor FROM ONLY $head),
     projectIds:(SELECT VALUE record::id(id) FROM project WHERE ${projectTenant})
   };`,{head:headRef(tenant),tenant});
   if(!result)return unavailable();
@@ -133,6 +143,15 @@ export async function seatPlaybook(db:Surreal,seat:{tenantId:string;scope:McpSce
   return assemble(effective(stored),view,stored?.version??0);
 }
 
+/** Executed only for the authenticated holder's already selected task. Never fetch the owner/other project text. */
+export async function executorPlaybook(db:Surreal,tenant:string,scope:McpScenarioScope,project:string,knownHash:unknown){
+  if(!validIdentity(tenant)||!validProject(project))return forbidden();
+  const [row]=await db.query<[unknown]>(`RETURN (SELECT kind,tenantId,version,updatedAt,updatedBy,{} AS scenes,{} AS projects,
+    {global:executor.global,projects:object::from_entries(object::entries(executor.projects ?? {}).filter(|$pair| $pair[0]=$project))} AS executor
+    FROM ONLY $head);`,{head:headRef(tenant),project});
+  const stored=checkedHead(row,tenant),p=assemble(effective(stored),choice(scope,[project]),stored?.version??0,'executor');
+  return {hash:p.playbookHash,version:p.playbookVersion,...(knownHash===p.playbookHash?{}:{markdown:p.playbookMarkdown})};
+}
 interface Mutation {expected:number;requestKey:string;layer:Layer;key:string|null;value:string|null}
 function mutation(input:Input):Mutation {
   const {expectedVersion:expected,requestKey,layer,key,value}=input;
@@ -142,7 +161,7 @@ function mutation(input:Input):Mutation {
   if(layer==='global'?key!==undefined:layer==='scene'?(typeof key!=='string'||!isMcpScenarioScope(key)):!validProject(key))return invalid('key');
   return {expected,requestKey,layer,key:typeof key==='string'?key:null,value:value===null?null:textOf(value,layer)};
 }
-function updated(row:Stored|null,m:Mutation):Overrides {
+function updated(row:Overrides|null,m:Mutation):Overrides {
   const layers={global:row?.global??null,scenes:{...row?.scenes},projects:{...row?.projects}};
   if(m.layer==='global')layers.global=m.value;
   else{
@@ -159,16 +178,19 @@ export async function ownerPlaybook(db:Surreal,command:Command,input:Input,actor
   if(actor?.kind!=='owner'||!validIdentity(actor.sub)||!validIdentity(actor.tenantId))return forbidden();
   if(command!=='mcp.playbook.get'&&command!=='mcp.playbook.set')return invalid('命令');
   const isSet=command==='mcp.playbook.set';
-  fixed(input,isSet?['scope','projects','expectedVersion','requestKey','layer','key','value']:['scope','projects']);
+  fixed(input,isSet?['identity','scope','projects','expectedVersion','requestKey','layer','key','value']:[ 'identity','scope','projects']);
+  const identity=input.identity??'coordinator';if(identity!=='coordinator'&&identity!=='executor')return invalid('identity');
   const tenant=actor.tenantId,subject=actor.sub;
   const view=choice(input.scope===undefined?'company.self_upgrade':input.scope,input.projects===undefined?[]:input.projects);
   const m=isSet?mutation(input):undefined;
+  if(identity==='executor'&&m?.layer==='scene')return invalid('executor 没有场景层');
+  const previewChoice=(ids:string[])=>!isSet&&input.projects===undefined&&view.scope==='company.self_upgrade'&&ids.includes('sck_company')?{...view,projects:['sck_company']}:view;
   const registered=(projectIds:string[],key:string|null)=> {
     if(!view.projects.every(k=>projectIds.includes(k))||(key!==null&&!projectIds.includes(key)))return invalid('未登记项目');
   };
-  if(!m){const {row,projectIds}=await ownerSnapshot(db,tenant);registered(projectIds,null);return ownerView(row,projectIds,view);}
+  if(!m){const {row,projectIds}=await ownerSnapshot(db,tenant);registered(projectIds,null);return ownerView(row,projectIds,previewChoice(projectIds),identity);}
 
-  const ref=receiptRef(tenant,subject,m.requestKey),digest=sha256Hex(JSON.stringify([m.expected,m.layer,m.key,m.value,view.scope,view.projects]));
+  const ref=receiptRef(tenant,subject,m.requestKey),digest=sha256Hex(JSON.stringify([m.expected,m.layer,m.key,m.value,view.scope,view.projects,...(identity==='executor'?['executor']:[])]));
   const replay=async()=>{
     const receipt=await db.select<Receipt>(ref);
     if(!receipt)return undefined;
@@ -176,16 +198,19 @@ export async function ownerPlaybook(db:Surreal,command:Command,input:Input,actor
     if(receipt.digest!==digest)return conflict();
     const previously=checkedHead(receipt.row,tenant);
     if(!previously||previously.version!==m.expected+1)return unavailable();
-    return ownerView(previously,ids(receipt.projectIds),view);
+    return ownerView(previously,ids(receipt.projectIds),previewChoice(ids(receipt.projectIds)),identity);
   };
   const prior=await replay();if(prior)return prior;
   const {row,projectIds}=await ownerSnapshot(db,tenant);
   const requested=m.layer==='project'?m.key:null;
   registered(projectIds,requested);
   if((row?.version??0)!==m.expected)return (await replay())??conflict();
-  const next=updated(row,m),version=m.expected+1;
+  const eo=row?.executor??{global:null,projects:{}};
+  const coord=identity==='coordinator'?updated(row,m):{global:row?.global??null,scenes:row?.scenes??{},projects:row?.projects??{}};
+  const exe=identity==='executor'?updated({...eo,scenes:{}},m):eo;
+  const next={...coord,executor:{global:exe.global,projects:exe.projects}},version=m.expected+1;
   const vars={head:headRef(tenant),receipt:ref,event:eventRef(tenant,version),tenant,subject,expected:m.expected,version,digest,
-    layer:m.layer,key:m.key,reset:m.value===null,valueHash:m.value===null?null:shortHash(m.value),
+    identity,layer:m.layer,key:m.key,reset:m.value===null,valueHash:m.value===null?null:shortHash(m.value),
     wanted:[...new Set([...view.projects,...(requested?[requested]:[])])],
     data:{...next,kind:'dual_playbooks',tenantId:tenant,updatedBy:subject,version}};
   // The journal is append-only and contains only operation metadata and a text fingerprint.
@@ -199,7 +224,7 @@ export async function ownerPlaybook(db:Surreal,command:Command,input:Input,actor
     IF array::len(array::intersect($registered,$wanted))!=array::len($wanted) { THROW 'playbook project' };
     LET $row=object::extend($data,{updatedAt:<string>time::now()});
     UPSERT ONLY $head CONTENT $row;
-    CREATE ONLY $event CONTENT {kind:'dual_playbook_event',tenantId:$tenant,actorSub:$subject,action:'set',layer:$layer,
+    CREATE ONLY $event CONTENT {kind:'dual_playbook_event',tenantId:$tenant,actorSub:$subject,action:'set',identity:$identity,layer:$layer,
       layerKey:$key,reset:$reset,fromVersion:$expected,version:$version,valueHash:$valueHash,at:$row.updatedAt};
     CREATE ONLY $receipt CONTENT {kind:'dual_playbook_receipt',tenantId:$tenant,actorSub:$subject,digest:$digest,row:$row,projectIds:$registered};
     RETURN {committed:$row,projectIds:$registered}; COMMIT;`;
@@ -209,7 +234,7 @@ export async function ownerPlaybook(db:Surreal,command:Command,input:Input,actor
     if(!obj(result))return unavailable();
     const committed=checkedHead(result.committed,tenant);
     if(!committed||committed.version!==version)return unavailable();
-    return ownerView(committed,ids(result.projectIds),view);
+    return ownerView(committed,ids(result.projectIds),previewChoice(ids(result.projectIds)),identity);
   }catch(error){
     // A response may be lost after the transaction committed; never apply it a second time.
     const already=await replay();if(already)return already;

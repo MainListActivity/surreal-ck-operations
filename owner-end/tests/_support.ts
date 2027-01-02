@@ -3,7 +3,8 @@
  * 不访问网络，不读 process.env；只被 *.test.ts 引用（bun test 不会把本文件当成测试）。
  */
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTVerifyGetKey } from 'jose';
-import type { Surreal } from 'surrealdb';
+import { RecordId, type Surreal } from 'surrealdb';
+import { sha256Hex } from '../../src/sha256.ts';
 import { readConfig, type Config, type Env } from '../src/env.ts';
 
 export const ISSUER = 'https://o.test.invalid/t/company';
@@ -94,6 +95,26 @@ export function fakeDb(respond: (sql: string, vars: Record<string, unknown>) => 
     },
   };
   return { db: db as unknown as Surreal, calls };
+}
+
+/** Old scripted HTTP fixtures used independent select()s for these rows.
+ * Adapt just the new atomic RETURN projection; use the fixture's actual deny
+ * rows for all three fences. Real fork suites exercise the transaction itself. */
+export function installSessionFenceProjection(db: Surreal): void {
+  const x=db as unknown as { query:(sql:string,vars?:Record<string,unknown>)=>Promise<unknown[]> };
+  const previous=x.query.bind(db);
+  x.query=async(sql,vars={})=>{
+    if(!sql.includes('record::exists($sid)')||!sql.includes('FROM ONLY $mode')||!sql.includes('FROM ONLY $fence'))return previous(sql,vars);
+    const {sub,sid,mode,fence}=vars;
+    if(typeof sub!=='string'||!(sid instanceof RecordId)||sid.table.name!=='company_meta'||
+      !String(sid.id).startsWith('mcp_agent_revoke:session:')||!(mode instanceof RecordId)||mode.table.name!=='company_meta'||
+      mode.id!=='agent:enabled:'+sha256Hex(sub)||!(fence instanceof RecordId)||fence.table.name!=='company_meta'||
+      fence.id!=='mcp_agent_revoke:sub:'+sub)throw new Error('invalid fixture session-fence keys');
+    const [f,m,revoked]=await Promise.all([fence,mode,sid].map(id=>db.select<Record<string,unknown>>(id)));
+    return [{blocked:!!(f&&(f.subject!==sub||f.state!=='confirmed')||
+      m&&(m.kind!=='agent_enabled'||m.sub!==sub||m.enabled!==true||m.phase!=='complete')||
+      vars.check_epoch===true&&(m?.revision??0)!==vars.epoch||revoked)}];
+  };
 }
 
 /** 四种会话都返回同一个假数据库。 */

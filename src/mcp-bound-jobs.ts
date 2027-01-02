@@ -51,6 +51,8 @@ const SUBJECT = /^[A-Za-z0-9:_-]{3,200}$/;
 const ROLE_SET = new Set<string>(ROLES);
 
 export interface McpBoundAuth {
+  /** Trusted gateway generation captured before issuer introspection. Legacy: 0. */
+  authRevision?:number;
   /** MCP 主体（OAuth sub 或 mcp-grant:…）。 */
   subject: string;
   /** 已批准项目（执行端再次核验仍须包含 project）。 */
@@ -119,7 +121,9 @@ function expiresAtOf(value: unknown): string {
 }
 
 function boundAuthOf(raw: Record<string, unknown>): McpBoundAuth {
+  if(raw.authRevision!==undefined&&(typeof raw.authRevision!=='number'||!Number.isSafeInteger(raw.authRevision)||raw.authRevision<0))fail('invalid','invalid lifecycle generation');
   return {
+    ...(typeof raw.authRevision==='number'?{authRevision:raw.authRevision}:{}),
     subject: subjectOf(raw.subject),
     projects: projectsOf(raw.projects),
     roles: rolesOf(raw.roles),
@@ -131,7 +135,7 @@ function boundAuthOf(raw: Record<string, unknown>): McpBoundAuth {
 export function parseMcpVerifyAuthJobInput(raw: unknown): McpVerifyAuthJobInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('invalid', 'input 必须是对象');
   const row = raw as Record<string, unknown>;
-  const allowed = new Set(['subject', 'projects', 'roles', 'expiresAt', 'project', 'alias', 'env', 'deliverySeal']);
+  const allowed = new Set(['authRevision', 'subject', 'projects', 'roles', 'expiresAt', 'project', 'alias', 'env', 'deliverySeal']);
   for (const key of Object.keys(row)) {
     if (!allowed.has(key)) fail('invalid', `禁止参数 ${key}`);
   }
@@ -153,7 +157,7 @@ export function parseMcpVerifyAuthJobInput(raw: unknown): McpVerifyAuthJobInput 
 export function parseMcpCloudDiagnoseJobInput(raw: unknown): McpCloudDiagnoseJobInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('invalid', 'input 必须是对象');
   const row = raw as Record<string, unknown>;
-  const allowed = new Set(['subject', 'projects', 'roles', 'expiresAt', 'project', 'action', 'opsTool', 'args', 'env']);
+  const allowed = new Set(['authRevision', 'subject', 'projects', 'roles', 'expiresAt', 'project', 'action', 'opsTool', 'args', 'env']);
   for (const key of Object.keys(row)) {
     if (!allowed.has(key)) fail('invalid', `禁止参数 ${key}`);
   }
@@ -194,7 +198,7 @@ export interface McpDeviceVerifyJobInput extends McpBoundAuth {
 export function parseMcpDeviceVerifyJobInput(raw: unknown): McpDeviceVerifyJobInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('invalid', 'input 必须是对象');
   const row = raw as Record<string, unknown>;
-  const allowed = new Set(['subject', 'projects', 'roles', 'expiresAt', 'project', 'action', 'env']);
+  const allowed = new Set(['authRevision', 'subject', 'projects', 'roles', 'expiresAt', 'project', 'action', 'env']);
   for (const key of Object.keys(row)) {
     if (!allowed.has(key)) fail('invalid', `禁止参数 ${key}`);
   }
@@ -234,7 +238,7 @@ export function mcpBoundJobResultAuditSafe(command: string, value: unknown): unk
 export function parseMcpCloudAssetJobInput(raw:unknown):CloudAssetJobRequest {
   if(!raw||typeof raw!=='object'||Array.isArray(raw))fail('invalid','asset_job_invalid');
   const row=raw as Record<string,unknown>;
-  const keys=['subject','projects','roles','expiresAt','sessionId','tenantId','scope','project','assetId','plan','timeoutSec'];
+  const keys=['authRevision','subject','projects','roles','expiresAt','sessionId','tenantId','scope','project','assetId','plan','timeoutSec'];
   if(Object.keys(row).some(k=>!keys.includes(k)))fail('invalid','asset_job_invalid');
   const auth=boundAuthOf(row),project=projectIdOf(row.project);
   if(auth.projects.length!==1||auth.projects[0]!==project)fail('forbidden','asset_job_project_denied');
@@ -262,7 +266,7 @@ export function parseMcpExecutorWakeJobInput(raw:unknown):McpExecutorWakeJobInpu
   if(!raw||typeof raw!=='object'||Array.isArray(raw))fail('invalid','wake_job_invalid');
   const row=raw as Record<string,unknown>;
   const keys=['subject','projects','roles','expiresAt','sessionId','tenantId','scope','executorSub','taskId','version','project','wakeKind','wakeId'];
-  if(Object.keys(row).length!==keys.length||Object.keys(row).some(k=>!keys.includes(k)))fail('invalid','wake_job_invalid');
+  if(keys.some(k=>!Object.hasOwn(row,k))||Object.keys(row).some(k=>k!=='authRevision'&&!keys.includes(k)))fail('invalid','wake_job_invalid');
   // Do not echo roles/fields supplied by a malformed job into an error.
   try{
     const auth=boundAuthOf(row),project=projectIdOf(row.project);

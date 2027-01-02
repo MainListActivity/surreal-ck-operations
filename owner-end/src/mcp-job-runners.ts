@@ -17,6 +17,7 @@ import {
   MCP_VERIFY_AUTH_JOB,
   mcpBoundJobResultAuditSafe,
 } from '../../src/mcp-bound-jobs.ts';
+import { boundEpochAllowed } from '../../src/mcp-agent-enabled.ts';
 import { parseMcpCloudAssetJobInput } from '../../src/mcp-bound-jobs.ts';
 import { CLOUD_ASSET_MIN_REMAINING_MS, type CloudDiagnoseRunner, type CloudAssetExecRunner } from '../../src/mcp-cloud-diagnose.ts';
 import { deviceVerifyEvidenceSafe, type DeviceVerifyRunner } from '../../src/mcp-device-verify.ts';
@@ -48,7 +49,9 @@ async function runBoundJob(
   const clock=()=>(deps.now?.()??new Date()).getTime();
   const assetDeadline=command===MCP_CLOUD_ASSET_JOB?Date.parse(String(input.expiresAt)):undefined;
   const db=await deps.db();
+  const epochOK=()=>boundEpochAllowed(db,subject,input.authRevision as number|undefined);
   try{
+    if(!await epochOK())throw new CompanyError('forbidden','作业授权代次已失效');
     if(assetDeadline!==undefined&&(!Number.isFinite(assetDeadline)||assetDeadline<=clock()+CLOUD_ASSET_MIN_REMAINING_MS))
       throw new CompanyError('forbidden','asset_authorization_expires');
     const jobId = await enqueueJob(db, {
@@ -69,6 +72,7 @@ async function runBoundJob(
       });
     }
     if (outcome.state === 'error') throw jobFailure(outcome);
+    if(!await epochOK())throw new CompanyError('forbidden','作业交付代次已失效');
     return { jobId, result: outcome.result };
   }finally{if(command===MCP_CLOUD_ASSET_JOB)await db.close().catch(()=>undefined);}
 }
@@ -105,7 +109,7 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
         const keypair = createMcpTicketSealKeypair();
         try {
           const { jobId, result } = await runBoundJob(deps, MCP_VERIFY_AUTH_JOB, {
-            subject: input.subject,
+            subject: input.subject,...(input.authRevision?{authRevision:input.authRevision}:{}),
             projects: [input.project],
             roles: [...input.roles],
             expiresAt,
@@ -159,7 +163,7 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
       async run(input) {
         const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();
         const { result } = await runBoundJob(deps, MCP_CLOUD_DIAGNOSE_JOB, {
-          subject: input.subject,
+          subject: input.subject,...(input.authRevision?{authRevision:input.authRevision}:{}),
           projects: [input.project],
           roles: [...input.roles],
           expiresAt,
@@ -193,7 +197,7 @@ export function createMcpJobRunners(deps: McpJobRunnerDeps): {
       async run(input) {
         const expiresAt = new Date((deps.now?.() ?? new Date()).getTime() + 120_000).toISOString();
         const { result } = await runBoundJob(deps, MCP_DEVICE_VERIFY_JOB, {
-          subject: input.subject,
+          subject: input.subject,...(input.authRevision?{authRevision:input.authRevision}:{}),
           projects: [input.project],
           roles: [...input.roles],
           expiresAt,

@@ -214,3 +214,11 @@
 - 三个别名各自宣告独立受保护资源与 RFC 9728 metadata（`/.well-known/oauth-protected-resource/api/mcp/<alias>`，`scopes_supported` 精确单值），未鉴权 401 的 `WWW-Authenticate` 指向对应 metadata；令牌 `aud` 精确匹配本资源单值（规范端点仍是 `<origin>/api/mcp`，别名是 `<origin>/api/mcp/<alias>`），不接受多受众或跨资源令牌。规范端点 401 宣告标准 metadata 地址 `/.well-known/oauth-protected-resource/api/mcp`，旧嵌套及根地址继续返回原内容；未命中的 `/.well-known/*` 返回 JSON 404。`company.work` 工具清单、存量令牌保持原样。
 - `POST /api/mcp/authorization` 接受现有访问令牌 + 同一可信发行方签名的项目授权回执（`receipt_type=company.mcp.authorization.v1`，绑定 `iss/aud/sub/client_id/scope/exp/nbf/jti/approved_by/approval_ref` 与显式 `providers/projects/tasks/roles/codeProjects?`），以既有 `company_meta` 原子事务登记主体与 grant；无回执返回 202 `pending` 且不写入；已停用/撤销主体或 grant 硬锁优先，既有启用登记不覆盖、不扩大，回执重放/并发/跨主体/跨 client/过期/假签名一律拒绝。不新增工具、表或迁移（沿用 schema 078），不自动赋 owner/admin/codeProjects 或额外运维写权。
 - 完整合同、外部 `ma-auth`/`ma_hono` 已确认事实、拟新增最小配置与待确认项见 [docs/mcp-oauth-authorization.md](mcp-oauth-authorization.md)。外部配置与真实新 scope/回执签发未做，明确待验；本仓验证入口：`RUN_COORDINATION_FORK_TESTS=1 bun test owner-end/tests/mcp-scopes.fork.test.ts owner-end/tests/mcp-authorization.fork.test.ts`，单测 `cd owner-end && bun test tests/mcp-scopes.test.ts tests/mcp-authorization.test.ts tests/company-mcp.test.ts`。
+
+### 清理未领任务及启停云 Agent（老板专用）
+
+在云端 `/api/cmd` 或本机 `sck owner` 使用同一命令，以下值均为待替换占位：
+
+- `sck owner mcp.coordination.cancel '{"taskId":"TASK_ID","expectedVersion":2,"reason":"废止未领取冒烟任务","requestKey":"cleanup-task-001"}'`。仅本租户 open/queued 且无租约；原子结为 done，标记 resolution=cancelled，保留 owner_cancel 审计（不是 accept）。旧版本、在途或已结案拒绝。
+- `sck owner mcp.agent.set_enabled '{"sub":"EXACT_AGENT_SUB","enabled":false,"requestKey":"disable-agent-001"}'`。仅已登记、本租户、非老板的云 Agent；按单一 sub，不能传前缀或批量。先本地封锁、释放该主体的租约、吊销上游会话/登录链接；不确定时保持本地停用，用同一请求键重试。启用传 true 和新请求键；只解本命令的停用锁，不扩大项目/角色，旧会话不会复活，需要重新登录。停用前入队或正在交付的绑定作业不会在重新启用后继续执行或返回结果；已在执行的外部副作用不能倒撤。
+- 分别用 `mcp.coordination.audit` 按任务、`mcp.agent.audit` 按 sub 查不可变审计；用 `mcp.session_roster.list`、`mcp.session.list` 核实结果。

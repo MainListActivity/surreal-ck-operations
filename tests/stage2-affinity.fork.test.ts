@@ -20,7 +20,7 @@ test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1')('real company fork af
  const db=new Surreal();
  try{
    let ready=false;for(let i=0;i<250;i++){try{if((await fetch('http://127.0.0.1:'+port+'/health')).ok){ready=true;break;}}catch{}await Bun.sleep(40);}
-   expect(ready).toBe(true);await db.connect('ws://127.0.0.1:'+port+'/rpc');await db.signin({username:'root',password});await db.query('DEFINE NAMESPACE test;');await db.use({namespace:'test'});await db.query('DEFINE DATABASE fixture;');await db.use({namespace:'test',database:'fixture'});await db.query('DEFINE TABLE company_meta SCHEMALESS;');
+   expect(ready).toBe(true);await db.connect('ws://127.0.0.1:'+port+'/rpc');await db.signin({username:'root',password});await db.query('DEFINE NAMESPACE test;');await db.use({namespace:'test'});await db.query('DEFINE DATABASE fixture;');await db.use({namespace:'test',database:'fixture'});await db.query('DEFINE TABLE company_meta SCHEMALESS; DEFINE TABLE audit SCHEMALESS;');
    const seat={tenantId:'fixture',coordinatorId:'seat-a',coordinatorSub:'owner',scope:'product.iterate',projects:['alpha']} as DualSeat;
    const e=(sessionId:string,member=true)=>({sessionId,status:'ready',projects:['alpha'],member,pendingCount:null});
    const stamp='2026-01-01T00:00:00Z';
@@ -28,6 +28,10 @@ test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1')('real company fork af
    const row={kind:'dual_task',tenantId:'fixture',coordinatorId:'seat-a',coordinatorSub:'owner',scope:'product.iterate',project:'alpha',state:'done',lastExecutorSessionId:'cloud:yes',updatedAt:stamp,affinity:a};
    const put=(id:string,extra:Record<string,unknown>)=>db.query('CREATE ONLY $id CONTENT $row;', {id:new RecordId('company_meta','dual:task:'+id),row:{...row,...extra}});
    await put('ok',{instruction:'private canary should never appear'});
+   // An owner-cancelled, unclaimed targeted smoke task is not demonstrated executor experience.
+   await put('cancelled',{resolution:'cancelled',executorSessionId:'cloud:clean',lastExecutorSessionId:null,affinity:affinityDispatch({message:'oauth login',modules:['src/oauth'],taskType:'fix'})});
+   const [unworked]=await recommendAffinity(db,seat,[e('cloud:clean')],{project:'alpha',message:'oauth login',modules:['src/oauth'],taskType:'fix'});
+   expect(unworked?.scoreBreakdown).toMatchObject({specialty:0,moduleOverlap:0,textSimilarity:0});
    await put('other-project',{project:'beta'});
    await put('other-tenant',{tenantId:'private'});
    await put('other-coordinator',{coordinatorSub:'other'});

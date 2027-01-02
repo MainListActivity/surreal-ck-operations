@@ -3,7 +3,7 @@ import { expect,test } from 'bun:test';
 import { RecordId } from 'surrealdb';
 import { coordinationRecord } from '../../src/coordination.ts';
 import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
-import { fakeDb,fakeSessions,keyFixture,signToken,testConfig } from './_support.ts';
+import { installSessionFenceProjection, fakeDb,fakeSessions,keyFixture,signToken,testConfig } from './_support.ts';
 
 const origin='https://company.test.invalid',sub='fixture-agent',tenant='fixture-tenant';
 const fullScopes='openid company.work company.self_upgrade product.iterate product.ops';
@@ -39,6 +39,7 @@ async function fixture(scope:string,path:string,opts:{revoked?:boolean;inactive?
   };
   (db as {select?:unknown}).select=async(id:RecordId)=>String(id)===String(coordinationRecord('grant',sub))
     ?opts.noGrant?undefined:grant:opts.revoked&&String(id).includes('mcp_agent_revoke')?{state:'pending',subject:sub}:undefined;
+  installSessionFenceProjection(db);
   const deps:McpDeps={cfg,sessions:fakeSessions(db),keys:k.keys,
     fetch:(async()=>Response.json({active:!opts.inactive,session_id:'fixture-session'})) as unknown as typeof fetch};
   const token=await signToken(k,{sub,ac:'agent',scope:fullScopes},{audience:origin+(opts.badAudience?'/api/mcp/other':path)});

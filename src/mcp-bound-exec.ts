@@ -35,6 +35,7 @@ import {
 import type { OpsBroker } from './ops/broker.ts';
 import { clip, redactText } from './ops/redact.ts';
 import { audit } from './command-guard.ts';
+import { boundEpochAllowed } from './mcp-agent-enabled.ts';
 import { mcpAgentSessionAllowed } from './mcp-agent-access.ts';
 import { cloudAgentScopes } from './mcp-scopes.ts';
 import { resolveComputeAsset } from './cloud/compute-assets.ts';
@@ -73,6 +74,7 @@ export async function assertMcpBoundStillAuthorized(
   project: string,
   now = Date.now(),
 ): Promise<{ role: Role }> {
+  if (!await boundEpochAllowed(db,auth.subject,auth.authRevision))fail('forbidden','作业授权代次已失效');
   if (!mcpBoundAuthAlive(auth, now)) fail('forbidden', '授权已过期，拒绝交付');
   const principals = await mcpPrincipalsOf(db);
   const principal = principals.find((item) => item.sub === auth.subject);
@@ -116,7 +118,7 @@ async function assertMcpAssetAuthorized(deps:McpBoundExecDeps,job:CloudAssetJobR
       !['coordinator','executor'].includes(principal.cloudAgent.identity??'')||
       principal.cloudAgent.tenantId!==job.tenantId||
       !cloudAgentScopes(principal.cloudAgent).allowedScopes.includes(job.scope)||
-      !await mcpAgentSessionAllowed(deps.db,job.subject,job.sessionId))
+      !await mcpAgentSessionAllowed(deps.db,job.subject,job.sessionId,job.authRevision??0))
     fail('forbidden','asset_session_denied');
   const asset=resolveComputeAsset(job.project,job.assetId,job.scope);
   if(asset.target.nodeId!==actor.runnerId)fail('forbidden','asset_runner_mismatch');
@@ -169,6 +171,7 @@ async function executeMcpAssetJob(input:Record<string,unknown>,deps:McpBoundExec
     if(JSON.stringify(after)!==JSON.stringify(liveAsset))fail('forbidden','asset_policy_changed');
     if(expires<=(deps.now?.()??Date.now()))fail('forbidden','asset_job_deadline');
     await auditStage(result.exitCode===0&&!result.timedOut?'ok':'error',result.exitCode===0&&!result.timedOut?'completed':'failed');
+    if(!await boundEpochAllowed(deps.db,job.subject,job.authRevision))fail('forbidden','asset_session_denied');
     if(expires<=(deps.now?.()??Date.now()))fail('forbidden','asset_job_deadline');
     return {asset:asset.assetId,...result};
   }catch(error){

@@ -26,6 +26,7 @@ import { optionalDeploymentLandscape } from '../../src/landscape.ts';
 import { mcpPrincipalsOf, type McpPrincipal } from '../../src/mcp-principals.ts';
 import { isMcpGrantPath } from '../../src/mcp-grants.ts';
 import { mcpAccessActive, mcpIntrospection, mcpAgentSessionAllowed, mcpExecutorManage } from '../../src/mcp-agent-access.ts';
+import { boundEpochAllowed, loginEnableEpoch } from '../../src/mcp-agent-enabled.ts';
 import { executorManagerEnabled, auditExecutorManagementDenial } from '../../src/mcp-agent-permissions.ts';
 import { clip, redactText } from '../../src/ops/redact.ts';
 import { ProjectStore } from '../../src/projects.ts';
@@ -77,6 +78,8 @@ const BEARER = /^Bearer\s+(\S+)$/i;
 
 /** 已验签的 MCP 令牌声明。 */
 export interface McpToken {
+  /** Server-only lifecycle generation; never accepted from claims or MCP arguments. */
+  authRevision?:number;
   sub: string;
   scopes: string[];
   exp: number;
@@ -554,6 +557,10 @@ function guard<T extends Record<string, unknown>>(
       const { actor, task, value } = await run(args);
       await recordSuccessfulTool(lease,value);
       await auditCall(ctx, { actor, task, command: name, args, outcome: 'ok', result: value });
+      // Even a result already committed by the native runner must not be delivered
+      // after disable/re-enable between the wait, audit and gateway response.
+      if(['mcp.verify_auth_ticket','mcp.device_verify','mcp.cloud_diagnose'].includes(name)&&
+        !await boundEpochAllowed(ctx.db,ctx.token.sub,ctx.token.authRevision))throw forbidden('作业交付代次已失效');
       return toolSuccess(value);
     } catch (error) {
       if(name==='mcp.cloud_diagnose'&&isCloudAssetAttempt(args)){
@@ -893,12 +900,12 @@ const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_di
 const DUAL_COORDINATOR_TOOLS = new Set(['coordination_seat','coordination_team','work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
 const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：新会话先用 coordination_seat(action=open,scope,projects,requestKey) 打开无租期席位，优先提供自己的 Antigravity/Codex/Claude Code 会话 ID（不可见则省略，由服务端分配）；保存 coordinatorId，遵循返回的 playbookMarkdown。项目经理先用 coordination_team discover/add 拉团、inspect 核对、recommend 提供可解释排序再派单；新任务 participantSessions 默认团队快照，显式 executorSessionId 必须属于本席及本任务；Session 仅老板可建，不能占用其他席位。其余协调工具和日报必须传同一 coordinatorId；只在实时获准场景及项目内派工，规范不是权限。压缩后或 playbook.hash 变化时用 get 重读全文。default 仅用于无席位字段的存量任务与日报。通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。催办调用 coordination_dispatch(action=nudge,expectedVersion,requestKey)，通知失败不会撤回指令；仅老板可设渠道，查 lastWake 及最近工具活动。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
-const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，保留返回的 taskId、leaseId 和可选 executorSessionId；未传 executorSessionId 默认本人云常驻会话，已由老板绑定的 Paseo 才可显式选择。同账号多个会话需按各自 executorSessionId 领取、汇报进度，不混用租约。收到自动提醒仍以 work_next 为准，提醒本身不授予租约。工具活动只记录时间与工具名。单个明确匹配的有效租约由合法工具调用顺延至 2 小时；同 OAuth 下多个在途时使用带明确会话和租约的进度调用，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey、可选 touchedModules），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
+const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令，首次领单按返回的 playbook.markdown 执行；下次提交 knownPlaybookHash，未变则只回指纹，丢失全文可省略指纹重读。保留返回的 taskId、leaseId 和可选 executorSessionId；未传 executorSessionId 默认本人云常驻会话，已由老板绑定的 Paseo 才可显式选择。同账号多个会话需按各自 executorSessionId 领取、汇报进度，不混用租约。收到自动提醒仍以 work_next 为准，提醒本身不授予租约。工具活动只记录时间与工具名。单个明确匹配的有效租约由合法工具调用顺延至 2 小时；同 OAuth 下多个在途时使用带明确会话和租约的进度调用，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey、可选 touchedModules），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
   const id = z.string().min(1).max(128);
   const coordinatorId=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/).describe('本次协调席位 ID；default 仅兼容存量。');
-  const workNext = { name:'work_next', description:'读取本人下一项工作；执行者 claim=true 原子认领，有效租约内合法工具调用自动续期；可用 progressTaskId + leaseId + progressNote 更新自然进度且不新增主事件，超时或吊销释放；无工作返回 idle。', input:identity==='executor' ? z.object({claim:z.boolean().optional(),project:id.optional(),lane:id.optional(),executorSessionId:z.string().min(7).max(135).optional(),progressTaskId:id.optional(),leaseId:id.optional(),progressNote:z.string().min(1).max(500).optional()}).strict() : z.object({coordinatorId,claim:z.literal(false).optional(),project:id.optional()}).strict() };
+  const workNext = { name:'work_next', description:'读取本人下一项工作；执行者 claim=true 原子认领，有效租约内合法工具调用自动续期；可用 progressTaskId + leaseId + progressNote 更新自然进度且不新增主事件，超时或吊销释放；无工作返回 idle。', input:identity==='executor' ? z.object({claim:z.boolean().optional(),knownPlaybookHash:z.string().regex(/^[a-f0-9]{16}$/).optional(),project:id.optional(),lane:id.optional(),executorSessionId:z.string().min(7).max(135).optional(),progressTaskId:id.optional(),leaseId:id.optional(),progressNote:z.string().min(1).max(500).optional()}).strict() : z.object({coordinatorId,claim:z.literal(false).optional(),project:id.optional()}).strict() };
   if (identity === 'coordinator') return [
     {name:'coordination_seat',description:'打开/恢复无租期席位并读取最新规范；list 找回，rebind 同主体交接，close 仅可关闭无未结案任务的席位。会话 ID 可用 UUID、thread_、session_ 等不透明标识；无 ID 时自动分配。',input:z.object({
       action:z.enum(['open','get','list','rebind','close']),coordinatorId:coordinatorId.optional(),fromCoordinatorId:coordinatorId.optional(),
@@ -1374,6 +1381,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     const grant = await workGrantOf(ctx);
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
     const value = await issueVerifyAuthTicket(ctx.db, args, {
+      ...(ctx.token.authRevision?{authRevision:ctx.token.authRevision}:{}),
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
       projects: grant.projects,
@@ -1392,10 +1400,10 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
     if(isCloudAssetAttempt(args)){
       const a=ctx.dualActor;
-      if(!a||ctx.access.mode!=='scenario'||ctx.access.scenarioScopes.length!==1||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+      if(!a||ctx.access.mode!=='scenario'||ctx.access.scenarioScopes.length!==1||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0))
         throw forbidden('asset_session_denied');
       let assetDeadline:number|undefined;
-      const value=await runCloudAssetAction(args,{subject:a.sub,enabled:principal.enabled&&grant.enabled,
+      const value=await runCloudAssetAction(args,{subject:a.sub,...(a.authRevision?{authRevision:a.authRevision}:{}),enabled:principal.enabled&&grant.enabled,
         projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,tenantId:ctx.deps.cfg.idp.tenantId,
         scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},{db:ctx.db,exec:ctx.deps.cloudAssetExec,
         now:()=>(ctx.deps.now?.()??new Date()).getTime(),onDeadline:deadline=>{assetDeadline=deadline;},
@@ -1406,7 +1414,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
         !cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||!liveGrant||
         !grant.roles.some(role=>liveGrant.roles.includes(role))||
         (typeof args.project==='string'?!liveGrant.projects.includes(args.project):!grant.projects.every(p=>liveGrant.projects.includes(p)))||
-        !await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId)||
+        !await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0)||
         Math.min(ctx.token.exp*1000,assetDeadline??Infinity)<=(ctx.deps.now?.()??new Date()).getTime())
         throw forbidden('asset_authorization_changed');
       return {actor:`mcp:${ctx.token.sub}`,value};
@@ -1426,7 +1434,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     if(ctx.dualActor&&args.action==='health'&&args.project==='sck_company'&&(args.env===undefined||args.env==='production')&&
         Object.keys(args).every(k=>['project','action','env'].includes(k))){
       const a=ctx.dualActor;
-      if(!grant.enabled||!grant.projects.includes('sck_company')||!grant.roles.length||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))
+      if(!grant.enabled||!grant.projects.includes('sck_company')||!grant.roles.length||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0))
         throw forbidden('asset_health_denied');
       const observation=await registeredComputeHealth(ctx.db,'sck_company',a.scope);
       const probes=[];
@@ -1436,7 +1444,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
         // The URL and operation are derived exclusively from the registry, not the caller.
         const params={project:'sck_company',action:'exec',asset:entry.assetId,command:'health',timeoutSec:10};
         try {
-          const probe=await runCloudAssetAction(params,{subject:a.sub,enabled:true,projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,
+          const probe=await runCloudAssetAction(params,{subject:a.sub,...(a.authRevision?{authRevision:a.authRevision}:{}),enabled:true,projects:grant.projects,roles:grant.roles,sessionId:a.sessionId,
             tenantId:ctx.deps.cfg.idp.tenantId,scope:a.scope,tokenExpiresAt:ctx.token.exp*1000},
             {db:ctx.db,exec:ctx.deps.cloudAssetExec,now:()=>(ctx.deps.now?.()??new Date()).getTime(),
               beforeExec:v=>auditCloudAsset(ctx,params,'ok','health_probe_authorized',v)});
@@ -1453,13 +1461,14 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
       if(!livePrincipal.cloudAgent||livePrincipal.cloudAgent.identity!==a.identity||
         livePrincipal.cloudAgent.tenantId!==ctx.deps.cfg.idp.tenantId||!cloudAgentScopes(livePrincipal.cloudAgent).allowedScopes.includes(a.scope)||
         !liveGrant?.projects.includes('sck_company')||!grant.roles.some(role=>liveGrant.roles.includes(role))||
-        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId))throw forbidden('asset_health_denied');
+        ctx.token.exp*1000<=(ctx.deps.now?.()??new Date()).getTime()||!await mcpAgentSessionAllowed(ctx.db,a.sub,a.sessionId,a.authRevision??0))throw forbidden('asset_health_denied');
       // A recent runner heartbeat is not a successful application probe.
       return {actor:`mcp:${ctx.token.sub}`,value:{project:'sck_company',env:'production',action:'health',opsTool:'ops_health',
         status:probes.length&&probes.every(p=>p.status==='probe_succeeded')?'ok':'unknown',
         summary:{...observation,probes,coverage:'真实资产心跳/观测 + 已登记固定健康探针；未配置或未成功的应用不宣称健康'}}};
     }
     const value = await runCloudDiagnose(args, {
+      ...(ctx.token.authRevision?{authRevision:ctx.token.authRevision}:{}),
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
       projects: grant.projects,
@@ -1481,6 +1490,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
     const grant = await workGrantOf(ctx);
     if (!grant) throw forbidden('主体缺少有效的项目/岗位授权');
     const value = await runDeviceVerify(args, {
+      ...(ctx.token.authRevision?{authRevision:ctx.token.authRevision}:{}),
       subject: ctx.token.sub,
       enabled: principal.enabled && grant.enabled,
       projects: grant.projects,
@@ -1605,14 +1615,16 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
       if(!principal.enabled||principal.cloudAgent.tenantId!==deps.cfg.idp.tenantId)return unauthorized(resource);
       try{ access=resolveOnboardedMcpAccess(token.scopes,url.pathname,principal.cloudAgent); }
       catch{return unauthorized(resource);}
+      let admission:number;try{admission=await loginEnableEpoch(db,principal.cloudAgent.tenantId,token.sub);}catch{return unauthorized(resource);}
       const introspection = await mcpIntrospection(deps.cfg.idp.issuer,deps.cfg.gateway,match[1]!,deps.fetch);
-      if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId)) return unauthorized(resource);
+      if (!introspection.active || !await mcpAgentSessionAllowed(db,token.sub,introspection.sessionId,admission)) return unauthorized(resource);
+      if(admission) token={...token,authRevision:admission};
       const identity = principal.cloudAgent.identity;
       if (identity === 'coordinator' || identity === 'executor') {
         const grant = await workGrantOf({db,deps,token,nowSeconds,access});
         if (!grant || !introspection.sessionId) return unauthorized(resource);
         dualActor = {sub:token.sub,tenantId:principal.cloudAgent.tenantId,sessionId:introspection.sessionId,identity,projects:grant.projects,
-          scope:access.scenarioScopes[0]!,tokenExp:token.exp,
+          scope:access.scenarioScopes[0]!,tokenExp:token.exp,...(token.authRevision?{authRevision:token.authRevision}:{}),
           ...(identity==='coordinator'?{seatScopes:access.pathScope?[access.pathScope]:token.scopes.filter(isMcpScenarioScope)}:{}),
           ...(principal.cloudAgent.coordinatorSub ? {coordinatorSub:principal.cloudAgent.coordinatorSub} : {}),
           ...(principal.cloudAgent.lanes ? {lanes:principal.cloudAgent.lanes} : {})};

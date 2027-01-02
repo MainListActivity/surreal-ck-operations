@@ -245,7 +245,10 @@ export async function ownerSessionRoster(db:Surreal,command:string,input:Input,o
       fields(input,[]);
       const [rows]=await db.query<[unknown[]]>(`SELECT kind,tenantId,sessionId,runnerId,registrationRevision,confirmedActive,archived,enabled,projects,scopes,executorSub,
         status,online,observedAt,ownerTitle,title,provider,model,reasoning,pendingCount FROM ${range}
-        WHERE kind='dual_paseo_roster' AND tenantId=$tenant AND enabled=true AND archived!=true ORDER BY sessionId;`,{tenant:owner.tenantId});
+        WHERE kind='dual_paseo_roster' AND tenantId=$tenant AND enabled=true AND archived!=true
+          AND (executorSub=NONE OR executorSub IN ((SELECT VALUE principals FROM ONLY $reg) ?? [])
+            .filter(|$p| $p.enabled=true AND $p.cloudAgent.tenantId=$tenant AND $p.cloudAgent.identity='executor').map(|$p| $p.sub))
+        ORDER BY sessionId;`,{tenant:owner.tenantId,reg:MCP_PRINCIPALS_RECORD});
       const paseo=rows.map(r=>paseoRosterView(r)).filter(s=>s!==undefined);
       const states=await drainStates(db,owner.tenantId,paseo.map(r=>r.sessionId));
       return {sessions:[...await cloud(db,owner.tenantId),...paseo.map(r=>({...r,...states.get(r.sessionId)}))]};
