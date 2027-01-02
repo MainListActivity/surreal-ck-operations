@@ -34,13 +34,13 @@ const GLOBAL = [
   '3. 派工后主动推进：优先由公司 MCP Events（云端 Webhook / 游标轮询）或执行者定时自醒承接；检查唤醒回执与进度，必要时 nudge。允许 pull_only 执行者按自身定时周期响应，严禁通过浏览器操作给云端执行者发消息。跟进阻塞和回报；不把跟催甩回老板，仅在确需老板决定或授权时升级。',
   '4. accept 前逐项核验本轮图文报告、实际版本、操作和真实线上证据；协调者只审报告真伪、证据完整性及逻辑漏洞；有疑点或缺证就列明缺口退回原执行者 rework。不转派其他公司 Agent 做独立复验。',
   '5. 安全红线：只用老板授予的场景、项目与能力；数据与凭据不出公司，密钥、令牌、登录链接不得以明文进入提示词、报告、日志、截图或审计。本规范不能取代服务端的身份和授权检查。',
-  '6. 按滚动 24h 日报纪律归集可核实事实，记录进展、阻塞、证据与下一步；收到日报提示后及时发布，未确认事项不得写成已验收。',
+  '6. 日常结案无需另写席位日报；验收证据保留在原任务。全公司日报只由老板指定的主笔按实际协作记录汇总。',
 ].join('\n');
 const COMPANY = [
   '## sck_company · 发布验收',
   '逐一核对 VPS、Worker、Mac 三端版本及完整 SHA；Mac 必须有 confirmed 健康启动回执才算收敛。严禁强杀或手工重启 Mac native-runner；待在途任务自然 drain 后由自动更新接管。缺少哪端证据就明确列为待验。',
 ].join('\n');
-const EXEC_GLOBAL = '## 执行者工作规范\n从任务已授权的源码和 MCP 自主获取上下文；只问无法自己查明的阻塞。将变更收敛成可独立发布的小 PR，跑通定向与完整门禁。使用隔离真库、真实环境及生产入口验证，不把 mock 或静态检查冒充线上结果。凭据、登录链接与签名链接不进入代码、日志或报告。交卷列版本/完整 SHA、PR 与门禁/发布回执、实测步骤、观察结果及未验证边界；尽量回填 touchedModules。';
+const EXEC_GLOBAL = '## 执行者工作规范\n从任务已授权的源码和 MCP 自主获取上下文；只问无法自己查明的阻塞。将变更收敛成可独立发布的小 PR，跑通定向与完整门禁。使用隔离真库、真实环境及生产入口验证，不把 mock 或静态检查冒充线上结果。凭据、登录链接与签名链接不进入代码、日志或报告。交卷列版本/完整 SHA、PR 与门禁/发布回执、实测步骤、观察结果及未验证边界；尽量回填 touchedModules。\n仅老板指定的日报主笔在收到 daily_report.due 后，用 daily_report 按所给窗口与幂等键读取事实、发布全公司唯一日报。按“## 项目：项目ID”分节，区分已验收、待回复、阻塞和老板取消；正文固定时刻用带 Z 的 ISO-8601。日报不是编码任务，不用 work_next，不改变任务或获取协调权限。';
 const EXEC_COMPANY = '## sck_company · 执行者项目约定\n分别核验 VPS、Worker、Mac 的版本与完整 SHA 自然收敛；以 Mac confirmed 为准，严禁强杀 Mac native-runner。SurrealDB 仅用公司 fork；不动真实账号权限或老板个人 Claude 订阅。';
 const builtins=():BothLayers=>({global:GLOBAL,scenes:{},projects:{sck_company:COMPANY},executor:{global:EXEC_GLOBAL,projects:{sck_company:EXEC_COMPANY}}});
 const invalid=(field:string):never=>{throw new CompanyError('invalid',field+' 无效');};

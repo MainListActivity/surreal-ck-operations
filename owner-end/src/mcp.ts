@@ -12,6 +12,7 @@ import { isDualActivityTool } from '../../src/dual-progress.ts';
 import { dualCall, renewDualLease, heldDualToolLease, type DualActor } from '../../src/dual-queue.ts';
 import { coordinationSeat, coordinationTeam, resolveDualSeat } from '../../src/dual-seats.ts';
 import { dailyReport, dailyReportInput } from '../../src/daily-report.ts';
+import { isDailyReporter } from '../../src/daily-reporter.ts';
 import { McpServer as ModernMcpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import {appendDraftDiscovery, checkEventsRouting, eventProfile, isEventMethod, isModernMcp, legacyEvents, modernEventsExtension, type EventProfile} from './mcp-events.ts';
 import type {EventHost} from '../../src/dual-events.ts';
@@ -444,6 +445,7 @@ interface ToolContext {
   access: McpAccess;
   dualActor?: DualActor;
   executorManager?: boolean;
+  dailyReporter?: boolean;
 }
 
 /** 登记主体：未登记或 enabled=false 即拒绝（令牌有效，工具禁用）；每次调用重读，停用立即生效。 */
@@ -899,7 +901,7 @@ async function workNextValue(ctx: ToolContext, args: Record<string, unknown>): P
 const DUAL_UTILITY_TOOLS = new Set(['repo_access','verify_auth_ticket','cloud_diagnose','device_verify','company_landscape']);
 const DUAL_COORDINATOR_TOOLS = new Set(['coordination_seat','coordination_team','work_next','coordination_create','coordination_dispatch','coordination_task','coordination_progress']);
 const DUAL_EXECUTOR_TOOLS = new Set(['work_next','task_submit','task_block','report_assets_prepare']);
-const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：新会话先用 coordination_seat(action=open,scope,projects,requestKey) 打开无租期席位，优先提供自己的 Antigravity/Codex/Claude Code 会话 ID（不可见则省略，由服务端分配）；保存 coordinatorId，遵循返回的 playbookMarkdown。项目经理先用 coordination_team discover/add 拉团、inspect 核对、recommend 提供可解释排序再派单；新任务 participantSessions 默认团队快照，显式 executorSessionId 必须属于本席及本任务；Session 仅老板可建，不能占用其他席位。其余协调工具和日报必须传同一 coordinatorId；只在实时获准场景及项目内派工，规范不是权限。压缩后或 playbook.hash 变化时用 get 重读全文。default 仅用于无席位字段的存量任务与日报。通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅由协调者采集报告生成时间前24小时真实事实并生成、归档本人日报，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。催办调用 coordination_dispatch(action=nudge,expectedVersion,requestKey)，通知失败不会撤回指令；dispatchable 仅表示可入队，不代表在线或已收到通知；pull_only 须主动拉取，Events 订阅须匹配项目和场景。仅老板可设渠道，查 lastWake 及最近工具活动。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。work_next、coordination_progress 和 accept 回执的 dailyReportHint.due=true 表示有待生成或修订日报；先处理更紧急 blocked/awaiting_reply，再调用 daily_report collect→publish，禁止机器代写。';
+const DUAL_COORDINATOR_INSTRUCTIONS = '协调者：新会话先用 coordination_seat(action=open,scope,projects,requestKey) 打开无租期席位，优先提供自己的 Antigravity/Codex/Claude Code 会话 ID（不可见则省略，由服务端分配）；保存 coordinatorId，遵循返回的 playbookMarkdown。项目经理先用 coordination_team discover/add 拉团、inspect 核对、recommend 提供可解释排序再派单；新任务 participantSessions 默认团队快照，显式 executorSessionId 必须属于本席及本任务；Session 仅老板可建，不能占用其他席位。其余协调工具和历史日报查询必须传同一 coordinatorId；只在实时获准场景及项目内派工，规范不是权限。压缩后或 playbook.hash 变化时用 get 重读全文。default 仅用于无席位字段的存量任务与日报。通过 work_next 查看老板任务及待回复报告，coordination_task / coordination_progress 查阅自己协调的任务、实时心跳及历史；daily_report 仅可回看本人席位的历史日报，不再按席写报告，coordination_create 创建项目内任务，coordination_dispatch 发单向指令（dispatch、supplement）或回复（accept、rework、next）；reply_owner 只回复老板最新留言，不处置执行报告。催办调用 coordination_dispatch(action=nudge,expectedVersion,requestKey)，通知失败不会撤回指令；dispatchable 仅表示可入队，不代表在线或已收到通知；pull_only 须主动拉取，Events 订阅须匹配项目和场景。仅老板可设渠道，查 lastWake 及最近工具活动。禁止转派其他公司 Agent 独立复验。必须明确回复每份执行报告后才能结案。全公司唯一日报由老板单独指定的执行者主笔根据日报专用事件编写，结案不催报。';
 const DUAL_EXECUTOR_INSTRUCTIONS = '执行者：使用 work_next(claim=true) 原子认领下一份指令；统一入口在当前令牌与登记均授权的场景内拉取定向任务，显式 project 只查该项目，场景别名只查本场景。首次领单按返回的 playbook.markdown 执行；下次提交 knownPlaybookHash，未变则只回指纹，丢失全文可省略指纹重读。保留返回的 taskId、leaseId 和可选 executorSessionId；未传 executorSessionId 默认本人云常驻会话，已由老板绑定的 Paseo 才可显式选择。同账号多个会话需按各自 executorSessionId 领取、汇报进度，不混用租约。收到自动提醒仍以 work_next 为准，提醒本身不授予租约。工具活动只记录时间与工具名。单个明确匹配的有效租约由合法工具调用顺延至 2 小时；同 OAuth 下多个在途时使用带明确会话和租约的进度调用，work_next 可选 progressTaskId + leaseId + progressNote（最多 500 字）上报自然节点进度；按要求真实自测后调用 task_submit（reportMarkdown 测试报告、requestKey、可选 touchedModules），受阻时调用 task_block（reason、requestKey）。禁止自由聊天或访问他人的队列。只可在自己的有效租约内回执。协调者回复前报告仍待处理。图文报告：使用 report_assets_prepare 批量登记截图（最多 10 张、单张 2 MiB、任务累计 10 MiB），按返回 URL 与全部必需 headers 在 10 分钟内 PUT 直传 R2；正文以 asset://<assetId> 引用，task_submit 附 assetIds；勿把签名链接或凭据写入报告。';
 
 function dualToolDefinitions(identity: DualActor['identity']) {
@@ -963,7 +965,7 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
       capabilities: { tools: { listChanged: false } },
       ...(modern?{logger:{}}:{}),
       ...(modern&&ctx.dualActor?.identity==='executor'&&ctx.deps.eventsHost?{extensions:[modernEventsExtension(ctx.db,ctx.dualActor,ctx.deps.eventsHost,profile)]}:{}),
-      instructions: ctx.dualActor ? (ctx.dualActor.identity === 'coordinator' ? DUAL_COORDINATOR_INSTRUCTIONS : DUAL_EXECUTOR_INSTRUCTIONS) : '读用 task_current / task_context / company_landscape / company_job；交卷用 task_submit（执行阶段）、task_review（复核阶段）、task_block（受阻）；只读运维用 company_ops。需要任务的工具要求任务派给你（员工 provider 在你主体的 providers 内）且租约未过期。',
+      instructions: ctx.dualActor ? (ctx.dualActor.identity === 'coordinator' ? DUAL_COORDINATOR_INSTRUCTIONS : DUAL_EXECUTOR_INSTRUCTIONS+(ctx.dailyReporter?' 独立主笔：收到 daily_report.due 时不执行 work_next、不领编码任务。将事件 idempotencyKey 原样传给 daily_report collect→publish；另传唯一提交 requestKey、expectedVersion、原样 stats/taskIds。按项目分节，验收与待回复、取消分列，时间写 ISO UTC。无活动不出报。':'')) : '读用 task_current / task_context / company_landscape / company_job；交卷用 task_submit（执行阶段）、task_review（复核阶段）、task_block（受阻）；只读运维用 company_ops。需要任务的工具要求任务派给你（员工 provider 在你主体的 providers 内）且租约未过期。',
     },
   ) as unknown as McpServer;
 
@@ -994,14 +996,19 @@ function buildServer(ctx: ToolContext, access: McpAccess,modern=false,profile:Ev
         }) as never);
     }
   }
-  if(ctx.dualActor?.identity==='coordinator'){
-    const actor=ctx.dualActor;
-    server.registerTool('daily_report',{description:'仅协调者：collect 滚动前24小时真实事实包、publish 幂等归档或修订、list/get 回查本人日报；按授权项目与滚动24小时时间窗聚合，不代写真实验收。',
-      inputSchema:dailyReportInput
+  if(ctx.dualActor&&(ctx.dualActor.identity==='coordinator'||ctx.dailyReporter)){
+    const actor=ctx.dualActor, historical=actor.identity==='coordinator';
+    server.registerTool('daily_report',{description:historical
+      ? '只读回看本人席位历史日报 (list/get)；不再按席位或项目生成碎片日报。'
+      : '独立主笔专用。收到 daily_report.due 后带 idempotencyKey 采集固定窗口真实全公司事实并按项目分节归档。publish 另需 requestKey/expectedVersion 及原样 stats/taskIds。仅归档文字，不操作任务。',inputSchema:historical?dailyReportInput.pick({coordinatorId:true,action:true,dateFrom:true,dateTo:true,project:true,keyword:true,reportId:true,version:true,after:true,limit:true}).extend({coordinatorId:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/),action:z.enum(['list','get'])}):dailyReportInput
     } as never,(async(args:Record<string,unknown>)=>{
       try{
-        const seat=await resolveDualSeat(ctx.db,actor,{coordinatorId:args.coordinatorId});
-        return toolSuccess(await dailyReport(ctx.db,{...actor,coordinatorId:seat.coordinatorId,scope:seat.scope,projects:seat.projects},args));
+        if(historical){
+          if(args.action!=='list'&&args.action!=='get')throw forbidden('协调者仅可回看本人席位历史日报');
+          const seat=await resolveDualSeat(ctx.db,actor,{coordinatorId:args.coordinatorId});
+          return toolSuccess(await dailyReport(ctx.db,{...actor,coordinatorId:seat.coordinatorId,scope:seat.scope,projects:seat.projects},args));
+        }
+        return toolSuccess(await dailyReport(ctx.db,actor,args));
       }catch(error){return toolError(error);}
     }) as never);
   }
@@ -1635,16 +1642,23 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
     const executorManager=dualActor?.identity==='coordinator'&&deps.cfg.admin?.tenantId===deps.cfg.idp.tenantId&&
       !deps.cfg.ownerSubjects.includes(token.sub)&&await executorManagerEnabled(db,
       {kind:'coordinator',sub:dualActor.sub,sessionId:dualActor.sessionId,scope:dualActor.scope},deps.cfg.idp.tenantId);
-    let rpcValue:Record<string,unknown>={};
+    let rpcValue:Record<string,unknown>={},dailyReporter=false;
     if(body!==null){
       // Persist a safe denied management attempt, never arbitrary RPC or credential contents.
       let rpc:unknown;try{rpc=JSON.parse(new TextDecoder().decode(body));if(isRecord(rpc))rpcValue=rpc;}catch{}
-      if(request.method==='POST'&&isRecord(rpc)&&rpc.jsonrpc==='2.0'&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='daily_report'
-        &&(typeof rpc.id==='string'||typeof rpc.id==='number')&&dualActor?.identity!=='coordinator'){
-        // Keep the tool completely unlisted for other identities while explicitly
-        // denying a guessed direct call (and never renewing an executor lease).
-        return Response.json({jsonrpc:'2.0',id:rpc.id,result:toolError(forbidden('仅协调者可生成和发布日报'))},
-          {headers:{'cache-control':'no-store'}});
+      if(request.method==='POST'&&isRecord(rpc)&&rpc.jsonrpc==='2.0'){
+        const called=rpc.method==='tools/call'&&isRecord(rpc.params)?rpc.params.name:undefined;
+        const params=isRecord(rpc.params)&&isRecord(rpc.params.arguments)?rpc.params.arguments:{};
+        const coordOnly=typeof called==='string'&&['coordination_seat','coordination_team','coordination_create','coordination_dispatch'].includes(called);
+        if(dualActor?.identity==='executor'&&(['initialize','tools/list','server/discover'].includes(String(rpc.method))||called==='daily_report'||coordOnly)){
+          dailyReporter=await isDailyReporter(db,dualActor);
+        }
+        // Preserve the existing coordinator archive, but never open a tenant-wide
+        // report to an ordinary executor or a legacy identity.
+        const noReport=called==='daily_report'&&(!dualActor||dualActor.identity==='executor'&&!dailyReporter||
+          dualActor.identity==='coordinator'&&params.action!=='list'&&params.action!=='get');
+        if((noReport||coordOnly&&dailyReporter)&&(typeof rpc.id==='string'||typeof rpc.id==='number'))return Response.json({
+          jsonrpc:'2.0',id:rpc.id,result:toolError(forbidden('该身份不具备此权限'))},{status:403,headers:{'cache-control':'no-store'}});
       }
       if(request.method==='POST'&&isRecord(rpc)&&rpc.jsonrpc==='2.0'&&rpc.method==='tools/call'&&isRecord(rpc.params)&&rpc.params.name==='cloud_diagnose'
         &&(typeof rpc.id==='string'||typeof rpc.id==='number')&&isCloudAssetAttempt(rpc.params.arguments)){
@@ -1681,7 +1695,7 @@ export async function handleCompanyMcp(request: Request, deps: McpDeps): Promise
       const bad=checkEventsRouting(request,rpcValue,modern);if(bad)return bad;
       if(!modern)return await legacyEvents(request,rpcValue,db,dualActor,deps.eventsHost);
     }
-    const context={db,deps,token,nowSeconds,access,dualActor,executorManager};
+    const context={db,deps,token,nowSeconds,access,dualActor,executorManager,dailyReporter};
     const finishResponse=async(response:Response)=>{
       const result=await appendDraftDiscovery(response,rpcValue,eventsActive);
       // Results may contain revocable documents; don't let any cache replay a prior result.

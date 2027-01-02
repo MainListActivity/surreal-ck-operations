@@ -43,10 +43,7 @@
 
 `coordination_progress` 可按 project、includeDone（默认 false）、states（open/queued/claimed/blocked/awaiting_reply/done）、since/until（ISO UTC 或带时区时间戳，匹配任务 updatedAt，含边界）、limit（1..50）、cursor 查询本人授权范围任务。下一页使用 nextCursor 和同一组筛选条件；无需为历史任务解除权限或改写状态。`coordination_task` 仍按 after/limit 分页读取不可变事件。两者补充 queuedSeconds/claimedSeconds、leaseExpiresAt（Unix 秒）、lastHeartbeatAt（ISO 时间）、progressNote、reportId；未知字段不编造。近期节点不含真实租约或会话标识。
 
-仅 coordinator 可调用 `daily_report`，执行者列表中无该工具且直调被拒。协调者自行根据真实事实包产生正文，系统定时器不代写：
-- collect：默认按 asOf（可选 ISO 时间戳，缺省服务器当前时间，最多未来 5 分钟）前 24 小时闭区间采集；date、project 可选。显式 windowMode=calendar_day 才按 date/timezone 统计自然日（兼容旧接口，夏令时可能为 23/25 小时）。默认滚动 date 是窗口终点所在的 UTC 日期索引，不影响浏览器显示。动作统计与查询时当前状态分别呈现；缺失事实标为未知，不把自报进展当通过验收。stale_queued 指当前排队达到两小时的任务。
-- publish：title、reportMarkdown、requestKey 必填；date、project、taskIds、stats、expectedVersion 可选，windowStart/windowEnd 成对提供时必须是合法 ISO 时间戳、恰好 24 小时、终点最多未来 5 分钟；否则按发布生成时刻自动计算。date 缺省按窗口终点所在的 UTC 日期推导；头部及历史版本均保存 generatedAt/windowStart/windowEnd/windowHours。首次省略或用 0；修订必须传当前版本。每次有效修订保留历史。同一次重试使用同一 requestKey，不得在正文带任何登录链接、令牌或密钥。
-- list/get：按授权范围回看归档正文与版本，列表按 limit/after 有界翻页。老板端独立日报页只读查询，不替协调者生成或发布日报。
+自 0.13.195 起，每个租户在一个固定 PST 日期只写一份全公司日报。只有老板另外指定的执行者主笔可以用现有 `daily_report` 汇总和归档；普通协调者仍可读取本人旧席位的历史版本，不得再新写碎片。普通执行者不可见该工具。主笔不获协调者、派单或额外仓库权限。配置、订阅、时区和交稿字段见[全公司日报](tenant-daily-report.md)。
 
 ## 可重复的验收
 
@@ -59,9 +56,9 @@
 - **生产（宿主合成验收）**：记录已确认的同 SHA 发行、部署、执行端版本和实际时间。仅使用隔离项目中 1 位协调者和 2 位合成执行者，收集脱敏的 eventKey/taskId/state/reportId、领取赢家数、落败者无正文、错方向结果。试一次按 sessionId 吊销，不影响另一会话；重领后旧租约不得提交。以阻塞→补指令→交卷待回复→退回→再交→通过走通，翻页回放正文。另走 next、新指令与末次 accept。核对旧 company.work 工具列表与既有工作流未被迁移。最终吊销测试主体，不回删业务审计。不要截图或入库凭据。
 - **部署回退**：降回不认识双身份的版本前，先停用本次新建主体、吊销其会话；不要让旧节点把显式执行者按旧身份解释。存量老板/员工连接无需重建。R2 图片直传、永久正文与 LRU 等待阶段二，不计入阶段一验收。
 
-### 日报催报（只读信号，不自动生成）
+### 日报通知不占编码队列
 
-协调者的 `work_next`、`coordination_progress` 和 `coordination_dispatch(action=accept)` 回执附 `dailyReportHint`。按滚动前 24 小时检查，优先老板催报；过去 24 小时有真实活动且无近 24 小时已发布日报，或最近发布后有新结案/阻塞，则提示待更新，不再等待北京零点或 21 点。原任务优先级及回执不变：先处理受阻和待回复事项，再依据 `daily_report collect` 真实事实编写并 publish；仅协调者能生成日报。若附加提示读取暂时失败，主回执保留并标记 `dailyReportHintUnavailable`，不要冒充已更新。老板通过 `mcp.daily_report.request` 写独立主体催报标记，发布事务按协调者主体、租户、场景及授权项目范围满足所有早于该次发布的待处理催报，不依赖日期键；旧发布重放不会清除更新的请求。
+固定 PST 午夜或老板点击“立即更新今日日报”时，有真实协同活动才向已启用主笔的独立 `daily_report.due` 订阅发信。普通认领、进度和验收不再附催写日报提示。消息送达与主笔实际归档分别记录；不要把前者当后者。
 
 ### 老板端跨标签打开日报与任务
 

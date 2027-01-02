@@ -86,7 +86,8 @@ export function createOwnerHttp(opts: OwnerHttpOptions): (req: Request) => Promi
       await ownerReady;
       const opsRepo = opts.opsRepo ?? c.opsRepo;
       let mcpAgent = opts.mcpAgent;
-      if (MCP_AGENT_COMMANDS.has(String(body.command)) && !mcpAgent) {
+      const command = String(body.command);
+      if (MCP_AGENT_COMMANDS.has(command) && !command.startsWith('mcp.daily_report.') && !mcpAgent) {
         const cloud = c.db.config.cloud;
         if (cloud?.idpTenantId && cloud.idpAdminTokenFile) {
           try { mcpAgent = {adminBase:new URL(cloud.idpIssuer).origin,tenantId:cloud.idpTenantId,adminToken:readSecretFile(cloud.idpAdminTokenFile)}; }

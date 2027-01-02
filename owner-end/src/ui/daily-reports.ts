@@ -38,21 +38,27 @@ export const dailyStatLabels = [
   ['created','新建'],['dispatched','派发'],['claimed','认领'],['blocked','受阻'],
   ['awaiting_reply','待回复'],['done','结案'],['reworked','返工'],['lease_expired','租约到期'],['stale_queued','排队滞留'],
 ] as const;
-type DailyStatKey=typeof dailyStatLabels[number][0];
+const companyStatLabels = [
+  ['created','新建'],['dispatched','派发'],['claimed','认领'],['blocked','阻塞'],['supplement','补充'],
+  ['awaiting_reply','交卷待回复'],['reworked','退回重做'],['next','下一指令'],['done','验收通过'],['owner_cancel','老板取消'],
+] as const;
+type DailyStatKey=typeof dailyStatLabels[number][0]|typeof companyStatLabels[number][0];
 export type DailyStats=Partial<Record<DailyStatKey,number>>;
 export interface DailyWindow { generatedAt?:string;windowStart?:string;windowEnd?:string;windowHours?:number }
 export interface DailyRow extends DailyWindow {
-  reportId:string;date:string;project?:string;coordinatorId?:string;clientKind?:string;coordinatorSub:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;
+  reportId:string;reportKind?:'tenant'|'legacy';date:string;projects?:string[];project?:string;coordinatorId?:string;clientKind?:string;coordinatorSub?:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;
   title:string;version:number;stats?:DailyStats;updatedAt:string;taskCount:number;
 }
 export interface DailyRevision extends DailyWindow {version:number;title:string;updatedAt:string}
-export interface DailyTask {taskId:string;title?:string;project?:string;state?:string;version?:number}
-export interface DailyReport extends DailyRow {reportMarkdown:string;taskIds:string[];tasks?:DailyTask[];createdAt?:string}
+export type DailyStates=Partial<Record<'open'|'queued'|'claimed'|'blocked'|'awaiting_reply'|'done'|'cancelled',number>>;
+export interface DailyTask {taskId:string;title?:string;project?:string;state?:string;resolution?:string;version?:number;latestAt?:string;latestAction?:string}
+export interface DailyProject {project:string;stats:DailyStats;stateCounts?:DailyStates;taskIds:string[]}
+export interface DailyReport extends DailyRow {reportMarkdown:string;taskIds:string[];tasks?:DailyTask[];stateCounts?:DailyStates;byProject?:DailyProject[];createdAt?:string}
 export interface DailyList {reports:DailyRow[];nextCursor?:string}
 export interface DailyDetail {report:DailyReport;revisions:DailyRevision[];nextCursor?:string}
 /** Optional statistics are an authored snapshot; absent/invalid numbers are not zero. */
-export function dailyStatEntries(stats:DailyStats|undefined) {
-  return dailyStatLabels.map(([key,label])=>{
+export function dailyStatEntries(stats:DailyStats|undefined,companyReport=false) {
+  return (companyReport?companyStatLabels:dailyStatLabels).map(([key,label])=>{
     const count=stats?.[key];
     return {key,label,count:typeof count==='number'&&Number.isSafeInteger(count)&&count>=0?count:undefined};
   });
@@ -75,32 +81,31 @@ export function reportTasks(report:DailyReport):DailyTask[]{
 }
 
 export const DAILY_REPORT_REQUEST_CMD='mcp.daily_report.request';
-export const DAILY_REPORT_REQUEST_PAGE_LIMIT=20;
-export const DAILY_REPORT_REQUEST_NOTE_MAX=200;
 export interface DailyCoordinatorOption {sub:string;label?:string;identityKey?:string}
 export interface DailyPendingRequest {
   requestId:string;date:string;requestedAt:string;state:'pending'|'fulfilled';
   coordinatorSub:string;coordinatorId?:string;coordinatorLabel?:string;coordinatorIdentityKey?:string;note?:string;
 }
 export interface DailyRequestPage {
-  pendingRequests:DailyPendingRequest[];pendingCount:number;coordinators:DailyCoordinatorOption[];nextCursor?:string;
+  items?:DailyRequestReceipt[];pendingRequests?:DailyPendingRequest[];pendingCount?:number;nextCursor?:string;
 }
-export interface DailyRequestDraft {date:string;coordinatorSub:string;note:string}
-export interface DailyRequestReceipt {requestId:string;date:string;requestedAt:string;targetCount:number}
-export { localDateKey as localReportDate } from "./local-time.ts";
-export function requestDraftError(draft:DailyRequestDraft):string{
-  if(!validDailyDate(draft.date))return '请选择有效的日报日期。';
-  if(draft.coordinatorSub.trim()&&!/^[A-Za-z0-9_:-][A-Za-z0-9_.:-]{0,127}$/.test(draft.coordinatorSub.trim()))return '请输入合法的协调者标识。';
-  if(Array.from(draft.note).length>DAILY_REPORT_REQUEST_NOTE_MAX)return '备注不得超过 200 字。';
-  return '';
+export interface DailyRequestReceipt {
+  status:'no_reporter'|'quiet'|'pending'|'delivered'|'archived'; date:string;windowStart:string;windowEnd:string;idempotencyKey?:string;
 }
-/** No publication/body/stats fields: only request that the selected coordinator(s) update. */
-export function dailyRequestArgs(draft:DailyRequestDraft,requestKey:string):Record<string,string>{
-  if(requestDraftError(draft))throw new Error('日报催报参数无效');
-  const target=draft.coordinatorSub.trim(),note=draft.note.trim();
-  return {date:draft.date,...(target?{coordinatorSub:target}:{}),...(note?{note}:{}),requestKey};
+export function dailyRequestArgs(requestKey:string):{requestKey:string}{return {requestKey};}
+export const dailyRequestStatusLabels = {
+  no_reporter:'尚未配置日报主笔，未发送通知。', quiet:'过去 24 小时没有协调业务活动，不写空报，也不通知主笔。',
+  pending:'主笔通知待送达，尚未确认送达或发布。', delivered:'已有接收端确认收到通知，尚不代表日报已发布。',
+  archived:'日报已归档，可在日报列表查看。',
+} as const;
+export function isDailyRequestReceipt(r:unknown):r is DailyRequestReceipt {
+  if(!r||typeof r!=='object')return false;
+  const data=r as Partial<DailyRequestReceipt>;
+  return typeof data.status==='string'&&Object.hasOwn(dailyRequestStatusLabels,data.status)&&typeof data.date==='string'&&
+    validDailyDate(data.date)&&typeof data.windowStart==='string'&&typeof data.windowEnd==='string'&&
+    Date.parse(data.windowEnd)-Date.parse(data.windowStart)===86400000;
 }
-export function dailyRequestListArgs():Record<string,unknown>{return {action:'requests',limit:DAILY_REPORT_REQUEST_PAGE_LIMIT};}
+export function dailyRequestListArgs():Record<string,unknown>{return {action:'requests'};}
 /** The latest server projection supersedes the prior view; fulfilled entries
  * never count as pending. Overlapping pagination cannot duplicate markers. */
 export function pendingRequestsOf(pages:readonly DailyRequestPage[]):DailyPendingRequest[]{

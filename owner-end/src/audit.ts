@@ -40,7 +40,7 @@ const FIELDS: ReadonlyMap<string, ReadonlyArray<readonly [label: string, key: st
   ['mcp.session_roster.set_draining', []],
   ['mcp.playbook.set', []], ['mcp.playbook.get', []],
   ['mcp.coordination.seat.rebind', []], ['mcp.coordination.seat.close', []], ['mcp.coordination.seat.list', []],
-  ['mcp.daily_report.request', [['日期', 'date'], ['协调者', 'coordinatorSub']]],
+  ['mcp.daily_report.request', []], ['mcp.daily_report.config.get', []], ['mcp.daily_report.config.set', []],
   ['mcp.coordination.audit', [['协调者', 'coordinatorSub'], ['执行者', 'executorSub'], ['项目', 'project'], ['任务', 'taskId']]],
   ['mcp.session.list', [['主体', 'sub']]],
   ['mcp.session.revoke', [['会话', 'sessionId'], ['主体', 'sub']]],
