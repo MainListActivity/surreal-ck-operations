@@ -1,9 +1,9 @@
 export const SCENES = ['company.self_upgrade','product.iterate','product.ops'] as const;
 export type Scope=typeof SCENES[number];
 export type Layer='global'|'scene'|'project';
-export interface Layers {global:string;scenes:Partial<Record<Scope,string>>;projects:Record<string,string>}
+export interface Layers {global:string;scenes:Partial<Record<Scope,string>>;projects:Record<string,string>;executor?:{global:string;projects:Record<string,string>}}
 export interface PlaybookView {
-  version:number;hash:string;updatedAt:string|null;updatedBy:string|null;current:Layers;defaults:Layers;projectIds:string[];
+  version:number;hash:string;coordinatorRules?:string;updatedAt:string|null;updatedBy:string|null;current:Layers;defaults:Layers;projectIds:string[];
   preview:{playbookMarkdown:string;playbookVersion:number;playbookHash:string};
 }
 export interface Target {layer:Layer;key?:string}
@@ -14,9 +14,10 @@ export function layerText(doc:Layers,target:Target):string {
 }
 /** Match the seat's wire representation exactly. The browser's draft preview is
  * plain text only; the server computes the authoritative version and saved hash. */
-export function previewDraft(doc:Layers,scope:Scope,projects:readonly string[],draft?:{target:Target;value:string}):string {
+export function previewDraft(doc:Layers,scope:Scope,projects:readonly string[],draft?:{target:Target;value:string},extra?:{builtinGlobal:string;rules:string}):string {
   const read=(target:Target)=>draft&&draft.target.layer===target.layer&&draft.target.key===target.key?draft.value:layerText(doc,target);
-  return [read({layer:'global'}),read({layer:'scene',key:scope}),...[...new Set(projects)].sort().map(key=>read({layer:'project',key}))]
+  const global=read({layer:'global'});
+  return [global,...(extra&&global!==extra.builtinGlobal?[extra.rules]:[]),read({layer:'scene',key:scope}),...[...new Set(projects)].sort().map(key=>read({layer:'project',key}))]
     .filter(s=>s.length>0).join('\n\n');
 }
 export const limitFor=(layer:Layer)=>layer==='global'?4000:2000;

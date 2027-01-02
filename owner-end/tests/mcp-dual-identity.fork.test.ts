@@ -146,6 +146,13 @@ run('HTTP MCP owner open → coordinator dispatch → executor atomic claim → 
  const claimed=ok(await call(executor,'work_next',{claim:true}));
  expect(claimed.status).toBe('claimed');expect(claimed.next.taskId).toBe(task.taskId);
  expect(claimed.next.version).toBeGreaterThan(dispatched.version);
+ expect(claimed.playbook.markdown).toContain('touchedModules');
+ const same=ok(await call(executor,'work_next',{claim:true,knownPlaybookHash:claimed.playbook.hash}));
+ expect(same.playbook).toEqual({version:claimed.playbook.version,hash:claimed.playbook.hash});
+ expect(same.next.leaseId).toBe(claimed.next.leaseId);
+ expect(preview.playbook).toBeUndefined();expect(outsiderClaim.playbook).toBeUndefined();
+ await expect(runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.cancel',{taskId:task.taskId,expectedVersion:claimed.next.version,requestKey:keyOf(),reason:'合成在途保护'})).rejects.toMatchObject({code:'conflict'});
+ denied(await call(executor,'mcp.coordination.cancel',{taskId:task.taskId}));
  expect(JSON.stringify(claimed)).toContain(statement);
  // Same input copied to a different subject cannot consume the first subject's lease.
  const reportMarkdown='合成 HTTP SDK 真实测试报告：指令只由对应执行者读取并交卷，结果可核验。';

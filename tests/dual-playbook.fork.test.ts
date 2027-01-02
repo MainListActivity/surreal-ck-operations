@@ -106,3 +106,28 @@ run('失败的敏感文本和 forged actor 无任何持久痕迹',async()=>{
   const [n,m]=await db.query<[unknown[],unknown[]]>("SELECT id FROM company_meta WHERE tenantId=$tenant;SELECT id FROM audit WHERE tenantId=$tenant;",{tenant:t});
   expect(n).toHaveLength(0);expect(m).toHaveLength(0);
 });
+
+run('双身份模板：旧头兼容、按租户/项目选文、同文同指纹、增量与独立写保护',async()=>{
+  const t='fixture-exec-playbook', {executorPlaybook}=await import('../src/dual-playbook.ts');
+  const e=await get(t,{identity:'executor',projects:['sck_company']});
+  const d=await executorPlaybook(db,t,'product.iterate','sck_company',undefined);
+  expect(e.playbookHash).toBe(d.hash);expect(e.preview.playbookMarkdown).toBe(d.markdown);
+  for(const text of ['touchedModules','公司 fork','强杀 Mac native-runner','VPS','Worker','Claude'])expect(d.markdown).toContain(text);
+  const args={identity:'executor',layer:'project',key:'alpha',value:'工程专用 A，不是协调规则',expectedVersion:0,requestKey:'exec-edit-a'};
+  const a=await edit(second,t,args);expect(a.current.executor.projects.alpha).toBe(args.value);
+  expect((await edit(second,t,args)).version).toBe(1);
+  await expect(edit(second,t,{...args,identity:'coordinator'})).rejects.toMatchObject({code:'conflict'});
+  const allowed=await executorPlaybook(db,t,'product.ops','alpha',d.hash);
+  expect(allowed.markdown).toContain(args.value);expect(allowed.markdown).not.toContain('强杀 Mac');
+  const suppressed=await executorPlaybook(db,t,'product.ops','alpha',allowed.hash);
+  expect(suppressed).toEqual({hash:allowed.hash,version:1});
+  expect((await seatPlaybook(db,{tenantId:t,scope:'product.ops',projects:['alpha']})).playbookMarkdown).not.toContain(args.value);
+  expect((await executorPlaybook(db,t,'product.ops','beta',undefined)).markdown).not.toContain(args.value);
+  for(const [layer,value] of [['scene','abc'],['global','x'.repeat(4001)],['project','y'.repeat(2001)],['project','拒绝 /api/agent-login 即使无参数']]){
+    await expect(edit(second,t,{...args,expectedVersion:1,layer,key:layer==='project'?'alpha':layer==='scene'?'product.ops':undefined,value})).rejects.toMatchObject({code:'invalid'});
+  }
+  const owner=await get(t),seat=await seatPlaybook(db,{tenantId:t,scope:'company.self_upgrade',projects:['sck_company']});
+  expect(owner.playbookHash).toBe(seat.playbookHash);expect(owner.hash).toBe(seat.playbookHash);
+  await edit(db,t,{...args,expectedVersion:1,requestKey:'exec-reset',value:null});
+  expect((await executorPlaybook(db,t,'product.ops','alpha',undefined)).markdown).not.toContain(args.value);
+});

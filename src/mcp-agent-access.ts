@@ -4,7 +4,8 @@ import { CompanyError } from './core-errors.ts';
 import { ROLES } from './contracts.ts';
 import { coordinationRecord, parseCoordinationGrant } from './coordination.ts';
 import { MCP_PRINCIPALS_RECORD, MCP_PRINCIPAL_SUB, mcpPrincipalsOf, mcpPrincipalSnapshot, type McpPrincipal, parseDualIdentityFields } from './mcp-principals.ts';
-import { ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
+import { ownerSetAgentEnabled, loginEnableEpoch, agentModeRecord } from './mcp-agent-enabled.ts';
+import { ownerCancel, ownerOpen, ownerAudit, releaseDualLeases } from './dual-queue.ts';
 import { ownerPlaybook } from './dual-playbook.ts';
 import { ownerSessionRoster } from './dual-roster.ts';
 import { ownerCloudRoster } from './dual-team.ts';
@@ -17,7 +18,7 @@ import { executorWakeChannelView, parseExecutorWakeChannel, hasRetiredExecutorWa
 import { canonicalJson } from './command-guard.ts';
 import { manageAgentPermissions, agentPermissionAudit, type PermissionActor, type PermissionPorts } from './mcp-agent-permissions.ts';
 
-export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.session_roster.list', 'mcp.session_roster.history', 'mcp.session_roster.register', 'mcp.session_roster.force_release', 'mcp.session_roster.set_draining', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request']);
+export const MCP_AGENT_COMMANDS = new Set(['mcp.agent.onboard', 'mcp.agent.update', 'mcp.agent.set_enabled', 'mcp.coordination.cancel', 'mcp.agent.audit', 'mcp.session.list', 'mcp.session.revoke', 'mcp.coordination.open', 'mcp.coordination.audit', 'mcp.coordination.list', 'mcp.coordination.seat.list', 'mcp.coordination.seat.rebind', 'mcp.coordination.seat.close', 'mcp.session_roster.list', 'mcp.session_roster.history', 'mcp.session_roster.register', 'mcp.session_roster.force_release', 'mcp.session_roster.set_draining', 'mcp.playbook.get', 'mcp.playbook.set', 'mcp.daily_report.list', 'mcp.daily_report.request']);
 export const MCP_AGENT_ENDPOINT = 'https://company.maplayer.top/api/mcp';
 export interface McpAgentAdminConfig {
   adminBase: string;
@@ -73,10 +74,13 @@ async function subjectBlocked(db:Surreal,sub:string):Promise<boolean> {
 export async function mcpAgentSessionAllowed(db:Surreal,sub:string,sessionId:string|undefined):Promise<boolean> {
   if (!sessionId || !KEY.test(sessionId)) return false;
   try {
-    if (await subjectBlocked(db,sub)) return false;
-    // A session ID is taken only from trusted issuer introspection, never request input or custom claims.
-    const row=await db.select<Record<string,unknown>>(fenceRecord('session',sessionId));
-    return !row;
+    // Fence the three local checks to one snapshot; SID only comes from trusted issuer introspection.
+    const states=await db.query<unknown[]>(`BEGIN; LET $f=SELECT subject,state FROM ONLY $fence;
+      LET $m=SELECT kind,sub,enabled,phase FROM ONLY $mode;
+      RETURN {blocked:($f!=NONE AND ($f.subject!=$sub OR $f.state!='confirmed')) OR
+        ($m!=NONE AND ($m.kind!='agent_enabled' OR $m.sub!=$sub OR $m.enabled!=true OR $m.phase!='complete')) OR record::exists($sid)}; COMMIT;`,
+      {sub,fence:fenceRecord('sub',sub),mode:agentModeRecord(sub),sid:fenceRecord('session',sessionId)});
+    return states.some(x=>obj(x).blocked===false);
   } catch { return false; }
 }
 
@@ -128,7 +132,7 @@ function loginUrlOf(raw: Record<string, unknown>, sub: string): string {
 }
 
 /** Existing IdP enrollment only; server injects origin, tenant and credentials. */
-function permissionPorts(cfg:McpAgentAdminConfig):PermissionPorts {
+function permissionPorts(cfg:McpAgentAdminConfig,db:Surreal):PermissionPorts {
   return {tenantId:cfg.tenantId,ownerSubjects:cfg.ownerSubjects,
     async provision(identityKey,label){
       const provisioned=await admin(cfg,'POST','/agent-identities',{identity_key:identityKey,display_name:label});
@@ -139,14 +143,16 @@ function permissionPorts(cfg:McpAgentAdminConfig):PermissionPorts {
       return sub;
     },
     async issueLogin(identityKey,sub){
+      const epoch=await loginEnableEpoch(db,cfg.tenantId,sub);
       const result=await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
+      if(await loginEnableEpoch(db,cfg.tenantId,sub)!==epoch)throw new CompanyError('conflict','签发期间主体已变更，登录链接未交付');
       return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(result,sub),expiresAt:result.expires_at};
     }};
 }
 
 export function mcpExecutorManage(db:Surreal,input:Record<string,unknown>,config:McpAgentAdminConfig|undefined,actor:PermissionActor){
   if(actor.kind!=='coordinator')throw new CompanyError('forbidden','仅获授权协调者可管理专属执行者');
-  return manageAgentPermissions(db,input,actor,permissionPorts(configOf(config)));
+  return manageAgentPermissions(db,input,actor,permissionPorts(configOf(config),db));
 }
 
 /** Atomically bind new identity; existing enrollment can only be reissued with exactly the original permission set. */
@@ -222,7 +228,7 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
     const legacyWake=hasRetiredExecutorWakeChannel(obj(rawExisting.cloudAgent).wakeChannel);
     if(hasWake && (legacyWake||canonicalJson(parseExecutorWakeChannel(known.wakeChannel))!==canonicalJson(dual.wakeChannel))){
       await manageAgentPermissions(db,{action:'update',sub,wakeChannel:input.wakeChannel,
-        requestKey:input.requestKey??('onboard-wake:'+crypto.randomUUID())},{kind:'owner',sub:actor},permissionPorts(cfg));
+        requestKey:input.requestKey??('onboard-wake:'+crypto.randomUUID())},{kind:'owner',sub:actor},permissionPorts(cfg,db));
     }
   } else {
     if (!dual.identity || before) throw new CompanyError('conflict','仅既有历史主体可重发旧身份');
@@ -251,8 +257,8 @@ async function onboard(db: Surreal, cfg: McpAgentAdminConfig, input: Record<stri
   const current = (await mcpPrincipalsOf(db)).find(p=>p.sub===sub);
   if (!current?.enabled || binding(current,cfg)?.identityKey !== identityKey || await subjectBlocked(db,sub)) throw new CompanyError('forbidden','主体已停用或全会话撤销尚待确认');
   if (dual.coordinatorSub) await validateCoordinator(await mcpPrincipalsOf(db));
-  const issued = await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/login-links',{destination:'https://auth.maplayer.top/'});
-  return {mcpUrl:MCP_AGENT_ENDPOINT,loginUrl:loginUrlOf(issued,sub),expiresAt:issued.expires_at,
+  const link = await permissionPorts(cfg,db).issueLogin(identityKey,sub);
+  return {...link,
     permissions:{sub,identityKey,label:current.label,scope,...dual,...(dual.identity==='executor'?{wakeChannel:executorWakeChannelView(current.cloudAgent?.wakeChannel)}:{}),...(current.cloudAgent?.allowedScopes?{defaultScope:scope,allowedScopes}:{}),projects:grant.projects,roles:grant.roles,codeProjects:grant.codeProjects ?? []}};
 }
 
@@ -282,6 +288,10 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
   }
   if (command === 'mcp.agent.audit') return agentPermissionAudit(db,agentInput);
   if(['mcp.coordination.open','mcp.coordination.audit','mcp.coordination.list'].includes(command)&&!trustedTenant)throw new CompanyError('not_configured','老板端未配置公司租户');
+  if(command==='mcp.coordination.cancel'){
+    if(!trustedTenant)throw new CompanyError('not_configured','老板端未配置公司租户');
+    return ownerCancel(db,agentInput,{kind:'owner',sub:actor,tenantId:trustedTenant});
+  }
   if (command === 'mcp.coordination.list') return ownerCoordinationList(db,input,trustedTenant);
   if (command === 'mcp.daily_report.list') return ownerDailyReport(db,agentInput,trustedTenant);
   if (command === 'mcp.daily_report.request') return requestDailyReport(db,agentInput,actor,undefined,trustedTenant);
@@ -302,8 +312,13 @@ export async function mcpAgentOwnerCommand(db: Surreal, command: string, input: 
     return {...enrolled,task};
   }
   const cfg = configOf(config);
+  if(command==='mcp.agent.set_enabled')return ownerSetAgentEnabled(db,agentInput,{kind:'owner',tenant:cfg.tenantId,sub:actor,ownerSubjects:cfg.ownerSubjects},async(sub,identityKey,permit)=>{
+    await releaseDualLeases(db,{kind:'sub',id:sub,sub});await permit();
+    const result=await admin(cfg,'POST','/agent-identities/'+encodeURIComponent(identityKey)+'/sessions/revoke-all');
+    if(result.revoked!==true||result.user_id!==sub)return upstream();
+  });
   if (command === 'mcp.agent.onboard') return onboard(db,cfg,input,actor);
-  if (command === 'mcp.agent.update') return manageAgentPermissions(db,agentInput,{kind:'owner',sub:actor},permissionPorts(cfg));
+  if (command === 'mcp.agent.update') return manageAgentPermissions(db,agentInput,{kind:'owner',sub:actor},permissionPorts(cfg,db));
   const known = (await mcpPrincipalsOf(db)).filter(p=>binding(p,cfg));
   const allowed = new Set(known.map(p=>p.sub));
   if (command === 'mcp.session.list') {

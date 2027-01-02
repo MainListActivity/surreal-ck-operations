@@ -10,14 +10,15 @@ const markers={
   global:'合成全局：先写验收条件。', changed:'合成全局：用真实结果验收。',
   scene:'合成迭代场景：记录发布版本。', project:'合成项目：保存独立回执。',
   conflict:'合成项目：先对照新版本。', other:'合成项目：另一窗口已更新。',
-  baseProject:'合成项目：原始默认。',
+  baseProject:'合成项目：原始默认。',execGlobal:'合成执行者默认规范。',execChanged:'合成执行者：领单核验后交卷。',execProject:'合成执行者项目规范。',
 };
 export function chromiumFixture(reportId,taskId) {
-  const defaults={global:markers.global,scenes:{},projects:{fixture:markers.baseProject}}, current=structuredClone(defaults);
+  const defaults={global:markers.global,scenes:{},projects:{fixture:markers.baseProject},executor:{global:markers.execGlobal,projects:{fixture:markers.execProject}}}, current=structuredClone(defaults);
   let version=0;
   const projectIds=['fixture','fixture-b'];
-  const projection=(scope='company.self_upgrade',ids=[])=>{
-    const md=[current.global,current.scenes[scope],...[...new Set(ids)].sort().map(p=>current.projects[p])].filter(Boolean).join('\n\n');
+  const projection=(scope='company.self_upgrade',ids=[],identity='coordinator')=>{
+    const layers=identity==='executor'?current.executor:current;
+    const md=[layers.global,layers.scenes?.[scope],...[...new Set(ids)].sort().map(p=>layers.projects[p])].filter(Boolean).join('\n\n');
     return {version,hash:hash(md).slice(0,16),updatedAt:version?stamp:null,updatedBy:version?'synthetic-owner':null,current,defaults,projectIds,
       preview:{playbookMarkdown:md,playbookVersion:version,playbookHash:hash(md).slice(0,16)}};
   };
@@ -29,19 +30,21 @@ export function chromiumFixture(reportId,taskId) {
   const reports=[{reportId,date:'2026-12-30',title:'合成席位日报',reportMarkdown:'合成正文独有标记',taskIds:[],version:2,updatedAt:stamp,taskCount:0,coordinatorId:seat,coordinatorSub:'coord-fixture'},
     {reportId:'report-older-fixture',date:'2026-12-29',title:'合成历史日报',reportMarkdown:'合成历史记录',taskIds:[],version:1,updatedAt:stamp,taskCount:0,coordinatorSub:'coord-fixture'}];
   return function project(command,input){
-    if(command==='mcp.playbook.get')return ok(projection(input.scope,input.projects));
+    if(command==='mcp.playbook.get')return ok(projection(input.scope,input.projects,input.identity));
     if(command==='mcp.playbook.set'){
       if(input.expectedVersion!==version)return Response.json({ok:false,error:{code:'conflict',message:'synthetic revision conflict'}},{status:409});
       if(!input.requestKey||!(input.value===null||Object.values(markers).includes(input.value)))return new Response('invalid fixture',{status:400});
-      if(input.layer==='global')current.global=input.value??defaults.global;
+      const node=input.identity==='executor'?current.executor:current,base=input.identity==='executor'?defaults.executor:defaults;
+      if(input.layer==='global')node.global=input.value??base.global;
       else if(input.layer==='scene'||input.layer==='project'){
         const field=input.layer==='scene'?'scenes':'projects';
         const allowed=input.layer==='scene'?['company.self_upgrade','product.iterate','product.ops']:projectIds;
         if(!allowed.includes(input.key))return new Response('invalid fixture key',{status:400});
-        if(input.value===null&&!Object.hasOwn(defaults[field],input.key))delete current[field][input.key];
-        else current[field][input.key]=input.value??defaults[field][input.key];
+        if(!node[field])return new Response('invalid fixture layer',{status:400});
+        if(input.value===null&&!Object.hasOwn(base[field],input.key))delete node[field][input.key];
+        else node[field][input.key]=input.value??base[field][input.key];
       }else return new Response('invalid fixture layer',{status:400});
-      version++;return ok(projection(input.scope,input.projects));
+      version++;return ok(projection(input.scope,input.projects,input.identity));
     }
     if(command==='mcp.coordination.list'){
       const rows=tasks.filter(t=>(!input.taskId||t.taskId===input.taskId)&&(!input.coordinatorId||(t.coordinatorId??'default')===input.coordinatorId));
@@ -162,6 +165,12 @@ export async function checkPlaybookBrowser({expect,wd,sid,waitFor,script,nav,ori
     ['global',undefined,0,markers.changed],['scene','product.iterate',1,markers.scene],['project','fixture',2,markers.project],
     ['project','fixture',3,markers.other],['project','fixture',3,markers.conflict],['project','fixture',4,markers.conflict],['project','fixture',5,null],
   ]);
+  await clickText('执行者');await waitValue(field,markers.execProject);
+  expect(await script('return [...document.querySelectorAll(".pb-panel button")].some(b=>b.textContent==="按场景")')).toBe(false);
+  await clickText('全局规范');await waitValue(field,markers.execGlobal);await save(markers.execChanged,7);
+  await wd('POST',sid+'/refresh',{});await waitValue(field,markers.execChanged);
+  expect(projected.some(([k,i])=>k==='mcp.playbook.set'&&i.identity==='executor'&&i.value===markers.execChanged)).toBe(true);
+  await clickText('协调者');await waitValue(field,markers.changed);
   await nav(origin+'/#daily-reports');await untilText('合成历史日报');
   expect(await script('return [...document.querySelectorAll(".dr-card .ct-seat code")].map(e=>e.textContent)')).toEqual([seat,'default']);
   await click('.dr-card a');await untilText('合成正文独有标记');await capture('daily-seat.png');

@@ -17,6 +17,7 @@ import type {Env} from '../src/env.ts';
 
 const run=test.skipIf(process.env.RUN_COORDINATION_FORK_TESTS!=='1');
 const issuer='https://cloud-agent-idp.fixture.invalid/t/company', tenant='fixture-company';
+const toggleId='cloud-agent-toggle-fixture';
 const key='cloud-agent-fork-fixture', sub='cloud-agent-sub-fixture', session='cloud-agent-session-fixture', sibling='cloud-agent-sibling-fixture';
 const dualKey='cloud-agent-dual-fixture',dualSub='cloud-agent-dual-fixture-sub';
 const freshKey='fresh-omitted-fixture',freshSub='fresh-omitted-fixture-sub';
@@ -44,10 +45,10 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
   const identityKey=(await req.json() as {identity_key:string}).identity_key;
   if(identityKey===slowKey&&delayedProvision){delayedProvision.entered();await delayedProvision.wait;}
   if(failManagedProvision&&identityKey===managedKey)return Response.json({error:'fixture-upstream'},{status:503});
-  const userSub=[wakeExec,wakeCoord,wakeOther].includes(identityKey)?identityKey:identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
+  const userSub=[wakeExec,wakeCoord,wakeOther,toggleId].includes(identityKey)?identityKey:identityKey===dualKey?dualSub:identityKey===freshKey?freshSub:identityKey===managedKey?managedSub:identityKey===slowKey?slowSub:sub;
   return Response.json({identity_key:identityKey,user:{id:userSub,user_id:userSub,identity_key:identityKey,tenant_id:tenant,kind:'agent',status:'active'}},{status:201});
  }
- if(url.pathname.endsWith('/login-links')){minted++;const userSub=[wakeExec,wakeCoord,wakeOther].find(k=>url.pathname.includes('/'+k+'/'))??(url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub);return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
+ if(url.pathname.endsWith('/login-links')){minted++;const userSub=[wakeExec,wakeCoord,wakeOther,toggleId].find(k=>url.pathname.includes('/'+k+'/'))??(url.pathname.includes('/'+dualKey+'/')?dualSub:url.pathname.includes('/'+freshKey+'/')?freshSub:url.pathname.includes('/'+managedKey+'/')?managedSub:sub);return Response.json({grant_id:'fixture-grant',user_id:userSub,login_url:link,expires_at:new Date(Date.now()+600000).toISOString(),expires_in:600},{status:201});}
  const view=(sid:string)=>({session_id:sid,user_id:sid.startsWith('fixture-coord-')?dualSub:sid.startsWith('fixture-managed-')?managedSub:sub,tenant_id:tenant,status:revokedSessions.has(sid)?'revoked':'active',created_at:'2026-12-28T12:00:00Z',expires_at:'2027-03-28T12:00:00Z'});
  if(url.pathname.endsWith('/sessions'))return Response.json({sessions:[session,sibling].filter(sid=>!revokedSessions.has(sid)).map(view)});
  for(const sid of [session,sibling,'fixture-coord-active','fixture-coord-sibling','fixture-managed-active','fixture-managed-revoke']) {
@@ -59,6 +60,10 @@ const fixtureFetch=async(input:RequestInfo|URL,init?:RequestInit):Promise<Respon
  }
  if(url.pathname.endsWith('/revoke-all')){
   if(failedAllRevoke)return Response.json({error:'fixture_upstream_failure'},{status:503});
+  if(url.pathname.includes('/'+toggleId+'/')){
+    revokedSessions.add('toggle-session-a');revokedSessions.add('toggle-session-b');
+    return Response.json({revoked:true,user_id:toggleId,sessions_revoked:2});
+  }
   revokedSessions.add(session);revokedSessions.add(sibling);return Response.json({revoked:true,user_id:sub,sessions_revoked:2,refresh_tokens_revoked:2,access_tokens_revoked:2});
  }
  return new Response('fixture route not found',{status:404});
@@ -438,3 +443,40 @@ run('名册命令真实 HTTP 和 sck owner CLI 双端互通，未确认/撤登�
  const after=await cloud('mcp.session_roster.list',{});
  expect(after.body.result.sessions.some((r:any)=>r.sessionId===sessionId)).toBe(false);
 },60000);
+
+run('启停与取消：真实 HTTP、公司 fork、CLI，共享老板边界、审计；上游不确定时保持本地禁用且允许同键重试',async()=>{
+ const requestKey=()=>crypto.randomUUID(), action='mcp.agent.set_enabled',cancel='mcp.coordination.cancel';
+ const make=(enabled:boolean)=>({sub:toggleId,enabled,requestKey:requestKey()});
+ const onboard={identityKey:toggleId,identity:'executor',scope:'product.iterate',projects:['prod'],roles:['engineering']};
+ expect((await cloud('mcp.agent.onboard',onboard)).status).toBe(200);
+ const old=await token(toggleId,'openid product.iterate',false,'toggle-session-a');
+ expect((await rpc(old,'tools/list')).status).toBe(200);
+ for(const cmd of [action,cancel])expect((await cloud(cmd,{},'not-owner')).status).toBe(403);
+ for(const forbidden of ['fixture-owner','unknown-fixture'])expect((await cloud(action,{...make(false),sub:forbidden})).status).toBeGreaterThanOrEqual(400);
+ const off=make(false);
+ failedAllRevoke=true;
+ try{expect((await cloud(action,off)).status).toBeGreaterThanOrEqual(400);
+   expect((await rpc(old,'tools/list')).status).toBe(401);
+   expect((await cloud('mcp.agent.onboard',onboard)).status).toBeGreaterThanOrEqual(400);
+   expect((await cloud(action,make(true))).status).toBeGreaterThanOrEqual(400);
+ }finally{failedAllRevoke=false;}
+ const disabled=await cloud(action,off);expect(disabled.status).toBe(200);expect(disabled.body.result).toMatchObject({enabled:false,upstreamRevoked:true});
+ expect((await cloud(action,off)).body.result).toEqual(disabled.body.result);
+ const cliNoop=await cli(action,make(false));expect(cliNoop.code).toBe(0);expect(cliNoop.body.changed).toBe(false);
+ expect((await cloud('mcp.session_roster.list',{})).body.result.sessions.some((x:any)=>x.sessionId==='cloud:'+toggleId)).toBe(false);
+ const on=make(true);expect((await cloud(action,on)).body.result).toMatchObject({enabled:true,changed:true});
+ expect((await rpc(old,'tools/list')).status).toBe(401);
+ expect((await rpc(await token(toggleId,'openid product.iterate',false,'toggle-new-session'),'tools/list')).status).toBe(200);
+ expect((await cloud('mcp.session_roster.list',{})).body.result.sessions.some((x:any)=>x.sessionId==='cloud:'+toggleId)).toBe(true);
+ const audit=await cloud('mcp.agent.audit',{sub:toggleId});expect(audit.body.result.events.filter((e:any)=>e.action==='set_enabled'&&e.outcome==='applied')).toHaveLength(2);
+ expect((await cloud('mcp.agent.onboard',{...ownerInput,identity:'coordinator',identityKey:wakeCoord})).status).toBe(200);
+ const open=await cloud('mcp.coordination.open',{coordinatorSub:wakeCoord,project:'prod',title:'待取消的合成冒烟单',message:'只用于隔离回归',requestKey:requestKey()});
+ expect(open.status).toBe(200);
+ const args={taskId:open.body.result.taskId,expectedVersion:open.body.result.version,reason:'合成清理测试',requestKey:requestKey()};
+ const cancelled=await cli(cancel,args);expect(cancelled.code).toBe(0);
+ expect(cancelled.body).toMatchObject({state:'done',resolution:'cancelled',version:args.expectedVersion+1});
+ expect((await cli(cancel,args)).body).toEqual(cancelled.body);
+ expect((await cloud(cancel,{...args,expectedVersion:args.expectedVersion+1,requestKey:requestKey()})).status).toBe(409);
+ const [events]=await db.db.query<[Array<{action:string;message:string}>]>("SELECT action,message FROM audit WHERE kind='dual_event' AND taskId=$id AND action='owner_cancel';",{id:args.taskId});
+ expect(events).toEqual([{action:'owner_cancel',message:args.reason}]);
+},90000);

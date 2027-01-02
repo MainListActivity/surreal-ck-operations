@@ -9,7 +9,7 @@ import { sha256Hex } from './sha256.ts';
 
 const states = ['blocked','awaiting_reply','claimed','queued','open','done'] as const;
 type State = typeof states[number];
-type Task = {taskId:string; title:string; state:State; version:number; project:string; scope:string;
+type Task = {taskId:string; title:string; state:State; version:number; project:string; scope:string; resolution?:string;
   coordinatorId?:string; clientKind?:string; coordinatorSub:string; executorSub?:string; updatedAtText:string; reportId?:string};
 type Latest = {taskId:string; action:string; chars:number; at?:string};
 type Profile = {sub:string; label?:string; identityKey?:string};
@@ -72,7 +72,7 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
     ${executor?identities('executor','exec_subs'):''}
     RETURN {
       counts:(SELECT state,count() AS n FROM $tasks WHERE ${predicate} GROUP BY state),
-      tasks:(SELECT taskId,title,state,version,project,scope,coordinatorSub,coordinatorId,clientKind,(lease.sub ?? target ?? lastExecutor) AS executorSub,reportId,
+      tasks:(SELECT taskId,title,state,resolution,version,project,scope,coordinatorSub,coordinatorId,clientKind,(lease.sub ?? target ?? lastExecutor) AS executorSub,reportId,
         updatedAt,<string>updatedAt AS updatedAtText FROM $tasks WHERE ${pageWhere} ORDER BY updatedAt DESC,taskId ASC LIMIT $page_limit)
     };
     COMMIT;`,{tasks:taskId?new RecordId('company_meta','dual:task:'+taskId):taskRange,states:[...states],project_id:project,
@@ -102,7 +102,7 @@ export async function ownerCoordinationList(db:Surreal,input:Record<string,unkno
   const label=(value:string|undefined)=>typeof value==='string'&&value.trim()?dualDisplayText(value):undefined;
   const tasks=page.map(r=>{
     const c=people.get(r.coordinatorSub),e=r.executorSub?people.get(r.executorSub):undefined,last=latest.get(r.taskId);
-    return {taskId:r.taskId,title:dualDisplayText(r.title),state:r.state,version:r.version,project:r.project,projectLabel:label(projects.get(r.project)),
+    return {taskId:r.taskId,title:dualDisplayText(r.title),state:r.state,...(r.resolution==='cancelled'?{resolution:r.resolution}:{}),version:r.version,project:r.project,projectLabel:label(projects.get(r.project)),
       scope:r.scope,coordinatorId:r.coordinatorId??'default',...(r.clientKind?{clientKind:r.clientKind}:{}),coordinatorSub:r.coordinatorSub,coordinatorLabel:label(c?.label),coordinatorIdentityKey:label(c?.identityKey),
       executorSub:r.executorSub,executorLabel:label(e?.label),executorIdentityKey:label(e?.identityKey),updatedAt:r.updatedAtText,
       latestAction:last?{action:last.action,...(last.at?{at:last.at}:{}),

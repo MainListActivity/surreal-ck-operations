@@ -16,8 +16,9 @@ function failed(out:Exclude<Outcome<unknown>,{kind:'ok'}>):string {
 /** Only the user-selected layer and server-registered identifiers enter the
  * hash. Draft text and request keys never enter a URL, storage or log. */
 export function PlaybookPage({back,initial}:{back:string;initial:Record<string,string>}) {
+  const [identity,setIdentity]=useState<'coordinator'|'executor'>(initial.identity==='executor'?'executor':'coordinator');
   const [scope,setScope]=useState<Scope>(SCENES.includes(initial.scope as Scope)?initial.scope as Scope:SCENES[0]);
-  const [layer,setLayer]=useState<Layer>(initial.layer==='scene'||initial.layer==='project'?initial.layer:'global');
+  const [layer,setLayer]=useState<Layer>((initial.layer==='scene'&&identity==='coordinator')||initial.layer==='project'?initial.layer:'global');
   const [projectKey,setProjectKey]=useState(initial.projectKey??'');
   const [previewIds,setPreviewIds]=useState<string[]>([]);
   const [doc,setDoc]=useState<PlaybookView|null>(null),[draft,setDraft]=useState<string|undefined>();
@@ -29,9 +30,11 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
   const project=ids.includes(projectKey)?projectKey:ids[0]??'';
   const target:Target=layer==='global'?{layer}:{layer,key:layer==='scene'?scope:project};
   const selectedProjects=[...new Set([...previewIds.filter(id=>ids.includes(id)),...(layer==='project'&&project?[project]:[])])].sort();
-  const saved=doc?layerText(doc.current,target):'', value=draft??saved, dirty=draft!==undefined&&draft!==saved;
-  const original=doc?layerText(doc.defaults,target):'';
-  const previewText=doc?previewDraft(doc.current,scope,selectedProjects,dirty?{target,value}:undefined):'';
+  const current=doc&&(identity==='executor'&&doc.current.executor?{...doc.current.executor,scenes:{}}:doc.current);
+  const defaults=doc&&(identity==='executor'&&doc.defaults.executor?{...doc.defaults.executor,scenes:{}}:doc.defaults);
+  const saved=current?layerText(current,target):'', value=draft??saved, dirty=draft!==undefined&&draft!==saved;
+  const original=defaults?layerText(defaults,target):'';
+  const previewText=doc&&current&&defaults?previewDraft(current,scope,selectedProjects,dirty?{target,value}:undefined,identity==='coordinator'&&doc.coordinatorRules?{rules:doc.coordinatorRules,builtinGlobal:defaults.global}:undefined):'';
   const draftProblem=dirty?draftError(layer,value):'';
   useEffect(()=>{
     if(!doc)return;
@@ -47,7 +50,7 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
     if(latch.current)return;
     latch.current=true;setBusy(true);setError('');setRestore(false);
     try{
-      const out=await runCommand<PlaybookView>('mcp.playbook.get',{scope,projects:selectedProjects});
+      const out=await runCommand<PlaybookView>('mcp.playbook.get',{...(identity==='executor'?{identity}:{}),scope,projects:selectedProjects});
       if(!alive.current)return;
       if(out.kind!=='ok'){setError(failed(out));return;}
       setDoc(out.result);if(!keep)setDraft(undefined);
@@ -62,12 +65,13 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
     const [path,query='']=location.hash.split('?');
     const qs=new URLSearchParams(query);
     qs.set('view','playbook');
+    if(identity==='executor')qs.set('identity',identity);else qs.delete('identity');
     if(layer==='global')qs.delete('layer');else qs.set('layer',layer);
     if(scope===SCENES[0])qs.delete('scope');else qs.set('scope',scope);
     if(layer==='project'&&project)qs.set('projectKey',project);else qs.delete('projectKey');
     const hash=path+'?'+qs.toString();
     if(hash!==location.hash)history.replaceState(history.state,'',hash);
-  },[doc,scope,layer,project]);
+  },[doc,scope,layer,project,identity]);
   useEffect(()=>{
     if(!dirty)return;
     const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue='';};
@@ -75,7 +79,7 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
   },[dirty]);
   const save=async(reset:boolean)=>{
     if(!doc||latch.current||conflict||(!reset&&(!dirty||draftProblem))||(layer==='project'&&!project))return;
-    const body={...target,value:reset?null:value,expectedVersion:doc.version,scope,projects:selectedProjects};
+    const body={...target,...(identity==='executor'?{identity}:{}),value:reset?null:value,expectedVersion:doc.version,scope,projects:selectedProjects};
     const serialized=JSON.stringify(body);
     if(pending.current?.body!==serialized)pending.current={body:serialized,requestKey:crypto.randomUUID()};
     const requestKey=pending.current.requestKey;
@@ -87,7 +91,7 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
       if(!out.result||!Number.isSafeInteger(out.result.version)||out.result.version<=doc.version){
         setError('未收到明确版本回执，请读取最新版本核对。');return;
       }
-      setDoc(out.result);setDraft(undefined);pending.current=undefined;setNotice(reset?'已恢复此层内置默认。':'已保存。协调者下次读取席位时将收到新规范。');
+      setDoc(out.result);setDraft(undefined);pending.current=undefined;setNotice(reset?'已恢复此层内置默认。':'已保存。下次读取席位或领单时生效。');
     } catch {if(alive.current)setError('未能确认保存结果。保留相同内容重试会复用请求编号。');}
     finally {latch.current=false;if(alive.current)setBusy(false);}
   };
@@ -105,7 +109,9 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
       <div class="pb-layout">
         <section class="panel pb-panel" aria-label="规范编辑器">
           <h2>编辑规范</h2>
-          <div class="ct-filter-tabs" role="group" aria-label="编辑层">{(Object.keys(titles) as Layer[]).map(l=>
+          {doc.current.executor&&<div class="ct-filter-tabs" role="group" aria-label="编辑身份">{(['coordinator','executor'] as const).map(i=>
+            <button type="button" key={i} class="ct-pill" aria-pressed={identity===i} disabled={busy||dirty} onClick={()=>changeTarget(()=>{setIdentity(i);if(i==='executor'&&layer==='scene')setLayer('global');})}>{i==='executor'?'执行者':'协调者'}</button>)}</div>}
+          <div class="ct-filter-tabs" role="group" aria-label="编辑层">{(Object.keys(titles) as Layer[]).filter(l=>identity!=='executor'||l!=='scene').map(l=>
             <button type="button" key={l} class="ct-pill" aria-pressed={l===layer} disabled={busy||(dirty&&l!==layer)} onClick={()=>changeTarget(()=>setLayer(l))}>{titles[l]}</button>)}</div>
           {layer==='project'&&<Field label="编辑项目"><select value={project} disabled={busy||dirty||!ids.length} onChange={e=>changeTarget(()=>setProjectKey(e.currentTarget.value))}>
             {!ids.length&&<option value="">无已登记项目</option>}{ids.map(p=><option key={p} value={p}>{p}</option>)}</select></Field>}
@@ -123,13 +129,13 @@ export function PlaybookPage({back,initial}:{back:string;initial:Record<string,s
             <div class="button-row"><button type="button" onClick={()=>setRestore(false)}>取消</button><button type="button" class="primary" onClick={()=>void save(true)}>确认恢复默认</button></div></div>}
           <p class="hint">保存时核对版本 v{doc.version}，不会覆盖其他窗口的新修改。</p>
         </section>
-        <section class="panel pb-panel pb-preview" aria-label="席位规范预览"><h2>席位收到的规范</h2>
-          <Field label="预览场景"><select value={scope} disabled={busy||(dirty&&layer==='scene')} onChange={e=>{setScope(e.currentTarget.value as Scope);if(layer==='scene'){setDraft(undefined);setNotice('');setRestore(false);}}}>
+        <section class="panel pb-panel pb-preview" aria-label="席位规范预览"><h2>{identity==='executor'?'执行者领单收到的规范':'席位收到的规范'}</h2>
+          <Field label="预览场景"><select value={scope} disabled={identity==='executor'||busy||(dirty&&layer==='scene')} onChange={e=>{setScope(e.currentTarget.value as Scope);if(layer==='scene'){setDraft(undefined);setNotice('');setRestore(false);}}}>
             {SCENES.map(s=><option key={s} value={s}>{scenes[s]} · {s}</option>)}</select></Field>
           <details class="pb-projects"><summary>叠加项目（{selectedProjects.length}）</summary><div>{ids.length?ids.map(id=>
             <label key={id}><input type="checkbox" value={id} checked={selectedProjects.includes(id)} disabled={busy||(layer==='project'&&id===project)}
               onChange={e=>setPreviewIds(e.currentTarget.checked?[...previewIds,id]:previewIds.filter(p=>p!==id))}/>{id}</label>):'无已登记项目'}</div></details>
-          <small class="hint">{dirty?'预览含未保存草稿':'当前生效预览'} · 全局 → 场景 → 项目</small>
+          <small class="hint">{dirty?'预览含未保存草稿':'当前生效预览'} · {identity==='executor'?'全局 → 项目':'全局 → 场景 → 项目'}</small>
           <pre class="pb-markdown" data-testid="playbook-preview">{previewText}</pre>
         </section>
       </div>
