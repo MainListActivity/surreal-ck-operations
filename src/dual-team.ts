@@ -151,7 +151,7 @@ export async function readCoordinationTeam(db:Surreal,s:DualSeat,action:'discove
     if(row.draining)return drainDenied();
     rows=[row];
   }
-  return {action,coordinatorId:s.coordinatorId,sessions:action==='recommend'?await recommendAffinity(db,s,rows.filter(r=>r.dispatchable===true),args):rows};
+  return {action,coordinatorId:s.coordinatorId,...(action==='discover'?{availabilityNote:'dispatchable 表示登记授权允许入队，不证明客户端在线、订阅此项目或已收到通知。'}:{}),sessions:action==='recommend'?await recommendAffinity(db,s,rows.filter(r=>r.dispatchable===true),args):rows};
 }
 // Invoked from the existing guarded seat close/rebind transaction. An add/remove
 // fences the seat row; rebind moves all members along with tasks, or nothing at all.

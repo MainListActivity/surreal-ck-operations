@@ -8,7 +8,7 @@ import { resolveDualSeat, dualSeatRecord, ownerResolveTaskSeat } from './dual-se
 import { seatPlaybook, executorPlaybook } from './dual-playbook.ts';
 import { admissionSql, drainDenied, drainRef, drainStates } from './dual-session-drain.ts';
 import { teamMemberRef } from './dual-roster.ts';
-import { executorSession,seatSession,seatParticipantSessions,sessionChecksSql,sessionCheckVars } from './dual-session-access.ts';
+import { executorSession,executorSlot,seatSession,seatParticipantSessions,sessionChecksSql,sessionCheckVars } from './dual-session-access.ts';
 import { affinityDispatch,affinitySubmit,affinityTransition,type AffinityMemory } from './dual-team-affinity.ts';
 import { queuePaseoWake } from './dual-paseo-wake.ts';
 import { dailyReportHint } from './daily-report.ts';
@@ -29,7 +29,7 @@ import { reserveReportAssets, prepareReportAssets, renderReportAssets, reportAss
 type Input = Record<string, unknown>;
 export interface DualActor {
   sub: string; sessionId: string; authRevision?:number; /** Gateway's verified tenant (never caller supplied). */ tenantId?:string; identity:'coordinator'|'executor'; projects:string[];
-  scope:McpScenarioScope; /** Verified OAuth scope ceiling (canonical), or singleton on a scene alias. */ seatScopes?:readonly McpScenarioScope[]; coordinatorId?:string; clientKind?:'antigravity'|'claude_code'|'codex'|'other'; coordinatorSub?:string; lanes?:string[]; /** verified bearer expiry, never a tool argument */ tokenExp?:number;
+  scope:McpScenarioScope; /** Verified OAuth scope ceiling (canonical), or singleton on a scene alias. */ seatScopes?:readonly McpScenarioScope[]; /** Verified bearer/path ceiling for explicitly directed executor work only, never for tool registration or Events. */ queueScopes?:readonly McpScenarioScope[]; coordinatorId?:string; clientKind?:'antigravity'|'claude_code'|'codex'|'other'; coordinatorSub?:string; lanes?:string[]; /** verified bearer expiry, never a tool argument */ tokenExp?:number;
 }
 type Who = DualActor & {tenantId:string;roles:string[]};
 type State = 'open'|'queued'|'claimed'|'blocked'|'awaiting_reply'|'done';
@@ -91,7 +91,15 @@ async function caller(db:Surreal,a:DualActor):Promise<Who>{
   const [verified,subFence,sidFence]=await Promise.all([registered(db,a.sub),db.select<{state:string}>(fenceRef('sub',a.sub)),db.select(fenceRef('session',a.sessionId))]);
   if((a.tenantId!==undefined&&a.tenantId!==verified.tenantId)||!verified.allowedScopes.includes(a.scope) || verified.identity!==a.identity || (subFence && subFence.state!=='confirmed') || sidFence) return denial();
   // The registered grant is authoritative; never expand a narrower context supplied by the verified gateway.
-  return {...verified,coordinatorId:a.coordinatorId,clientKind:a.clientKind,seatScopes:a.seatScopes,scope:a.scope,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tokenExp:a.tokenExp,projects:verified.projects.filter(p=>a.projects.includes(p))};
+  const queueScopes=verified.allowedScopes.filter(sc=>(a.queueScopes??[a.scope]).includes(sc));
+  if(a.identity==='executor'&&!queueScopes.includes(a.scope))return denial();
+  return {...verified,queueScopes,coordinatorId:a.coordinatorId,clientKind:a.clientKind,seatScopes:a.seatScopes,scope:a.scope,sessionId:a.sessionId,...(a.authRevision?{authRevision:a.authRevision}:{}),tokenExp:a.tokenExp,projects:verified.projects.filter(p=>a.projects.includes(p))};
+}
+// Selecting an authorized directed task does not change the actor's general tool, pool or Events scope.
+function forExecutorTask(a:Who,t:Work):Who {
+  if(t.scope===a.scope)return a;
+  if(a.identity!=='executor'||t.target!==a.sub||t.tenantId!==a.tenantId||!a.projects.includes(t.project)||!a.queueScopes?.includes(t.scope))return denial();
+  return {...a,scope:t.scope};
 }
 function inScope(a:Who,t:Work){return a.tenantId===t.tenantId && a.scope===t.scope && a.projects.includes(t.project);}
 function executorScope(a:Who,t:Work){return inScope(a,t) && (!a.coordinatorSub || a.coordinatorSub===t.coordinatorSub) && (!t.lane || a.lanes?.includes(t.lane)) && (!t.target || t.target===a.sub);}
@@ -463,11 +471,12 @@ async function issue(db:Surreal,a:Who,args:Input,trace:{attempts:number},runner?
   }
   return commit(()=>change(db,t,next,{action,actor:a.sub,message:msg,...((t.lastExecutor??next.target)?{executorSub:t.lastExecutor??next.target}:{}),...(next.target?{recipientSub:next.target}:{}),...(reportId?{reportId}:{})},{actor:a,...(action!=='accept'&&next.target?{targetExecutor:next.target}:{}),receipt,signature,wake:spec,checks,admission,canonicalTarget}));
 }
-const eligible = `kind='dual_task' AND tenantId=$tenant AND scope=$scope AND project IN $projects
+const queueScope="(scope IN $direct_scopes AND (scope=$scope OR target=$subject))";
+const eligible = (scoped='scope=$scope')=>`kind='dual_task' AND tenantId=$tenant AND ${scoped} AND project IN $projects
   AND ($project_id=NONE OR project=$project_id) AND ($chosen_lane=NONE OR lane=$chosen_lane)
   AND ($bound=NONE OR coordinatorSub=$bound) AND (target=NONE OR target=$subject)
   AND (lane=NONE OR lane IN $lanes) AND (executorSessionId=NONE OR executorSessionId=$logical_session) AND (participantSessions=NONE OR $logical_session IN participantSessions) AND (participantSessions!=NONE OR (teamBindingRequired!=true AND (executorSessionId!=NONE OR string::starts_with($logical_session,'cloud:'))))`;
-const heldView=(t:Work)=>({status:'claimed',next:{taskId:t.taskId,title:t.title,project:t.project,version:t.version,
+const heldView=(t:Work)=>({status:'claimed',next:{taskId:t.taskId,title:t.title,project:t.project,scope:t.scope,version:t.version,
   coordinatorSub:t.coordinatorSub,instruction:t.instruction,...(t.lease?.executorSessionId?{executorSessionId:t.lease.executorSessionId}:{}),leaseId:t.lease!.id,expiresAt:t.lease!.expiresAt,
   guidance:'持本会话租约用 task_submit 提交真实测试报告，或 task_block 说明阻塞。图片先调用 report_assets_prepare 批量登记，再直传至返回地址；正文引用 asset://<assetId> 并提交对应 assetIds。不要发自由聊天或把签名地址写进正文。'}});
 type ProgressInput={taskId:string;leaseId:string;progressNote:string;project?:string;lane?:string};
@@ -489,9 +498,9 @@ type HeldToolLease={taskId:string;leaseId:string;project?:string;lane?:string;ex
 export async function heldDualToolLease(db:Surreal,actor:DualActor,project?:string):Promise<HeldToolLease|undefined>{
   if(actor.identity!=='executor'||(project!==undefined&&!actor.projects.includes(project)))return undefined;
   const [rows]=await db.query<[HeldToolLease[]]>(`SELECT taskId,lease.id AS leaseId,lease.executorSessionId AS executorSessionId,project FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩
-    WHERE kind='dual_task' AND state='claimed' AND scope=$scope AND project IN $projects
+    WHERE kind='dual_task' AND state='claimed' AND ${queueScope} AND ($tenant=NONE OR tenantId=$tenant) AND project IN $projects
     AND ($project=NONE OR project=$project) AND lease.sub=$subject AND lease.sid=$sid AND lease.expiresAt>time::unix(time::now()) LIMIT 2;`,
-    {scope:actor.scope,projects:actor.projects,project,subject:actor.sub,sid:actor.sessionId});
+    {scope:actor.scope,direct_scopes:actor.queueScopes??[actor.scope],tenant:actor.tenantId,projects:actor.projects,project,subject:actor.sub,sid:actor.sessionId});
   return rows?.length===1?rows[0]:undefined;
 }
 /** After a successful tool only: re-read grant + session fences and lease under a
@@ -499,7 +508,7 @@ export async function heldDualToolLease(db:Surreal,actor:DualActor,project?:stri
  * main event/version or updatedAt changes; expired leases are never revived. */
 export async function renewDualLease(db:Surreal,actor:DualActor,progress?:ProgressInput,tool?:DualActivityTool,expected?:HeldToolLease|null):Promise<Renewal|undefined>{
   if(actor.identity!=='executor')return undefined;
-  const a=await caller(db,actor);
+  let a=await caller(db,actor);
   if(tool!==undefined&&(!isDualActivityTool(tool)||tool==='task_submit'||tool==='task_block'||(!progress&&expected===undefined)))
     return invalid('活动工具或绑定无效'); // Terminal activity belongs only in receive's receipt transaction.
   if(expected===null)return undefined; // No matching lease at invocation; never renew a later claim.
@@ -507,6 +516,7 @@ export async function renewDualLease(db:Surreal,actor:DualActor,progress?:Progre
   if(progress && ((progress.project&&!a.projects.includes(progress.project))||(progress.lane&&!a.lanes?.includes(progress.lane))))return denial();
   const chosen=match?.taskId?await get(db,match.taskId):undefined;
   if(!chosen)return undefined;
+  a=forExecutorTask(a,chosen);
   const logical=await executorSession(db,a,chosen.lease?.executorSessionId);
   const checks=chosen.participantSessions!==undefined||chosen.executorSessionId!==undefined?await checksFor(db,chosen,[logical],a.sub):undefined;
   const vars={...(checks??{}),logical_session:logical,projects:a.projects,scope:a.scope,tenant:a.tenantId,project_id:match?.project,chosen_lane:match?.lane,
@@ -516,7 +526,7 @@ export async function renewDualLease(db:Surreal,actor:DualActor,progress?:Progre
   for(let attempt=0;attempt<5;attempt++){
     try {
       const result=await db.query<unknown[]>(`BEGIN;
-        LET $old = (SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${eligible}
+        LET $old = (SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${eligible()}
           AND state='claimed' AND lease.sub=$subject AND lease.sid=$sid AND lease.expiresAt>time::unix(time::now())
           AND ($task_id=NONE OR taskId=$task_id) AND ($lease_id=NONE OR lease.id=$lease_id) LIMIT 1)[0];
         IF $old=NONE { THROW 'dual no lease' };
@@ -565,18 +575,19 @@ async function release(db:Surreal,t:Work,reason:'lease_expired'|'lease_revoked')
   const n={...t,state:'queued' as const,version:t.version+1,lastReleasedSlot:{sub:t.lease!.sub,...(t.lease!.executorSessionId?{sessionId:t.lease!.executorSessionId}:{})}};delete n.lease;
   await change(db,t,n,{action:reason,actor:'system',executorSub:t.lease!.sub},{guard:reason==='lease_expired'?'expired':'release'});
 }
-async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
+async function pull(db:Surreal,a:Who,args:Input,slot:Awaited<ReturnType<typeof executorSlot>>):Promise<Output>{
   const claim=args.claim===true, project=opt(args.project,'project'), lane=opt(args.lane,'lane');
-  if((project && !a.projects.includes(project))||(lane && !a.lanes?.includes(lane)))return denial();
-  const logical=await executorSession(db,a,args.executorSessionId);
+  if((project && !slot.projects.includes(project))||(lane && !a.lanes?.includes(lane)))return denial();
+  const logical=slot.id;
   const member=await db.select<{kind:string;tenantId:string;sessionId:string;coordinatorSub:string;coordinatorId:string;executorSub:string}>(teamMemberRef(a.tenantId,logical));
   const validMember=member?.kind==='dual_team_member'&&member.tenantId===a.tenantId&&member.sessionId===logical&&member.executorSub===a.sub?member:undefined;
-  const vars={logical_session:logical,drain_ref:drainRef(a.tenantId,logical),member_seat:validMember?.coordinatorId,member_coord:validMember?.coordinatorSub,projects:a.projects,scope:a.scope,tenant:a.tenantId,project_id:project,chosen_lane:lane,subject:a.sub,sid:a.sessionId,bound:a.coordinatorSub,lanes:a.lanes??[]};
+  const vars={direct_scopes:slot.scopes,logical_session:logical,drain_ref:drainRef(a.tenantId,logical),member_seat:validMember?.coordinatorId,member_coord:validMember?.coordinatorSub,projects:slot.projects,scope:slot.scopes.includes(a.scope)?a.scope:undefined,tenant:a.tenantId,project_id:project,chosen_lane:lane,subject:a.sub,sid:a.sessionId,bound:a.coordinatorSub,lanes:a.lanes??[]};
   // A moved or removed member must not get another seat's queued task or starve its own queue.
-  const pullEligible=eligible+" AND ((participantSessions=NONE AND executorSessionId=NONE AND teamBindingRequired!=true) OR ($member_seat!=NONE AND coordinatorId=$member_seat AND coordinatorSub=$member_coord))";
+  const pullEligible=eligible(queueScope)+" AND ((participantSessions=NONE AND executorSessionId=NONE AND teamBindingRequired!=true) OR ($member_seat!=NONE AND coordinatorId=$member_seat AND coordinatorSub=$member_coord))";
   for(let attempt=0;attempt<5;attempt++){
     const [held]=await db.query<[Work[]]>(`SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${pullEligible} AND state='claimed' AND lease.sub=$subject AND lease.sid=$sid AND (lease.executorSessionId=$logical_session OR (lease.executorSessionId=NONE AND string::starts_with($logical_session,'cloud:'))) AND lease.expiresAt>time::unix(time::now()) ORDER BY taskId LIMIT 1;`,vars);
     if(held[0]){
+      forExecutorTask(a,held[0]);
       if(held[0].participantSessions!==undefined||held[0].executorSessionId!==undefined)await seatSession(db,held[0],logical);
       return heldView(held[0]);
     }
@@ -594,7 +605,7 @@ async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
       OR (lease.sub=$subject AND (lease.executorSessionId=$logical_session OR (lease.executorSessionId=NONE AND string::starts_with($logical_session,'cloud:')))))`;
     const [available]=await db.query<[Work[]]>(`SELECT * FROM company_meta:⟨dual:task:⟩..⟨dual:task;⟩ WHERE ${pullEligible} AND ((SELECT VALUE draining FROM ONLY $drain_ref)!=true OR ${ownedBySlot}) AND (state='queued' OR (state='claimed' AND lease.expiresAt<=time::unix(time::now()))) ORDER BY updatedAt,taskId LIMIT 1;`,vars);
     if(!available[0])return {status:'idle',next:null};
-    const t=omitRecord(available[0]);
+    const t=omitRecord(available[0]),taskActor=forExecutorTask(a,t);
     if(!claim){if(t.participantSessions!==undefined||t.executorSessionId!==undefined)await seatSession(db,t,logical);return {status:'available',next:null,guidance:'有可领取指令；调用 work_next(claim=true) 后获取正文。'};}
     try {
       if(t.state==='claimed'){await release(db,t,'lease_expired');continue;}
@@ -605,7 +616,7 @@ async function pull(db:Surreal,a:Who,args:Input):Promise<Output>{
         affinity:affinityTransition(t.affinity,'claim',new Date().toISOString())};
       const directed=t.executorSessionId===logical||(!t.executorSessionId&&t.target===a.sub&&logical.startsWith('cloud:'))||t.lastExecutorSessionId===logical
         ||t.lastReleasedSlot?.sessionId===logical||(!t.lastReleasedSlot?.sessionId&&t.lastReleasedSlot?.sub===a.sub&&logical.startsWith('cloud:'));
-      await change(db,t,n,{action:'claim',actor:a.sub,executorSub:a.sub},{actor:a,guard:'claim',checks,admission:directed?undefined:[logical]});
+      await change(db,t,n,{action:'claim',actor:a.sub,executorSub:a.sub},{actor:taskActor,guard:'claim',checks,admission:directed?undefined:[logical]});
       return heldView(n);
     }catch(e){if(e instanceof CompanyError && (e.code==='conflict'||e.code==='executor_draining'))continue;throw e;}
   }
@@ -615,7 +626,9 @@ async function receive(db:Surreal,a:Who,tool:string,args:Input,store?:ReportStor
   const id=key(args.taskId,'taskId'),lease=key(args.leaseId,'leaseId'),rk=key(args.requestKey,'requestKey');
   const report=tool==='task_submit',msg=prose(report?args.reportMarkdown:args.reason,report?'reportMarkdown':'reason',report?60000:8000);
   const t=await get(db,id);
-  if(!t||!executorScope(a,t))return denial();
+  if(!t)return denial();
+  a=forExecutorTask(a,t);
+  if(!executorScope(a,t))return denial();
   const parsed=report?reportAssetInput(args):undefined;
   // Preserve phase-one receipt digests for text-only calls; normalize image metadata for retries.
   const receipt=receiptRef(JSON.stringify(['receive',a.sub,a.sessionId]),rk),signature=digest(tool,[id,lease,msg,...(parsed?.assetIds.length?[parsed.assetIds,parsed.localHints]:[]),...(args.touchedModules!==undefined?[args.touchedModules]:[])]);
@@ -760,6 +773,7 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   const stillAuthorized=async(result:Output)=>{
     const current=await caller(db,await resolveActor());
     if(a.tenantId!==current.tenantId || a.coordinatorSub!==current.coordinatorSub ||
+      (a.queueScopes??[]).some(sc=>!current.queueScopes?.includes(sc)) ||
       a.projects.some(p=>!current.projects.includes(p)) ||
       (a.lanes??[]).some(lane=>!current.lanes?.includes(lane)))return denial();
     return result;
@@ -767,30 +781,30 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
   if(a.identity==='executor'){
     if(tool==='work_next'){
       if(args.knownPlaybookHash!==undefined&&(typeof args.knownPlaybookHash!=='string'||!/^[a-f0-9]{16}$/.test(args.knownPlaybookHash)))return invalid('knownPlaybookHash 无效');
-      const logical=await executorSession(db,a,args.executorSessionId);
+      const slot=await executorSlot(db,a,args.executorSessionId,true),logical=slot.id;
       const progress=progressInput(args);
       let result:Output;
       if(progress){
         const t=await get(db,progress.taskId);
-        if(!t||!executorScope(a,t)||t.state!=='claimed'||!t.lease||t.lease.sub!==a.sub||t.lease.sid!==a.sessionId||t.lease.id!==progress.leaseId||(t.lease.executorSessionId??(logical.startsWith('cloud:')?logical:''))!==logical)
+        if(!t||!slot.scopes.includes(t.scope)||!slot.projects.includes(t.project)||!executorScope(forExecutorTask(a,t),t)||t.state!=='claimed'||!t.lease||t.lease.sub!==a.sub||t.lease.sid!==a.sessionId||t.lease.id!==progress.leaseId||(t.lease.executorSessionId??(logical.startsWith('cloud:')?logical:''))!==logical)
           throw new CompanyError('lease_expired','执行会话或租约已过期');
         result=heldView(t);
-      }else result=await pull(db,a,args);
+      }else result=await pull(db,a,args,slot);
       // Terminal replies are receipts rather than additional work. The submitter can recover them
       // after a lost response. Do not expose any other executor's reports or unclaimed instructions.
       const [acceptances]=await db.query<[Output[]]>(`SELECT taskId,project,reportId,message,version,at FROM audit:⟨dual:⟩..⟨dual;⟩
-        WHERE kind='dual_event' AND action='accept' AND executorSub=$sub AND tenantId=$tenant AND scope=$scope
+        WHERE kind='dual_event' AND action='accept' AND executorSub=$sub AND tenantId=$tenant AND scope IN $scopes
         AND project IN $projects AND ($project=NONE OR project=$project) AND ($lane=NONE OR lane=$lane)
         AND ($bound=NONE OR coordinatorSub=$bound) AND (lane=NONE OR lane IN $lanes) AND (executorSessionId=$logical_session OR (executorSessionId=NONE AND string::starts_with($logical_session,'cloud:'))) ORDER BY at DESC,version DESC LIMIT 10;`,
-        {logical_session:logical,sub:a.sub,tenant:a.tenantId,scope:a.scope,projects:a.projects,project:args.project,lane:args.lane,bound:a.coordinatorSub,lanes:a.lanes??[]});
+        {logical_session:logical,sub:a.sub,tenant:a.tenantId,scopes:slot.scopes,projects:slot.projects,project:args.project,lane:args.lane,bound:a.coordinatorSub,lanes:a.lanes??[]});
       await stillAuthorized(result);
       if(result.status==='claimed'){
-        const next=result.next as {taskId:string;leaseId:string;project:string};
+        const next=result.next as {taskId:string;leaseId:string;project:string;scope:McpScenarioScope};
         const renewal=await renewDualLease(db,actor,progress,'work_next',next);
         if(!renewal)throw new CompanyError('lease_expired','执行会话或租约已过期');
         result={...result,next:{...next,expiresAt:renewal.expiresAt}};
         if(args.claim===true&&!progress){
-          result.playbook=await executorPlaybook(db,a.tenantId,a.scope,next.project,args.knownPlaybookHash);
+          result.playbook=await executorPlaybook(db,a.tenantId,next.scope,next.project,args.knownPlaybookHash);
           await stillAuthorized(result);
         }
       }
@@ -798,7 +812,11 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
     }
     if(tool==='report_assets_prepare'){
       if(!store)throw new CompanyError('not_configured','报告图片存储未配置');
-      const result=await reserveReportAssets(db,a,args,store);
+      const t=await get(db,key(args.taskId,'taskId'));
+      if(!t)return denial();
+      const taskActor=forExecutorTask(a,t);
+      if(!executorScope(taskActor,t))return denial();
+      const result=await reserveReportAssets(db,taskActor,args,store);
       await stillAuthorized(result);
       await renewDualLease(db,actor,undefined,'report_assets_prepare',
         {taskId:key(args.taskId,'taskId'),leaseId:key(args.leaseId,'leaseId')});
@@ -823,6 +841,14 @@ export async function dualCall(db:Surreal,actor:DualActor,tool:string,args:Input
     const trace={attempts:0}; // Actual business-write attempts; preflight conflicts have zero.
     try {
       const result=await issue(db,a,args,trace,wakeRunner,eventHost);
+      const w=result.wake as Output|undefined;
+      // This is presentation of the persisted route receipt, not a new delivery attempt.
+      if(w?.channelKind==='pull_only'&&w.status==='pull_only'){
+        return await stillAuthorized({...result,wake:{...w,guidance:'未发送主动通知。请在对应项目用已授权场景的 work_next 拉取；主动通知需要匹配项目和场景的订阅或已配置的渠道。'}});
+      }
+      if(!w&&result.state==='queued'&&['dispatch','supplement','rework','next'].includes(String(args.action))){
+        return await stillAuthorized({...result,deliveryHint:'工作已入队，未收到主动通知回执；请按派单项目、已授权场景和逻辑会话拉取。'});
+      }
       return await stillAuthorized(args.action==='accept'?await withDailyHint(result):result);
     } catch(error){
       if(error instanceof CompanyError && error.code==='conflict')logDispatchConflict(error,args.action,trace.attempts);

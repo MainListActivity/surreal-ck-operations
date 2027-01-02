@@ -48,16 +48,24 @@ async function optedIn(db:Surreal,tenant:string,sid:string) {
     !Number.isSafeInteger(r.registrationRevision)||Number(r.registrationRevision)<1)return denied();
   return {sub:r.executorSub,runnerId:r.runnerId,projects:r.projects,scopes:r.scopes};
 }
-export async function executorSession(db:Surreal,a:DualActor,requested?:unknown):Promise<string>{
+/** Compute the effective queue scope/project ceiling of the selected logical executor.
+ * A Paseo binding may itself be narrower than the account and than the request's default scene. */
+export async function executorSlot(db:Surreal,a:DualActor,requested?:unknown,directedQueue=false){
   if(a.identity!=='executor'||!subOk(a.sub)||!strList(a.projects))return denied();
   const p=await principal(db,{sub:a.sub,tenant:a.tenantId});
-  if(!p.scopes.includes(a.scope)||!a.projects.some(x=>p.projects.includes(x)))return denied();
+  const scopes=p.scopes.filter(s=>(directedQueue?(a.queueScopes??[a.scope]):[a.scope]).includes(s));
+  const projects=p.projects.filter(x=>a.projects.includes(x));
+  if(!scopes.length||!projects.length)return denied();
   const canonical='cloud:'+p.identityKey;
-  if(requested===undefined||requested===canonical)return canonical;
+  if(requested===undefined||requested===canonical)return {id:canonical,scopes,projects};
   if(!isLogicalSessionId(requested)||!requested.startsWith('paseo:'))return denied();
   const r=await optedIn(db,p.tenantId,requested);
-  if(r.sub!==p.sub||!r.scopes.includes(a.scope)||!r.projects.some(x=>a.projects.includes(x)&&p.projects.includes(x)))return denied();
-  return requested;
+  const slotScopes=scopes.filter(sc=>r.scopes.includes(sc)),slotProjects=projects.filter(pk=>r.projects.includes(pk));
+  if(r.sub!==p.sub||!slotScopes.length||!slotProjects.length)return denied();
+  return {id:requested,scopes:slotScopes,projects:slotProjects};
+}
+export async function executorSession(db:Surreal,a:DualActor,requested?:unknown):Promise<string>{
+  return (await executorSlot(db,a,requested)).id;
 }
 export async function seatSession(db:Surreal,t:SessionTask,sid:unknown):Promise<SessionTarget>{
   if(!isLogicalSessionId(sid))return denied();

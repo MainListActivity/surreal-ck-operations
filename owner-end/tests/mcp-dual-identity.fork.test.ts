@@ -57,7 +57,7 @@ afterAll(async()=>{
  await company?.close().catch(()=>undefined);proc?.kill();await proc?.exited;
  if(dir)rmSync(dir,{recursive:true,force:true});
 });
-async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid',overrides:Partial<McpDeps>={},access?:string){
+async function rpc(subject:string,method:string,params:unknown,sessionId=subject+'-sid',overrides:Partial<McpDeps>={},access?:string,path='/api/mcp'){
  const auth=access??await signToken(key,{sub:subject,ac:'agent',scope,identity:'untrusted',sessionId:'untrusted-session'}, {audience:origin+'/api/mcp'});
  sessions.set(auth,sessionId);
  const introspect=async(input:RequestInfo|URL,init?:RequestInit)=>{
@@ -66,7 +66,7 @@ async function rpc(subject:string,method:string,params:unknown,sessionId=subject
   return Response.json(sid?{active:true,session_id:sid}:{active:false});
  };
  const deps:McpDeps={cfg,reportStore,keys:key.keys,sessions:{gateway:connect,owner:connect,automation:connect,viewer:connect},fetch:introspect as unknown as typeof fetch,...overrides};
- const response=await handleCompanyMcp(new Request(origin+'/api/mcp',{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),deps);
+ const response=await handleCompanyMcp(new Request(origin+path,{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json',accept:'application/json,text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),deps);
  return {status:response.status,body:await response.json() as any};
 }
 async function call(subject:string,name:string,args:unknown,overrides:Partial<McpDeps>={}){
@@ -540,3 +540,72 @@ run('阶段3A：同一已签会话跨场景、同项目不同对话、历史 def
  expect(ok(await callSeat('coordination_task',{coordinatorId:'default',taskId:legacyId})).taskId).toBe(legacyId);
  denied(await callSeat('coordination_create',{coordinatorId:'default',project:'alpha',title:'不能创建历史任务',message:'test',requestKey:'legacy-forbidden'}));
 },60000);
+
+run('多场景定向队列：真实 gateway + fork，actor/bearer/alias/project/session 的交集控制领单、进度、退回与交卷',async()=>{
+ const cs='scope-coord',e='scope-exec',seat='scope-fixture-seat',logical='cloud:'+e;
+ const scene='product.iterate',self='company.self_upgrade',p='ma_hono',other='sck_company',sid='scope-fixture-oauth-session';
+ const original=(await company.db.select<any>(MCP_PRINCIPALS_RECORD))!.principals;
+ const dir=(sub:string,identity:'coordinator'|'executor',base:string,scopes:string[])=>({sub,label:sub,enabled:true,
+   providers:[identity==='coordinator'?'company-coordinator':'cloud-agent'],cloudAgent:{identityKey:sub,identity,scope:base,
+     defaultScope:base,allowedScopes:scopes,tenantId:tenant,...(identity==='executor'?{coordinatorSub:cs}:{})}});
+ const P=dir(cs,'coordinator',scene,[scene]),E=dir(e,'executor',self,[self,scene,'product.ops']);
+ await company.db.query('UPDATE ONLY $r SET principals=$rows;',{r:MCP_PRINCIPALS_RECORD,rows:[...original,P,E]});
+ for(const sub of [cs,e])await company.db.query('UPSERT ONLY $g CONTENT $v;',{g:coordinationRecord('grant',sub),
+   v:{enabled:true,subject:sub,projects:[p,other],codeProjects:[],tasks:[],roles:['engineering']}});
+ const bearer=(sub:string,sc:string,path='/api/mcp')=>signToken(key,{sub,ac:'agent',scope:sc},{audience:origin+path});
+ const full=await bearer(e,'openid company.work company.self_upgrade product.iterate product.ops'),
+   narrow=await bearer(e,'openid company.self_upgrade'),alias=await bearer(e,'openid company.self_upgrade product.iterate','/api/mcp/self-upgrade'),coord=await bearer(cs,'openid product.iterate');
+ const callC=async(name:string,args:Record<string,unknown>)=>ok((await rpc(cs,'tools/call',{name,arguments:{coordinatorId:seat,...args}},'scope-coord-sid',{},coord)).body);
+ const callE=async(name:string,args:Record<string,unknown>,auth=full,path='/api/mcp',session=sid,opts:Partial<McpDeps>={})=>
+   (await rpc(e,'tools/call',{name,arguments:args},session,opts,auth,path)).body;
+ await callC('coordination_seat',{action:'open',scope:scene,projects:[p],requestKey:keyOf()});
+ const found=await callC('coordination_team',{action:'discover'});
+ expect(found.sessions.find((r:any)=>r.sessionId===logical)).toMatchObject({dispatchable:true,status:'ready',online:null});
+ await callC('coordination_team',{action:'add',sessionId:logical});
+ const create=()=>callC('coordination_create',{project:p,title:'合成跨场景队列',message:'仅此合成项目和逻辑工作槽。',requestKey:keyOf()});
+ const send=(t:any,action:string,more:Record<string,unknown>={})=>callC('coordination_dispatch',{taskId:t.taskId,
+   expectedVersion:t.version,action,message:'合成指令 '+action,requestKey:keyOf(),...more});
+ // The pool remains scene-local, including a pool with this executor in the eligible participants.
+ const pool=await create();await send(pool,'dispatch');
+ expect(ok(await callE('work_next',{claim:false})).status).toBe('idle');
+ const t=await create(),out=await send(t,'dispatch',{executorSessionId:logical});
+ expect(out).toMatchObject({state:'queued',executorSessionId:logical});expect(out.deliveryHint).toContain('未收到主动通知回执');
+ const notice=await send(out,'nudge');
+ expect(notice.wake).toMatchObject({attempted:false,status:'pull_only'});expect(notice.wake.guidance).toContain('未发送主动通知');
+ const d=await callC('coordination_task',{taskId:t.taskId});
+ const owner=await runOwnerCommandOn({cfg},company.db,'fixture-owner','mcp.coordination.list',{taskId:t.taskId}) as any;
+ expect(owner.tasks[0]).toMatchObject({taskId:t.taskId,executorSessionId:d.executorSessionId,scope:scene,executorSub:e});
+ expect(JSON.stringify(owner)).not.toContain(sid);
+ expect(ok(await callE('work_next',{claim:false,project:other})).status).toBe('idle');
+ expect(ok(await callE('work_next',{claim:false},narrow)).status).toBe('idle');
+ expect(ok(await callE('work_next',{claim:false},alias,'/api/mcp/self-upgrade')).status).toBe('idle');
+ expect(ok(await callE('work_next',{claim:false,project:p})).status).toBe('available');
+ const noProject=ok(await callE('work_next',{claim:true})),first=noProject.next;
+ expect(first).toMatchObject({taskId:t.taskId,project:p,scope:scene,executorSessionId:logical});
+ denied(await callE('repo_access',{project:p})); // a task lease is not a codeProjects grant
+
+ expect((await callE('work_next',{progressTaskId:t.taskId,leaseId:first.leaseId,progressNote:'跨场景同轮验证'})).result.isError).not.toBe(true);
+ const block={taskId:t.taskId,leaseId:first.leaseId,requestKey:keyOf(),reason:'合成测试请求补充'};
+ denied(await callE('task_block',block,narrow));
+ denied(await callE('task_block',block,full,'/api/mcp',sid+'-other'));
+ const blocked=ok(await callE('task_block',block));expect(blocked.state).toBe('blocked');
+ const supplemented=await send(blocked,'supplement');
+ expect(ok(await callE('work_next',{claim:false,project:other})).status).toBe('idle');
+ const second=ok(await callE('work_next',{claim:true,project:p})).next;
+ expect(second.taskId).toBe(t.taskId);expect(second.version).toBeGreaterThan(supplemented.version);
+ const reply={taskId:t.taskId,leaseId:second.leaseId,requestKey:keyOf(),reportMarkdown:'合成多场景执行者：按租约在实际场景交卷。'};
+ const g=coordinationRecord('grant',e);
+ await company.db.query('UPDATE ONLY $g SET projects=$p;',{g,p:[other]});
+ denied(await callE('task_submit',reply)); // a full bearer cannot re-expand a withdrawn owner grant
+ await company.db.query('UPDATE ONLY $g SET projects=$p;',{g,p:[other,p]});
+ const restricted={...E,cloudAgent:{...E.cloudAgent,allowedScopes:[self]}};
+ await company.db.query('UPDATE ONLY $r SET principals=$rows;',{r:MCP_PRINCIPALS_RECORD,rows:[...original,P,restricted]});
+ denied(await callE('task_submit',reply)); // bearer and still-live lease cannot override revoked scene
+ await company.db.query('UPDATE ONLY $r SET principals=$rows;',{r:MCP_PRINCIPALS_RECORD,rows:[...original,P,E]});
+ denied(await callE('task_submit',reply,alias,'/api/mcp/self-upgrade'));
+ const done=ok(await callE('task_submit',reply));expect(done.state).toBe('awaiting_reply');
+ expect(ok(await callE('task_submit',reply))).toEqual(done);
+ await send(done,'accept',{reportId:done.reportId});
+ expect(ok(await callE('work_next',{claim:false})).recentAcceptances.some((r:any)=>r.taskId===t.taskId)).toBe(true);
+ expect(ok(await callE('work_next',{claim:false},narrow))).not.toHaveProperty('recentAcceptances');
+},90000);
