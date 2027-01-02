@@ -111,6 +111,7 @@ run('双身份模板：旧头兼容、按租户/项目选文、同文同指纹�
   const t='fixture-exec-playbook', {executorPlaybook}=await import('../src/dual-playbook.ts');
   const e=await get(t,{identity:'executor',projects:['sck_company']});
   const d=await executorPlaybook(db,t,'product.iterate','sck_company',undefined);
+  if(typeof d.markdown!=='string')throw new Error('首次领取必须包含执行规范正文');
   expect(e.playbookHash).toBe(d.hash);expect(e.preview.playbookMarkdown).toBe(d.markdown);
   for(const text of ['touchedModules','公司 fork','强杀 Mac native-runner','VPS','Worker','Claude'])expect(d.markdown).toContain(text);
   const args={identity:'executor',layer:'project',key:'alpha',value:'工程专用 A，不是协调规则',expectedVersion:0,requestKey:'exec-edit-a'};
