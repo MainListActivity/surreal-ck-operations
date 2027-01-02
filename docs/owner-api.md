@@ -80,7 +80,7 @@
 | 老板调整已登记云 Agent 权限（以 identityKey 或 sub 唯一定位；requestKey 幂等；可传 expectedRevision 防并发；不强制退出 OAuth） | `sck owner mcp.agent.update '{"identityKey":"qa-cloud","requestKey":"<唯一请求键>","projects":["iteration_verify"],"roles":["engineering","qa"]}'` |
 | 查看指定云 Agent 权限变更不可变审计（仅老板；支持 limit、after 分页） | `sck owner mcp.agent.audit '{"identityKey":"qa-cloud","limit":20}'` |
 | 为协调者开任务或追加老板对话（可合并入职，见[双身份说明](dual-identity-cooperation.md)） | `sck owner mcp.coordination.open '{"coordinatorSub":"<sub>","project":"iteration_verify","title":"合成验收","message":"核验客户端","requestKey":"open-001"}'` |
-| 查看或配置全公司日报主笔与固定 PST 出报时刻（仅老板） | `sck owner mcp.daily_report.config.get '{}'`；指定/收回及独立事件订阅见[操作说明](tenant-daily-report.md) |
+| 查看或配置全公司日报主笔与固定 PST 出报时刻（仅老板） | `sck owner mcp.daily_report.config.get '{}'`；指定或收回用 `sck owner mcp.daily_report.config.set '{"reporterSub":null,"expectedRevision":<当前版本>,"requestKey":"<唯一键>"}'`（示意），完整[操作说明](tenant-daily-report.md) |
 | 请求主笔更新当天的全公司日报（当前往前 24 小时，唯一 requestKey 幂等） | `sck owner mcp.daily_report.request '{"requestKey":"daily-now-001"}'`；`mcp.daily_report.list` 的 `action=requests` 查询近期通知与归档状态 |
 | 分页读取全公司日报与修订、兼容历史席位日报（仅老板只读） | `sck owner mcp.daily_report.list '{"action":"list","dateFrom":"2026-12-01"}'`，`action=get, reportId, version?`；limit 1..50 |
 | 分页浏览双身份协调任务（不含员工工单）：状态、项目/身份、关键词与任务 ID；返回筛选计数和 nextCursor | `sck owner mcp.coordination.list '{"project":"iteration_verify","limit":20}'`；下一页带相同筛选与 after，limit 1..50 |
