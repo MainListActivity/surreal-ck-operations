@@ -2,7 +2,8 @@
  * credentials, task reports or private conversations. All primary keys are bound values. */
 import { BoundExcluded, BoundIncluded, RecordId, RecordIdRange, type Surreal } from 'surrealdb';
 import { CompanyError } from './core-errors.ts';
-import { dualDisplayText } from './dual-display-text.ts';
+import { historyText } from './dual-history-redaction.ts';
+export { historyText } from './dual-history-redaction.ts';
 import { MCP_PRINCIPALS_RECORD } from './mcp-principals.ts';
 import { sha256Hex } from './sha256.ts';
 
@@ -20,41 +21,6 @@ type Scope = {tenantId:string; scope?:string; projects?:readonly string[]};
 type Recipient = {sessionId:string; projects?:readonly string[]};
 type Row = {eventKey:string;at:string;taskId:string;project:string;action:string;state?:string;coordinatorId?:string;coordinatorSub:string;message:string;
   meta?:{title?:string;modules?:unknown[];taskType?:string}};
-/** Defense in depth over the journal's write-time checks. Apply BEFORE previews, counts and
- * recommendation refs. For ambiguous credentials/encoded assignments fail closed, not partial. */
-export function historyText(value:string):string {
-  const inspect=(s:string)=>{
-    let n=s.normalize('NFKC');
-    for(let i=0;i<3;i++){
-      const decoded=n.replace(/%([\da-f]{2})/gi,(_,h:string)=>String.fromCharCode(parseInt(h,16))).replace(/&(?:amp|#38|#x26);/gi,'&');
-      if(decoded===n)break;
-      n=decoded;
-    }
-    return n;
-  };
-  const credential=/\b(?:proxy[-_]authorization|authorization|set[-_]cookie|cookies?|session[-_]cookie|user[-_]session|(?:[a-z0-9]+[_-])*(?:api[_-]?key|(?:access|secret)[_-]?key(?:[_-]?id)?|client[_-]?secret|private[_-]?key|session[_-]?(?:key|token)|signing[_-]?key|auth[_-]?key|encryption[_-]?key|token|password|passwd|secret|credential|code[_-]?verifier|login[_-]?url))\b["']?\s*[:=]|(?:密钥|私钥|口令|密码|令牌|会话凭据|授权码|登录票据)[\s"']*[:=]|\b(?:Bearer|Basic)\s+[\w.+/=-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY|\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|(?:github_pat_|gh[pousr]_|sk-(?:ant-)?|xox[abpsr]-|glpat-|npm_)[\w-]{8,})|\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]+:[^\s/@]+@|[?&](?:code|ticket|x-amz-[\w-]+)=|\/api\/(?:agent-login|mcp\/g\/)/i;
-  const sensitive=(s:string)=>credential.test(s)||dualDisplayText(s)!==s;
-  const normalized=inspect(value),mask='[redacted]';
-  // Structured/multiline keys, encoded data with embedded newlines and a credential split
-  // across lines do not have a safe field boundary. Mask those entire records.
-  if(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY/i.test(normalized))return mask;
-  const lines=value.split(/\r\n|[\r\n\u2028\u2029]/);
-  let folded=false,masked=false;
-  const safe:string[]=[];
-  for(const line of lines){
-    const text=inspect(line);
-    if(sensitive(text)){
-      if(/[\r\n]/.test(text)||/[:=]\s*["'[{]?\s*$/.test(text))return mask;
-      if(!folded)safe.push(mask);
-      folded=masked=true;continue;
-    }
-    // An indented continuation of Cookie/Authorization can carry the remainder.
-    if(folded&&/^\s/.test(line))continue;
-    folded=false;safe.push(line);
-  }
-  if(!masked&&sensitive(normalized))return mask;
-  return safe.join('\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,'');
-}
 function summary(row:Row){
   const text=historyText(row.message),chars=Array.from(text);
   return {eventKey:row.eventKey,at:row.at,taskId:row.taskId,project:historyText(row.project),
