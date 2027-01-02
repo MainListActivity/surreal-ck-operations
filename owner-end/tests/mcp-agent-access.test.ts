@@ -13,7 +13,7 @@ import {handleCompanyMcp} from '../src/mcp.ts';
 import {runCommand, runOwnerCommandOn} from '../src/commands.ts';
 import {MCP_SCOPE_TOOLS} from '../../src/mcp-scopes.ts';
 import worker from '../src/worker.ts';
-import {testEnv,testConfig,keyFixture,signToken,fakeSessions} from './_support.ts';
+import { installSessionFenceProjection,testEnv,testConfig,keyFixture,signToken,fakeSessions} from './_support.ts';
 
 const origin='https://company.maplayer.top';
 const tenant='company-fixture';
@@ -50,9 +50,10 @@ function fixture(legacyScope?: 'company.self_upgrade'|'product.iterate'|'product
      if(sql.startsWith('CREATE ops_audit')) audit.push(vars);
      return [[]];
    },
-   async select(record:RecordId){return String(record).includes('mcp_agent_revoke:')?fences.get(String(record)):String(record).startsWith('employee:')?undefined:seededGrants.get(String(record))??grant;},
+   async select(record:RecordId){if(String(record.id).startsWith('agent:enabled:'))return undefined;return String(record).includes('mcp_agent_revoke:')?fences.get(String(record)):String(record).startsWith('employee:')?undefined:seededGrants.get(String(record))??grant;},
    async close(){},
  } as unknown as Surreal;
+ installSessionFenceProjection(db);
  const fetcher=async (input:RequestInfo|URL, init?:RequestInit)=>{
    const r=new Request(input,init); const u=new URL(r.url); paths.push(u.pathname);
    if(u.pathname.endsWith('/introspect')) {

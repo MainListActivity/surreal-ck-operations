@@ -3,7 +3,7 @@ import { RecordId } from 'surrealdb';
 import { coordinationRecord } from '../../src/coordination.ts';
 import { createOAuthIncidentRunner, parseOAuthIncidentGrant, OAUTH_INCIDENT_ACTION } from '../../src/mcp-oauth-incident.ts';
 import { handleCompanyMcp, type McpDeps } from '../src/mcp.ts';
-import { fakeDb, fakeSessions, keyFixture, signToken, testConfig } from './_support.ts';
+import { installSessionFenceProjection, fakeDb, fakeSessions, keyFixture, signToken, testConfig } from './_support.ts';
 
 const now = new Date('2026-12-29T14:18:00.000Z');
 const sub='agent_fixture_operator', target='agent_fixture_target', tenant='fixture-tenant', sid='fixture-session';
@@ -73,6 +73,7 @@ async function fixture(scope:string, enabled=true, configured=true, revoked=fals
     sql.includes('SELECT command, outcome, count()')?[{command:'mcp.work_next',outcome:'ok',count:1}]:[]);
   (db as {select?:unknown}).select=async(id:RecordId)=>String(id)===String(coordinationRecord('grant',sub))?grant:
     revoked && String(id).includes('mcp_agent_revoke')?{state:'revoked',subject:sub}:undefined;
+  installSessionFenceProjection(db);
   const deps:McpDeps={cfg,sessions:fakeSessions(db),keys:key.keys,
     fetch:(async()=>Response.json({active:true,session_id:sid})) as unknown as typeof fetch,
     now:()=>new Date(now),...(configured?{oauthIncident:runner()}:{}),
